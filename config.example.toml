@@ -1,0 +1,110 @@
+# CrackOrTrap — Configuration Template
+# Note: The desktop app automatically encrypts your settings & API keys into `config.enc`
+# (Windows DPAPI). You can configure everything inside the GUI's [API & Scanners] tab
+# without ever editing this file manually.
+
+[scanners.virustotal]
+enabled = true
+api_key = "YOUR_VIRUSTOTAL_API_KEY"
+base_url = ""
+poll_interval_secs = 15
+rate_delay_secs = 0
+
+[scanners.hybrid_analysis]
+enabled = false
+api_key = ""
+base_url = ""
+poll_interval_secs = 10
+rate_delay_secs = 0
+
+[scanners.malwarebazaar]
+enabled = true
+api_key = ""
+base_url = ""
+poll_interval_secs = 10
+rate_delay_secs = 0
+
+[scanners.threatfox]
+enabled = true
+api_key = ""
+base_url = ""
+poll_interval_secs = 10
+rate_delay_secs = 0
+
+[scanners.triage]
+enabled = false
+api_key = ""
+base_url = ""
+poll_interval_secs = 10
+rate_delay_secs = 0
+
+[scanners.filescan]
+enabled = false
+api_key = ""
+base_url = ""
+poll_interval_secs = 10
+rate_delay_secs = 0
+
+[scanners.otx]
+enabled = false
+api_key = ""
+base_url = ""
+poll_interval_secs = 10
+rate_delay_secs = 0
+
+[scanners.metadefender]
+enabled = false
+api_key = ""
+base_url = ""
+poll_interval_secs = 8
+rate_delay_secs = 0
+
+[scanners.windows_defender]
+enabled = true
+api_key = ""
+base_url = ""
+poll_interval_secs = 5
+rate_delay_secs = 0
+
+[scanners.die]
+enabled = true
+api_key = ""
+base_url = ""
+poll_interval_secs = 5
+rate_delay_secs = 0
+
+[scanners.capa]
+enabled = true
+api_key = ""
+base_url = ""
+poll_interval_secs = 5
+rate_delay_secs = 0
+
+[scanners.floss]
+enabled = true
+api_key = ""
+base_url = ""
+poll_interval_secs = 5
+rate_delay_secs = 0
+
+[ai]
+provider = "gemini"
+api_key = "YOUR_AI_API_KEY"
+base_url = ""
+model = ""
+timeout_secs = 60
+
+[preferences]
+auto_open_html = false
+save_to_desktop = false
+allow_upload_by_default = true
+enable_local_pe_yarax = true
+
+[ui]
+ui_scale = 1.0
+font_size = 13.0
+accent_theme = "cyber_cyan"
+show_cyber_grid = true
+compact_mode = false
+expand_technical_by_default = false
+sidebar_width = 240.0

@@ -1,0 +1,5680 @@
+//! Organized Cyber-SOC Desktop GUI — Left Sidebar + Summary Tab + Per-Scanner Tabs + Multi-API Config.
+
+use crate::ai_analyst::{build_compact_telemetry, AiAnalyst, ThreatAnalysisResult};
+use crate::config::{
+    export_encrypted_config, import_encrypted_config, is_encrypted_backup_file, save_config,
+    AiProvider, AppConfig, AppPaths, ScannerProvider,
+};
+use crate::reporter::{generate_markdown_report, save_reports};
+use crate::scanner::{
+    collect_multi_scan_intelligence, find_bundled_tool, run_one_scanner, DetectionEntry,
+    MultiScanBundle, ScannerRunResult,
+};
+use crate::static_analyzer::{run_local_static_analysis_opts, LocalStaticReport};
+use chrono::Local;
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect,
+    RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Vec2,
+};
+use serde_json::Value;
+use std::f32::consts::TAU;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+// ── Cyber-SOC Neon Palette ────────────────────────────────────────────────────
+const BG_VOID: Color32 = Color32::from_rgb(5, 8, 15);
+const BG_SIDEBAR: Color32 = Color32::from_rgb(8, 13, 24);
+const BG_PANEL: Color32 = Color32::from_rgb(11, 18, 32);
+const BG_PANEL_ALT: Color32 = Color32::from_rgb(15, 25, 44);
+const BORDER_DIM: Color32 = Color32::from_rgb(28, 46, 78);
+const GRID_LINE: Color32 = Color32::from_rgb(12, 23, 40);
+
+const NEON_CYAN: Color32 = Color32::from_rgb(0, 240, 255);
+const NEON_GREEN: Color32 = Color32::from_rgb(5, 255, 161);
+const NEON_RED: Color32 = Color32::from_rgb(255, 42, 109);
+const NEON_AMBER: Color32 = Color32::from_rgb(252, 211, 45);
+const NEON_PURPLE: Color32 = Color32::from_rgb(184, 77, 255);
+const TEXT_BRIGHT: Color32 = Color32::from_rgb(232, 244, 255);
+const TEXT_MUTED: Color32 = Color32::from_rgb(124, 150, 184);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarPage {
+    Dashboard,
+    AiChat,
+    ApiConfig,
+    UiSettings,
+    History,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResultTab {
+    Summary,
+    Scanner(usize),
+    LocalStatic,
+}
+
+#[derive(Clone)]
+struct CompletedScan {
+    filepath: Option<PathBuf>,
+    local: LocalStaticReport,
+    local_enabled: bool,
+    local_elapsed_ms: u64,
+    bundle: MultiScanBundle,
+    analysis: ThreatAnalysisResult,
+    ai_provider: String,
+    model_used: String,
+    compact_telemetry: Value,
+    report_dir: PathBuf,
+    html_path: PathBuf,
+}
+
+#[derive(Clone)]
+struct HistoryEntry {
+    folder_name: String,
+    dir: PathBuf,
+    html_path: PathBuf,
+    json_path: PathBuf,
+    file_name: String,
+    verdict: String,
+    risk_score: u8,
+    scanners_label: String,
+    generated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BackupModalMode {
+    Export,
+    Import(PathBuf),
+}
+
+#[derive(Clone)]
+enum BatchItemStatus {
+    Queued,
+    Scanning,
+    Done(Box<CompletedScan>),
+    Failed(String),
+}
+
+#[derive(Clone)]
+struct BatchItem {
+    path: PathBuf,
+    rel_label: String,
+    status: BatchItemStatus,
+}
+
+enum GuiEvent {
+    Phase(u8, String),
+    Log(String),
+    ScanDone(Box<CompletedScan>),
+    ScanFailed(String),
+    SingleStatus(String),
+    SingleScanDone {
+        idx: usize,
+        result: ScannerRunResult,
+        analysis: Option<ThreatAnalysisResult>,
+        model_used: Option<String>,
+        compact_telemetry: Value,
+        report_dir: Option<PathBuf>,
+        html_path: Option<PathBuf>,
+    },
+    SingleScanFailed(String),
+    BatchItemStarted(usize, String),
+    BatchItemDone(usize, Box<CompletedScan>),
+    BatchItemFailed(usize, String),
+    BatchAllDone,
+    ChatReply(String, String),
+    ChatFailed(String),
+}
+
+pub struct CyberScannerApp {
+    rt: Arc<tokio::runtime::Runtime>,
+    paths: AppPaths,
+    cfg: AppConfig,
+
+    page: SidebarPage,
+    result_tab: ResultTab,
+
+    opt_deep: bool,
+    opt_no_upload: bool,
+
+    scanning: bool,
+    single_scanning: Option<(usize, String)>,
+    scan_phase: u8,
+    scan_status: String,
+    scan_started_at: Option<Instant>,
+    target_path_label: String,
+    live_logs: Vec<String>,
+    last_error: Option<String>,
+    toast: Option<(String, Color32, Instant)>,
+
+    // Drop-a-Folder Multi-File Batch Audit Queue
+    batch_folder_name: Option<String>,
+    batch_items: Vec<BatchItem>,
+    batch_running: bool,
+    batch_active_idx: Option<usize>,
+    batch_status: String,
+    batch_cancel: Arc<AtomicBool>,
+
+    current: Option<CompletedScan>,
+    av_filter: String,
+
+    chat_input: String,
+    chat_waiting: bool,
+    chat_history: Vec<(String, String)>,
+
+    show_keys: [bool; 12],
+    show_ai_key: bool,
+
+    // Encrypted Export / Import Settings modal state
+    backup_modal: Option<BackupModalMode>,
+    backup_pass: String,
+    backup_pass_confirm: String,
+    backup_show_pass: bool,
+    backup_error: Option<String>,
+
+    history_items: Vec<HistoryEntry>,
+
+    tx: Sender<GuiEvent>,
+    rx: Receiver<GuiEvent>,
+}
+
+pub fn launch_gui(
+    cfg: AppConfig,
+    paths: AppPaths,
+    initial_target: Option<PathBuf>,
+    open_config_first: bool,
+    deep: bool,
+    no_upload: bool,
+) -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
+        viewport: egui::ViewportBuilder::default()
+            .with_title("CrackOrTrap — Malware vs. Crack Analyzer")
+            .with_inner_size([1300.0, 840.0])
+            .with_min_inner_size([960.0, 620.0])
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "CrackOrTrap",
+        options,
+        Box::new(move |cc| {
+            apply_cyber_theme(&cc.egui_ctx, &cfg.ui);
+            let mut app = CyberScannerApp::new(cfg, paths, open_config_first, deep, no_upload);
+            if let Some(target) = initial_target {
+                if target.is_file() {
+                    app.start_scan(target, false);
+                } else if target.is_dir() {
+                    app.start_folder_scan(target);
+                }
+            }
+            Ok(Box::new(app))
+        }),
+    )
+}
+
+fn theme_accent(name: &str) -> Color32 {
+    match name {
+        "matrix_green" | "matrix" => NEON_GREEN,
+        "synthwave_purple" | "purple" => NEON_PURPLE,
+        "crimson_redline" | "crimson" => NEON_RED,
+        "amber_terminal" | "amber" => NEON_AMBER,
+        _ => NEON_CYAN,
+    }
+}
+
+fn apply_cyber_theme(ctx: &egui::Context, ui_cfg: &crate::config::UiSettings) {
+    let accent = theme_accent(&ui_cfg.accent_theme);
+    ctx.set_zoom_factor(ui_cfg.ui_scale.clamp(0.75, 1.75));
+
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_fill = BG_VOID;
+    visuals.panel_fill = BG_VOID;
+    visuals.faint_bg_color = BG_PANEL;
+    visuals.extreme_bg_color = Color32::from_rgb(4, 7, 13);
+    visuals.override_text_color = Some(TEXT_BRIGHT);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 45);
+    visuals.selection.stroke = Stroke::new(1.0_f32, accent);
+
+    visuals.widgets.noninteractive.bg_fill = BG_PANEL;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_DIM);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(4);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_BRIGHT);
+
+    visuals.widgets.inactive.bg_fill = BG_PANEL_ALT;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_DIM);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_BRIGHT);
+
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(20, 38, 66);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.2_f32, accent);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, accent);
+
+    visuals.widgets.active.bg_fill = Color32::from_rgb(10, 52, 76);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, accent);
+    visuals.widgets.active.corner_radius = CornerRadius::same(4);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+
+    ctx.set_visuals(visuals);
+
+    let base_fs = ui_cfg.font_size.clamp(10.0, 18.0);
+    let mut style = (*ctx.style()).clone();
+    style.text_styles.insert(egui::TextStyle::Body, FontId::proportional(base_fs));
+    style.text_styles.insert(egui::TextStyle::Button, FontId::monospace((base_fs - 1.0).max(9.5)));
+    style.text_styles.insert(egui::TextStyle::Monospace, FontId::monospace((base_fs - 1.0).max(9.5)));
+    style.text_styles.insert(egui::TextStyle::Small, FontId::proportional((base_fs - 2.0).max(9.0)));
+    style.text_styles.insert(egui::TextStyle::Heading, FontId::monospace(base_fs + 4.0));
+    style.spacing.item_spacing = if ui_cfg.compact_mode {
+        Vec2::new(6.0, 5.0)
+    } else {
+        Vec2::new(8.0, 8.0)
+    };
+    style.spacing.button_padding = if ui_cfg.compact_mode {
+        Vec2::new(9.0, 4.0)
+    } else {
+        Vec2::new(11.0, 6.0)
+    };
+    ctx.set_style(style);
+}
+
+impl CyberScannerApp {
+    fn new(
+        cfg: AppConfig,
+        paths: AppPaths,
+        open_config_first: bool,
+        deep: bool,
+        no_upload: bool,
+    ) -> Self {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime"),
+        );
+        let (tx, rx) = mpsc::channel();
+        let history_items = load_scan_history(&paths.reports_dir);
+
+        Self {
+            rt,
+            paths,
+            opt_no_upload: no_upload || !cfg.preferences.allow_upload_by_default,
+            cfg,
+            page: if open_config_first {
+                SidebarPage::ApiConfig
+            } else {
+                SidebarPage::Dashboard
+            },
+            result_tab: ResultTab::Summary,
+            opt_deep: deep,
+            scanning: false,
+            single_scanning: None,
+            scan_phase: 0,
+            scan_status: String::new(),
+            scan_started_at: None,
+            target_path_label: String::new(),
+            live_logs: Vec::new(),
+            last_error: None,
+            toast: None,
+            batch_folder_name: None,
+            batch_items: Vec::new(),
+            batch_running: false,
+            batch_active_idx: None,
+            batch_status: String::new(),
+            batch_cancel: Arc::new(AtomicBool::new(false)),
+            current: None,
+            av_filter: String::new(),
+            chat_input: String::new(),
+            chat_waiting: false,
+            chat_history: Vec::new(),
+            show_keys: [false; 12],
+            show_ai_key: false,
+            backup_modal: None,
+            backup_pass: String::new(),
+            backup_pass_confirm: String::new(),
+            backup_show_pass: false,
+            backup_error: None,
+            history_items,
+            tx,
+            rx,
+        }
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>, color: Color32) {
+        self.toast = Some((msg.into(), color, Instant::now()));
+    }
+
+    fn start_scan(&mut self, filepath: PathBuf, force_rescan: bool) {
+        if self.scanning {
+            self.set_toast("A scan is already running...", NEON_AMBER);
+            return;
+        }
+        if self.cfg.scanners.enabled_providers().is_empty()
+            && !self.cfg.preferences.enable_local_pe_yarax
+        {
+            self.set_toast("Enable at least one scanner in the sidebar first!", NEON_RED);
+            return;
+        }
+
+        self.page = SidebarPage::Dashboard;
+        self.result_tab = ResultTab::Summary;
+        self.scanning = true;
+        self.scan_phase = 1;
+        self.scan_started_at = Some(Instant::now());
+        self.target_path_label = filepath.display().to_string();
+        self.scan_status = "Initializing native static, PE & YARA-X engine...".into();
+        self.last_error = None;
+        self.live_logs.clear();
+        self.chat_history.clear();
+        self.push_log(format!(
+            "TARGET LOCKED :: {} | SCANNERS: {}",
+            filepath
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| filepath.display().to_string()),
+            self.cfg.enabled_scanner_summary()
+        ));
+
+        let tx = self.tx.clone();
+        let cfg = self.cfg.clone();
+        let rules_dir = self.paths.rules_dir.clone();
+        let reports_dir = self.paths.reports_dir.clone();
+        let allow_upload = !self.opt_no_upload;
+        let deep = self.opt_deep;
+
+        self.rt.spawn(async move {
+            let log = |m: String| {
+                let _ = tx.send(GuiEvent::Log(m));
+            };
+
+            // Phase 1: Local Static + PE + Authenticode + YARA-X (or fast hash-only if disabled)
+            let local_enabled = cfg.preferences.enable_local_pe_yarax;
+            let _ = tx.send(GuiEvent::Phase(
+                1,
+                if local_enabled {
+                    "Running native Rust hashes, PE inspection, Authenticode & YARA-X...".into()
+                } else {
+                    "Computing SHA-256 hash (Local PE & YARA-X disabled)...".into()
+                },
+            ));
+            let local_start = Instant::now();
+            let fp_c = filepath.clone();
+            let rd_c = rules_dir.clone();
+            let local_res = tokio::task::spawn_blocking(move || {
+                run_local_static_analysis_opts(&fp_c, &rd_c, local_enabled)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!(e))
+            .and_then(|r| r);
+
+            let local = match local_res {
+                Ok(l) => l,
+                Err(e) => {
+                    let _ = tx.send(GuiEvent::ScanFailed(format!("Local triage failed: {e:#}")));
+                    return;
+                }
+            };
+            let local_elapsed_ms = local_start.elapsed().as_millis() as u64;
+            log(format!(
+                "PHASE 1 OK :: {} | SHA-256 {}... | Entropy {} | YARA-X hits: {}",
+                local.size_human,
+                &local.sha256[..16],
+                local.overall_entropy,
+                local.yarax.matches.len()
+            ));
+
+            // Phase 2: Parallel Multi-Scanner Cloud Queries (skipped cleanly if offline local-only)
+            let bundle = if cfg.scanners.enabled_providers().is_empty() {
+                log("PHASE 2 SKIPPED :: Offline Local PE & YARA-X mode (no cloud scanners enabled)".into());
+                MultiScanBundle {
+                    sha256: local.sha256.clone(),
+                    results: vec![],
+                }
+            } else {
+                let _ = tx.send(GuiEvent::Phase(
+                    2,
+                    format!("Querying {} in parallel...", cfg.enabled_scanner_summary()),
+                ));
+                let tx_cb = tx.clone();
+                let bundle_res = collect_multi_scan_intelligence(
+                    &cfg,
+                    &filepath,
+                    &local.sha256,
+                    local.size_bytes,
+                    force_rescan,
+                    allow_upload,
+                    deep,
+                    Arc::new(move |msg: String| {
+                        let _ = tx_cb.send(GuiEvent::Phase(2, msg));
+                    }),
+                )
+                .await;
+
+                match bundle_res {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = tx.send(GuiEvent::ScanFailed(format!("Multi-scanner error: {e:#}")));
+                        return;
+                    }
+                }
+            };
+            let comb = bundle.combined_stats();
+            log(format!(
+                "PHASE 2 OK :: {}/{} scanners succeeded | Combined detections: {}/{}",
+                bundle.successful_count(),
+                bundle.results.len(),
+                comb.malicious,
+                comb.total()
+            ));
+
+            // Phase 3: Cross-Scanner AI Threat & Crack-vs-Non-Crack Synthesis
+            let _ = tx.send(GuiEvent::Phase(
+                3,
+                format!(
+                    "Synthesizing all scanner results with {}...",
+                    cfg.ai.provider.display_name()
+                ),
+            ));
+            let mut analyst = match AiAnalyst::new(cfg.ai.timeout_secs) {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = tx.send(GuiEvent::ScanFailed(format!("AI client init failed: {e:#}")));
+                    return;
+                }
+            };
+            let ai_res = analyst
+                .analyze(&cfg, &local, &bundle, |msg| {
+                    let _ = tx.send(GuiEvent::Phase(3, msg.to_string()));
+                })
+                .await;
+
+            let (analysis, model_used, compact_telemetry) = match ai_res {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = tx.send(GuiEvent::ScanFailed(format!("AI analysis error: {e:#}")));
+                    return;
+                }
+            };
+            log(format!(
+                "PHASE 3 OK :: Verdict={} | Risk={}/100 | NonCrack={} | Model={}",
+                analysis.verdict,
+                analysis.risk_score,
+                analysis.has_non_crack_behavior,
+                model_used
+            ));
+
+            let ai_provider = cfg.ai.provider.as_str().to_string();
+            let saved = match save_reports(
+                &reports_dir,
+                &local,
+                &bundle,
+                &analysis,
+                &ai_provider,
+                &model_used,
+                cfg.preferences.save_to_desktop,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = tx.send(GuiEvent::ScanFailed(format!("Failed saving reports: {e:#}")));
+                    return;
+                }
+            };
+
+            if cfg.preferences.auto_open_html {
+                let _ = open::that(&saved.html);
+            }
+
+            let _ = tx.send(GuiEvent::ScanDone(Box::new(CompletedScan {
+                filepath: Some(filepath),
+                local,
+                local_enabled,
+                local_elapsed_ms,
+                bundle,
+                analysis,
+                ai_provider,
+                model_used,
+                compact_telemetry,
+                report_dir: saved.dir,
+                html_path: saved.html,
+            })));
+        });
+    }
+
+    /// Re-scan the current file using ONLY one specific scanner tab (updates that tab + refreshes Summary).
+    fn start_single_scanner_scan(&mut self, idx: usize, provider: ScannerProvider) {
+        if self.scanning || self.single_scanning.is_some() {
+            self.set_toast("A scan is already running...", NEON_AMBER);
+            return;
+        }
+        let Some(cur) = self.current.clone() else {
+            return;
+        };
+        let filepath = match cur.filepath.clone() {
+            Some(fp) if fp.is_file() => fp,
+            _ => match rfd::FileDialog::new().pick_file() {
+                Some(fp) => fp,
+                None => return,
+            },
+        };
+
+        let short = provider.short_label().to_string();
+        self.single_scanning = Some((idx, format!("Scanning with {short} only...")));
+        self.set_toast(format!("Scanning ONLY with {short}..."), NEON_CYAN);
+
+        let tx = self.tx.clone();
+        let cfg = self.cfg.clone();
+        let reports_dir = self.paths.reports_dir.clone();
+        let allow_upload = !self.opt_no_upload;
+        let deep = self.opt_deep;
+        let sha256 = cur.local.sha256.clone();
+        let size_bytes = cur.local.size_bytes;
+
+        self.rt.spawn(async move {
+            let tx_cb = tx.clone();
+            let res = run_one_scanner(
+                &cfg,
+                provider,
+                &filepath,
+                &sha256,
+                size_bytes,
+                true,
+                allow_upload,
+                deep,
+                Arc::new(move |msg: String| {
+                    let _ = tx_cb.send(GuiEvent::SingleStatus(msg));
+                }),
+            )
+            .await;
+
+            let sr = match res {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = tx.send(GuiEvent::SingleScanFailed(format!("{e:#}")));
+                    return;
+                }
+            };
+
+            let mut updated_bundle = cur.bundle.clone();
+            if idx < updated_bundle.results.len() {
+                updated_bundle.results[idx] = sr.clone();
+            } else {
+                updated_bundle.results.push(sr.clone());
+            }
+
+            let compact = build_compact_telemetry(&cur.local, &updated_bundle);
+
+            // Re-synthesize AI Summary with the updated scanner's fresh data (best-effort)
+            let _ = tx.send(GuiEvent::SingleStatus(format!(
+                "[{short}] Complete — refreshing AI Summary..."
+            )));
+            let mut new_analysis = None;
+            let mut new_model = None;
+            let mut new_dir = None;
+            let mut new_html = None;
+
+            if let Ok(mut analyst) = AiAnalyst::new(cfg.ai.timeout_secs) {
+                if let Ok((an, mdl, _)) = analyst
+                    .analyze(&cfg, &cur.local, &updated_bundle, |msg| {
+                        let _ = tx.send(GuiEvent::SingleStatus(format!("AI: {msg}")));
+                    })
+                    .await
+                {
+                    let ai_provider = cfg.ai.provider.as_str().to_string();
+                    if let Ok(saved) = save_reports(
+                        &reports_dir,
+                        &cur.local,
+                        &updated_bundle,
+                        &an,
+                        &ai_provider,
+                        &mdl,
+                        cfg.preferences.save_to_desktop,
+                    ) {
+                        new_dir = Some(saved.dir);
+                        new_html = Some(saved.html);
+                    }
+                    new_analysis = Some(an);
+                    new_model = Some(mdl);
+                }
+            }
+
+            let _ = tx.send(GuiEvent::SingleScanDone {
+                idx,
+                result: sr,
+                analysis: new_analysis,
+                model_used: new_model,
+                compact_telemetry: compact,
+                report_dir: new_dir,
+                html_path: new_html,
+            });
+        });
+    }
+
+    fn send_chat_question(&mut self, question: String) {
+        let q = question.trim().to_string();
+        if q.is_empty() || self.chat_waiting {
+            return;
+        }
+        let Some(ref cur) = self.current else {
+            return;
+        };
+        self.chat_waiting = true;
+        self.chat_input.clear();
+
+        let tx = self.tx.clone();
+        let cfg = self.cfg.clone();
+        let compact = cur.compact_telemetry.clone();
+        let init_analysis = cur.analysis.clone();
+        let hist = self.chat_history.clone();
+        let active_model = cur.model_used.clone();
+
+        self.rt.spawn(async move {
+            match AiAnalyst::new(cfg.ai.timeout_secs) {
+                Ok(mut analyst) => {
+                    analyst.active_model = active_model;
+                    match analyst
+                        .ask_followup(&cfg, &q, &compact, &init_analysis, &hist)
+                        .await
+                    {
+                        Ok(reply) => {
+                            let _ = tx.send(GuiEvent::ChatReply(q, reply));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(GuiEvent::ChatFailed(format!("{e:#}")));
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(GuiEvent::ChatFailed(format!("{e:#}")));
+                }
+            }
+        });
+    }
+
+    fn push_log(&mut self, msg: String) {
+        let ts = Local::now().format("%H:%M:%S");
+        self.live_logs.push(format!("[{ts}] {msg}"));
+        if self.live_logs.len() > 100 {
+            self.live_logs.remove(0);
+        }
+    }
+
+    fn drain_events(&mut self) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                GuiEvent::Phase(p, msg) => {
+                    if p != self.scan_phase || msg != self.scan_status {
+                        self.scan_phase = p;
+                        self.scan_status = msg.clone();
+                        self.push_log(format!("PHASE {p}/3 :: {msg}"));
+                    }
+                }
+                GuiEvent::Log(m) => self.push_log(m),
+                GuiEvent::ScanDone(done) => {
+                    self.scanning = false;
+                    self.scan_phase = 3;
+                    self.current = Some(*done);
+                    self.result_tab = ResultTab::Summary;
+                    self.history_items = load_scan_history(&self.paths.reports_dir);
+                    self.set_toast("ALL SCANNERS COMPLETE — SUMMARY READY", NEON_GREEN);
+                }
+                GuiEvent::ScanFailed(err) => {
+                    self.scanning = false;
+                    self.last_error = Some(err.clone());
+                    self.push_log(format!("ERROR :: {err}"));
+                    self.set_toast("SCAN FAILED — CHECK ERROR / API CONFIG", NEON_RED);
+                }
+                GuiEvent::SingleStatus(msg) => {
+                    if let Some((idx, _)) = self.single_scanning {
+                        self.single_scanning = Some((idx, msg));
+                    }
+                }
+                GuiEvent::SingleScanDone {
+                    idx,
+                    result,
+                    analysis,
+                    model_used,
+                    compact_telemetry,
+                    report_dir,
+                    html_path,
+                } => {
+                    let label = result.short_label.clone();
+                    self.single_scanning = None;
+                    if let Some(ref mut cur) = self.current {
+                        if idx < cur.bundle.results.len() {
+                            cur.bundle.results[idx] = result;
+                        }
+                        cur.compact_telemetry = compact_telemetry;
+                        if let Some(an) = analysis {
+                            cur.analysis = an;
+                        }
+                        if let Some(mdl) = model_used {
+                            cur.model_used = mdl;
+                        }
+                        if let Some(d) = report_dir {
+                            cur.report_dir = d;
+                        }
+                        if let Some(h) = html_path {
+                            cur.html_path = h;
+                        }
+                    }
+                    self.history_items = load_scan_history(&self.paths.reports_dir);
+                    self.set_toast(format!("{label} scan complete & Summary updated!"), NEON_GREEN);
+                }
+                GuiEvent::SingleScanFailed(err) => {
+                    self.single_scanning = None;
+                    self.set_toast(format!("Single scanner error: {err}"), NEON_RED);
+                }
+                GuiEvent::BatchItemStarted(idx, label) => {
+                    if let Some(item) = self.batch_items.get_mut(idx) {
+                        item.status = BatchItemStatus::Scanning;
+                    }
+                    self.batch_status = format!(
+                        "Auditing [{}/{}] {}",
+                        idx + 1,
+                        self.batch_items.len(),
+                        label
+                    );
+                }
+                GuiEvent::BatchItemDone(idx, done) => {
+                    if let Some(item) = self.batch_items.get_mut(idx) {
+                        item.status = BatchItemStatus::Done(done.clone());
+                    }
+                    if self.current.is_none() {
+                        self.current = Some(*done);
+                        self.batch_active_idx = Some(idx);
+                        self.result_tab = ResultTab::Summary;
+                    }
+                    self.history_items = load_scan_history(&self.paths.reports_dir);
+                }
+                GuiEvent::BatchItemFailed(idx, err) => {
+                    if let Some(item) = self.batch_items.get_mut(idx) {
+                        item.status = BatchItemStatus::Failed(err);
+                    }
+                }
+                GuiEvent::BatchAllDone => {
+                    self.batch_running = false;
+                    let done_n = self
+                        .batch_items
+                        .iter()
+                        .filter(|i| matches!(i.status, BatchItemStatus::Done(_)))
+                        .count();
+                    self.batch_status = format!("Folder audit complete ({done_n}/{} scanned)", self.batch_items.len());
+                    self.set_toast(self.batch_status.clone(), NEON_GREEN);
+                }
+                GuiEvent::ChatReply(q, a) => {
+                    self.chat_waiting = false;
+                    self.chat_history.push((q, a));
+                }
+                GuiEvent::ChatFailed(e) => {
+                    self.chat_waiting = false;
+                    self.set_toast(format!("AI Chat error: {e}"), NEON_RED);
+                }
+            }
+        }
+    }
+
+    fn apply_scan_preset(&mut self, preset: &str) {
+        match preset {
+            "quick" => {
+                for p in ScannerProvider::ALL {
+                    let on = matches!(
+                        p,
+                        ScannerProvider::Virustotal
+                            | ScannerProvider::Malwarebazaar
+                            | ScannerProvider::Threatfox
+                            | ScannerProvider::WindowsDefender
+                            | ScannerProvider::Die
+                    );
+                    self.cfg.scanners.get_mut(p).enabled = on;
+                }
+                self.cfg.preferences.enable_local_pe_yarax = true;
+                let _ = save_config(&self.paths.config_path, &self.cfg);
+                self.set_toast("Preset QUICK (~5s): VT + MB + TF + Defender + DIE + Local PE/YARA", NEON_CYAN);
+            }
+            "deep" => {
+                for p in ScannerProvider::ALL {
+                    let has_key = !self.cfg.scanners.get(p).api_key.trim().is_empty();
+                    let on = p.is_local_only()
+                        || !p.requires_api_key()
+                        || has_key;
+                    self.cfg.scanners.get_mut(p).enabled = on;
+                }
+                self.cfg.preferences.enable_local_pe_yarax = true;
+                let _ = save_config(&self.paths.config_path, &self.cfg);
+                self.set_toast("Preset DEEP (Full): All configured cloud + offline scanners ON", NEON_PURPLE);
+            }
+            "offline" => {
+                for p in ScannerProvider::ALL {
+                    self.cfg.scanners.get_mut(p).enabled = p.is_local_only();
+                }
+                self.cfg.preferences.enable_local_pe_yarax = true;
+                self.opt_no_upload = true;
+                let _ = save_config(&self.paths.config_path, &self.cfg);
+                self.set_toast("Preset OFFLINE (Zero Upload): Defender + DIE + capa + FLOSS + YARA-X", NEON_GREEN);
+            }
+            _ => {}
+        }
+    }
+
+    fn start_folder_scan(&mut self, folder: PathBuf) {
+        if self.scanning || self.batch_running {
+            self.set_toast("A scan or folder audit is already running...", NEON_AMBER);
+            return;
+        }
+        if self.cfg.scanners.enabled_providers().is_empty()
+            && !self.cfg.preferences.enable_local_pe_yarax
+        {
+            self.set_toast("Enable at least one scanner in the sidebar first!", NEON_RED);
+            return;
+        }
+
+        let targets = collect_folder_targets(&folder, 20);
+        if targets.is_empty() {
+            self.set_toast(
+                "No auditable files (.exe/.dll/.msi/.lnk/.bat/.ps1/.zip/.7z/.rar/.iso) found in folder",
+                NEON_AMBER,
+            );
+            return;
+        }
+
+        let folder_name = folder
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| folder.display().to_string());
+
+        self.batch_folder_name = Some(folder_name.clone());
+        self.batch_items = targets
+            .iter()
+            .map(|(p, rel)| BatchItem {
+                path: p.clone(),
+                rel_label: rel.clone(),
+                status: BatchItemStatus::Queued,
+            })
+            .collect();
+        self.batch_running = true;
+        self.batch_active_idx = None;
+        self.batch_status = format!("Queued {} files from {folder_name}...", self.batch_items.len());
+        self.batch_cancel = Arc::new(AtomicBool::new(false));
+        self.current = None;
+        self.last_error = None;
+        self.page = SidebarPage::Dashboard;
+        self.result_tab = ResultTab::Summary;
+
+        let cfg = self.cfg.clone();
+        let rules_dir = self.paths.rules_dir.clone();
+        let reports_dir = self.paths.reports_dir.clone();
+        let allow_upload = !self.opt_no_upload;
+        let deep = self.opt_deep;
+        let tx = self.tx.clone();
+        let cancel = self.batch_cancel.clone();
+
+        self.rt.spawn(async move {
+            let local_enabled = cfg.preferences.enable_local_pe_yarax;
+            for (idx, (filepath, rel_label)) in targets.into_iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send(GuiEvent::BatchItemFailed(idx, "Cancelled".into()));
+                    continue;
+                }
+                let _ = tx.send(GuiEvent::BatchItemStarted(idx, rel_label.clone()));
+
+                let fp_c = filepath.clone();
+                let rd_c = rules_dir.clone();
+                let local_started = Instant::now();
+                let local_res = tokio::task::spawn_blocking(move || {
+                    run_local_static_analysis_opts(&fp_c, &rd_c, local_enabled)
+                })
+                .await;
+
+                let local = match local_res {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => {
+                        let _ = tx.send(GuiEvent::BatchItemFailed(idx, format!("Static error: {e:#}")));
+                        continue;
+                    }
+                    Err(e) => {
+                        let _ = tx.send(GuiEvent::BatchItemFailed(idx, format!("Task error: {e}")));
+                        continue;
+                    }
+                };
+                let local_elapsed_ms = local_started.elapsed().as_millis() as u64;
+
+                let bundle = if cfg.scanners.enabled_providers().is_empty() {
+                    MultiScanBundle {
+                        sha256: local.sha256.clone(),
+                        results: vec![],
+                    }
+                } else {
+                    match collect_multi_scan_intelligence(
+                        &cfg,
+                        &filepath,
+                        &local.sha256,
+                        local.size_bytes,
+                        false,
+                        allow_upload,
+                        deep,
+                        Arc::new(|_: String| {}),
+                    )
+                    .await
+                    {
+                        Ok(b) => b,
+                        Err(e) => {
+                            let _ = tx.send(GuiEvent::BatchItemFailed(idx, format!("Scanner error: {e:#}")));
+                            continue;
+                        }
+                    }
+                };
+
+                let mut analyst = match AiAnalyst::new(cfg.ai.timeout_secs) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        let _ = tx.send(GuiEvent::BatchItemFailed(idx, format!("AI init error: {e:#}")));
+                        continue;
+                    }
+                };
+                let (analysis, model_used, compact_telemetry) =
+                    match analyst.analyze(&cfg, &local, &bundle, |_| {}).await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let _ = tx.send(GuiEvent::BatchItemFailed(idx, format!("AI error: {e:#}")));
+                            continue;
+                        }
+                    };
+
+                let ai_provider = cfg.ai.provider.as_str().to_string();
+                let saved = match save_reports(
+                    &reports_dir,
+                    &local,
+                    &bundle,
+                    &analysis,
+                    &ai_provider,
+                    &model_used,
+                    false,
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = tx.send(GuiEvent::BatchItemFailed(idx, format!("Report error: {e:#}")));
+                        continue;
+                    }
+                };
+
+                let _ = tx.send(GuiEvent::BatchItemDone(
+                    idx,
+                    Box::new(CompletedScan {
+                        filepath: Some(filepath),
+                        local,
+                        local_enabled,
+                        local_elapsed_ms,
+                        bundle,
+                        analysis,
+                        ai_provider,
+                        model_used,
+                        compact_telemetry,
+                        report_dir: saved.dir,
+                        html_path: saved.html,
+                    }),
+                ));
+            }
+            let _ = tx.send(GuiEvent::BatchAllDone);
+        });
+    }
+
+    fn load_history_into_hud(&mut self, entry: &HistoryEntry) {
+        match fs::read_to_string(&entry.json_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        {
+            Some(v) => {
+                let local = v
+                    .get("local_static")
+                    .and_then(|x| serde_json::from_value::<LocalStaticReport>(x.clone()).ok());
+                let analysis = v
+                    .get("ai_analysis")
+                    .and_then(|x| serde_json::from_value::<ThreatAnalysisResult>(x.clone()).ok());
+                // Support both new multi_scanner bundle and legacy single cloud_scanner reports
+                let bundle = v
+                    .get("multi_scanner")
+                    .and_then(|x| serde_json::from_value::<MultiScanBundle>(x.clone()).ok())
+                    .or_else(|| {
+                        let single = v.get("cloud_scanner").and_then(|x| {
+                            serde_json::from_value::<crate::scanner::ScanIntelligence>(x.clone()).ok()
+                        })?;
+                        Some(MultiScanBundle {
+                            sha256: single.sha256.clone(),
+                            results: vec![ScannerRunResult {
+                                provider: ScannerProvider::Virustotal,
+                                provider_name: single.provider.clone(),
+                                short_label: single.provider.clone(),
+                                intel: Some(single),
+                                error: None,
+                                elapsed_ms: 0,
+                            }],
+                        })
+                    });
+
+                if let (Some(local), Some(bundle), Some(analysis)) = (local, bundle, analysis) {
+                    let ai_provider = v
+                        .get("ai_provider")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("gemini")
+                        .to_string();
+                    let model_used = v
+                        .get("ai_model")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("unknown")
+                        .to_string();
+                    let compact_telemetry = build_compact_telemetry(&local, &bundle);
+                    let fp = PathBuf::from(&local.file_path);
+                    let local_enabled = local.yarax.available || local.pe_analysis.is_some();
+                    self.current = Some(CompletedScan {
+                        filepath: if fp.is_file() { Some(fp) } else { None },
+                        local,
+                        local_enabled,
+                        local_elapsed_ms: 0,
+                        bundle,
+                        analysis,
+                        ai_provider,
+                        model_used,
+                        compact_telemetry,
+                        report_dir: entry.dir.clone(),
+                        html_path: entry.html_path.clone(),
+                    });
+                    self.chat_history.clear();
+                    self.page = SidebarPage::Dashboard;
+                    self.result_tab = ResultTab::Summary;
+                    self.set_toast(format!("Loaded {}", entry.file_name), NEON_CYAN);
+                } else {
+                    self.set_toast("Opening legacy HTML report", NEON_AMBER);
+                    let _ = open::that(&entry.html_path);
+                }
+            }
+            None => self.set_toast("Failed to read report JSON", NEON_RED),
+        }
+    }
+}
+
+impl eframe::App for CyberScannerApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_events();
+
+        if self.scanning || self.batch_running || self.single_scanning.is_some() || self.chat_waiting {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        if let Some((_, _, t)) = &self.toast {
+            if t.elapsed() > Duration::from_secs(4) {
+                self.toast = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        }
+
+        // Native OS drag-and-drop anywhere on the window (files OR entire folders!)
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if let Some(first_file) = dropped.into_iter().find_map(|f| f.path) {
+            if first_file.is_file() {
+                self.start_scan(first_file, false);
+            } else if first_file.is_dir() {
+                self.start_folder_scan(first_file);
+            }
+        }
+
+        let theme_col = theme_accent(&self.cfg.ui.accent_theme);
+
+        // ── LEFT SIDEBAR NAVIGATION & QUICK SCANNER TOGGLES (RESIZABLE!) ─────
+        let side_resp = egui::SidePanel::left("cyber_sidebar")
+            .resizable(true)
+            .default_width(self.cfg.ui.sidebar_width.clamp(190.0, 420.0))
+            .width_range(190.0..=420.0)
+            .frame(
+                Frame::new()
+                    .fill(BG_SIDEBAR)
+                    .inner_margin(Margin::same(12))
+                    .stroke(Stroke::new(1.0_f32, BORDER_DIM)),
+            )
+            .show(ctx, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("cyber_sidebar_main_scroll")
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| {
+                        // Brand block
+                        ui.label(
+                            RichText::new("◈ CrackOrTrap")
+                                .font(FontId::new(15.5, FontFamily::Monospace))
+                                .color(theme_col)
+                                .strong(),
+                        );
+                        ui.label(
+                            RichText::new(format!("MALWARE vs CRACK HUD v{}", env!("CARGO_PKG_VERSION")))
+                                .font(FontId::monospace(10.0))
+                                .color(TEXT_MUTED),
+                        );
+                        ui.add_space(10.0);
+
+                        // Primary Scan File + Scan Folder Buttons
+                        ui.horizontal(|ui| {
+                            let busy = self.scanning || self.batch_running;
+                            let scan_btn = egui::Button::new(
+                                RichText::new(" + FILE ")
+                                    .font(FontId::monospace(12.0))
+                                    .color(BG_VOID)
+                                    .strong(),
+                            )
+                            .fill(theme_col)
+                            .corner_radius(CornerRadius::same(4));
+                            if ui
+                                .add_enabled(!busy, scan_btn)
+                                .on_hover_text(
+                                    "Pick a file from your PC to scan with all checked scanners.\n\
+                                     Read-only: the file is NEVER executed.",
+                                )
+                                .clicked()
+                            {
+                                if let Some(path) = rfd::FileDialog::new().pick_file() {
+                                    self.start_scan(path, false);
+                                }
+                            }
+
+                            let folder_btn = egui::Button::new(
+                                RichText::new(" + FOLDER ")
+                                    .font(FontId::monospace(11.5))
+                                    .color(theme_col)
+                                    .strong(),
+                            )
+                            .fill(BG_PANEL_ALT)
+                            .stroke(Stroke::new(1.0_f32, theme_col))
+                            .corner_radius(CornerRadius::same(4));
+                            if ui
+                                .add_enabled(!busy, folder_btn)
+                                .on_hover_text(
+                                    "Audit an entire folder (e.g. a downloaded game or crack release).\n\
+                                     Automatically queues all .exe, .dll, .msi, .lnk, scripts, and archives (up to 20 files).",
+                                )
+                                .clicked()
+                            {
+                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                    self.start_folder_scan(dir);
+                                }
+                            }
+                        });
+
+                        ui.add_space(12.0);
+                        ui.label(RichText::new("WORKSPACE").font(FontId::monospace(9.5)).color(TEXT_MUTED));
+                        ui.add_space(4.0);
+
+                        sidebar_nav_btn(
+                            ui,
+                            "◉",
+                            "Dashboard",
+                            None,
+                            SidebarPage::Dashboard,
+                            &mut self.page,
+                            theme_col,
+                            "Main results view: unified Summary tab + dedicated tabs for each scanner.",
+                        );
+                        sidebar_nav_btn(
+                            ui,
+                            "◆",
+                            "AI Analyst",
+                            Some(self.chat_history.len()),
+                            SidebarPage::AiChat,
+                            &mut self.page,
+                            theme_col,
+                            "Ask follow-up questions to the AI about the currently scanned file.",
+                        );
+                        sidebar_nav_btn(
+                            ui,
+                            "◷",
+                            "History",
+                            Some(self.history_items.len()),
+                            SidebarPage::History,
+                            &mut self.page,
+                            theme_col,
+                            "Browse past scans saved in reports/ and reload any scan back into the HUD.",
+                        );
+
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("CONFIGURATION").font(FontId::monospace(9.5)).color(TEXT_MUTED));
+                        ui.add_space(4.0);
+
+                        sidebar_nav_btn(
+                            ui,
+                            "⚙",
+                            "API & Scanners",
+                            None,
+                            SidebarPage::ApiConfig,
+                            &mut self.page,
+                            theme_col,
+                            "Edit API keys, custom URLs, and switch Scanner or AI providers (Gemini, OpenAI, LM Studio, Ollama, Claude).",
+                        );
+                        sidebar_nav_btn(
+                            ui,
+                            "≡",
+                            "UI & Settings",
+                            None,
+                            SidebarPage::UiSettings,
+                            &mut self.page,
+                            theme_col,
+                            "Customize display DPI zoom, font size, cyber accent color theme, sidebar width, and app preferences.",
+                        );
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        // Quick Multi-Scanner Selector — all 12 scanners + 1-Click Presets!
+                        ui.label(
+                            RichText::new("ACTIVE SCANNERS")
+                                .font(FontId::monospace(10.5))
+                                .color(theme_col)
+                                .strong(),
+                        )
+                        .on_hover_text("Check any combination of scanners—all checked scanners run in parallel and get their own result tab.");
+                        ui.add_space(4.0);
+
+                        // 1-Click Scan Presets (Quick / Deep / Offline)
+                        ui.horizontal(|ui| {
+                            let q_btn = egui::Button::new(
+                                RichText::new("QUICK")
+                                    .font(FontId::monospace(9.5))
+                                    .color(NEON_CYAN)
+                                    .strong(),
+                            )
+                            .fill(BG_PANEL_ALT)
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 240, 255, 130)))
+                            .corner_radius(CornerRadius::same(3));
+                            if ui
+                                .add(q_btn)
+                                .on_hover_text("Quick (~5s): VirusTotal + MalwareBazaar + ThreatFox + Win Defender + Detect It Easy + Local PE/YARA-X")
+                                .clicked()
+                            {
+                                self.apply_scan_preset("quick");
+                            }
+
+                            let d_btn = egui::Button::new(
+                                RichText::new("DEEP")
+                                    .font(FontId::monospace(9.5))
+                                    .color(NEON_PURPLE)
+                                    .strong(),
+                            )
+                            .fill(BG_PANEL_ALT)
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(184, 77, 255, 140)))
+                            .corner_radius(CornerRadius::same(3));
+                            if ui
+                                .add(d_btn)
+                                .on_hover_text("Deep (Full): Enables ALL configured cloud sandboxes + ALL offline engines (Defender, DIE, capa, FLOSS, YARA-X)")
+                                .clicked()
+                            {
+                                self.apply_scan_preset("deep");
+                            }
+
+                            let o_btn = egui::Button::new(
+                                RichText::new("OFFLINE")
+                                    .font(FontId::monospace(9.5))
+                                    .color(NEON_GREEN)
+                                    .strong(),
+                            )
+                            .fill(BG_PANEL_ALT)
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(5, 255, 161, 130)))
+                            .corner_radius(CornerRadius::same(3));
+                            if ui
+                                .add(o_btn)
+                                .on_hover_text("Offline (Zero Upload): ONLY local tools — Win Defender + Detect It Easy + Mandiant capa + FLOSS + Local PE/YARA-X")
+                                .clicked()
+                            {
+                                self.apply_scan_preset("offline");
+                            }
+                        });
+                        ui.add_space(5.0);
+
+                        let mut toggled = false;
+                        for p in ScannerProvider::ALL {
+                            let prof = self.cfg.scanners.get_mut(p);
+                            let needs_key = p.requires_api_key() && prof.api_key.trim().is_empty();
+                            let led_col = if !prof.enabled {
+                                BORDER_DIM
+                            } else if needs_key {
+                                NEON_AMBER
+                            } else if p.is_local_only() {
+                                NEON_PURPLE
+                            } else {
+                                NEON_GREEN
+                            };
+                            let tip = scanner_tooltip(p);
+                            let portal_url = p.api_portal_url();
+
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut prof.enabled, "").on_hover_text(&tip).changed() {
+                                    toggled = true;
+                                }
+                                ui.label(RichText::new("●").font(FontId::monospace(10.0)).color(led_col))
+                                    .on_hover_text(if !prof.enabled {
+                                        "Disabled"
+                                    } else if needs_key {
+                                        "Enabled, but API key is missing — click the scanner name to get your API key"
+                                    } else if p.is_local_only() {
+                                        "Enabled (offline, no API key needed)"
+                                    } else {
+                                        "Enabled and ready"
+                                    });
+                                let name_text = if portal_url.is_some() {
+                                    format!("{} ↗", p.short_label())
+                                } else {
+                                    p.short_label().to_string()
+                                };
+                                let mut lbl_resp = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(name_text)
+                                            .font(FontId::monospace(11.0))
+                                            .color(if prof.enabled { TEXT_BRIGHT } else { TEXT_MUTED }),
+                                    )
+                                    .sense(if portal_url.is_some() {
+                                        Sense::click()
+                                    } else {
+                                        Sense::hover()
+                                    }),
+                                );
+                                if portal_url.is_some() {
+                                    lbl_resp = lbl_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                }
+                                let lbl_resp = lbl_resp.on_hover_text(&tip);
+                                if let Some(url) = portal_url {
+                                    if lbl_resp.clicked() {
+                                        let _ = open::that(url);
+                                    }
+                                }
+                            });
+                            if prof.enabled && needs_key {
+                                ui.label(
+                                    RichText::new("   ↳ API key needed")
+                                        .font(FontId::monospace(9.5))
+                                        .color(NEON_AMBER),
+                                );
+                            }
+                        }
+
+                        // Local PE & YARA-X offline scanner checkbox right alongside all other scanners!
+                        let local_on = self.cfg.preferences.enable_local_pe_yarax;
+                        let local_tip = "100% offline scan on your PC: inspects Windows PE structure, digital signature, ZIP contents, and VirusTotal YARA-X pattern rules.\nRead-only: never executes the file.";
+                        ui.horizontal(|ui| {
+                            if ui
+                                .checkbox(&mut self.cfg.preferences.enable_local_pe_yarax, "")
+                                .on_hover_text(local_tip)
+                                .changed()
+                            {
+                                toggled = true;
+                            }
+                            ui.label(
+                                RichText::new("●")
+                                    .font(FontId::monospace(10.0))
+                                    .color(if local_on { NEON_PURPLE } else { BORDER_DIM }),
+                            )
+                            .on_hover_text(if local_on {
+                                "Enabled (offline, no API key needed)"
+                            } else {
+                                "Disabled (only fast SHA-256 hash will be computed)"
+                            });
+                            ui.label(
+                                RichText::new("Local PE & YARA-X")
+                                    .font(FontId::monospace(11.0))
+                                    .color(if local_on { TEXT_BRIGHT } else { TEXT_MUTED }),
+                            )
+                            .on_hover_text(local_tip);
+                        });
+
+                        if toggled {
+                            let _ = save_config(&self.paths.config_path, &self.cfg);
+                        }
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        ui.label(RichText::new("OPTIONS").font(FontId::monospace(10.0)).color(TEXT_MUTED));
+                        ui.checkbox(
+                            &mut self.opt_no_upload,
+                            RichText::new("Hash-Only (No Upload)").font(FontId::monospace(11.0)),
+                        )
+                        .on_hover_text(
+                            "Only sends the file's SHA-256 fingerprint to cloud scanners—never uploads your file.\n\
+                             Best for private files or instant 2-second lookups without waiting in upload queues.",
+                        );
+                        ui.checkbox(
+                            &mut self.opt_deep,
+                            RichText::new("Deep VT Relationships").font(FontId::monospace(11.0)),
+                        )
+                        .on_hover_text(
+                            "Fetches extra VirusTotal intelligence (contacted IPs/domains, dropped files, parent archives).\n\
+                             Adds ~45–60s on VirusTotal's free 4 req/min tier due to polite rate-limit pauses.",
+                        );
+
+                        ui.add_space(10.0);
+                        Frame::new()
+                            .fill(BG_PANEL)
+                            .stroke(Stroke::new(1.0_f32, BORDER_DIM))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.set_width((ui.available_width() - 4.0).max(140.0));
+                                ui.label(
+                                    RichText::new("AI ENGINE")
+                                        .font(FontId::monospace(9.5))
+                                        .color(TEXT_MUTED),
+                                );
+                                ui.label(
+                                    RichText::new(self.cfg.ai.provider.as_str().to_uppercase())
+                                        .font(FontId::monospace(12.0))
+                                        .color(theme_col)
+                                        .strong(),
+                                );
+                                let m = if self.cfg.ai.model.trim().is_empty() {
+                                    "auto fallback"
+                                } else {
+                                    self.cfg.ai.model.trim()
+                                };
+                                ui.label(RichText::new(m).font(FontId::monospace(10.0)).color(TEXT_MUTED));
+                            });
+                    });
+            });
+
+        // Automatically persist resized sidebar width when the user drags its edge!
+        let cur_sb_w = side_resp.response.rect.width().clamp(190.0, 420.0);
+        if (cur_sb_w - self.cfg.ui.sidebar_width).abs() > 2.0 && !ctx.input(|i| i.pointer.any_down()) {
+            self.cfg.ui.sidebar_width = cur_sb_w;
+            let _ = save_config(&self.paths.config_path, &self.cfg);
+        }
+
+        // ── BOTTOM STATUS BAR ─────────────────────────────────────────────────
+        egui::TopBottomPanel::bottom("cyber_status")
+            .frame(
+                Frame::new()
+                    .fill(BG_SIDEBAR)
+                    .inner_margin(Margin::symmetric(14, 6))
+                    .stroke(Stroke::new(1.0_f32, BORDER_DIM)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some((ref msg, col, _)) = self.toast {
+                        ui.label(
+                            RichText::new(format!("▸ {msg}"))
+                                .font(FontId::monospace(11.5))
+                                .color(col)
+                                .strong(),
+                        );
+                    } else if self.scanning {
+                        ui.label(
+                            RichText::new(format!("▸ SCANNING :: {}", self.scan_status))
+                                .font(FontId::monospace(11.5))
+                                .color(NEON_CYAN),
+                        );
+                    } else if self.batch_running {
+                        ui.label(
+                            RichText::new(format!("▸ FOLDER AUDIT :: {}", self.batch_status))
+                                .font(FontId::monospace(11.5))
+                                .color(NEON_PURPLE)
+                                .strong(),
+                        );
+                    } else if let Some((_, ref s_msg)) = self.single_scanning {
+                        ui.label(
+                            RichText::new(format!("▸ SINGLE-SCANNER :: {s_msg}"))
+                                .font(FontId::monospace(11.5))
+                                .color(NEON_CYAN)
+                                .strong(),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "▸ READY :: Active Scanners: {}  |  Drag & drop any file or folder to scan",
+                                self.cfg.enabled_scanner_summary()
+                            ))
+                            .font(FontId::monospace(11.0))
+                            .color(TEXT_MUTED),
+                        );
+                    }
+                });
+            });
+
+        // ── MAIN CENTRAL WORKSPACE ────────────────────────────────────────────
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(BG_VOID).inner_margin(Margin::same(
+                if self.cfg.ui.compact_mode { 10 } else { 18 },
+            )))
+            .show(ctx, |ui| {
+                if self.cfg.ui.show_cyber_grid {
+                    paint_cyber_grid(ui);
+                }
+
+                match self.page {
+                    SidebarPage::Dashboard => self.ui_dashboard(ui),
+                    SidebarPage::AiChat => self.ui_ai_chat(ui),
+                    SidebarPage::ApiConfig => self.ui_api_config(ui),
+                    SidebarPage::UiSettings => self.ui_display_settings(ctx, ui),
+                    SidebarPage::History => self.ui_history(ui),
+                }
+            });
+
+        // Encrypted Export / Import Settings Passphrase Modal
+        if self.backup_modal.is_some() {
+            self.ui_backup_modal(ctx);
+        }
+
+        // Drag-and-drop full-window cyber overlay
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let screen = ctx.screen_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("drop_overlay"),
+            ));
+            painter.rect_filled(
+                screen,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(5, 14, 28, 220),
+            );
+            painter.rect_stroke(
+                screen.shrink(36.0),
+                CornerRadius::same(8),
+                Stroke::new(2.5_f32, NEON_CYAN),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                screen.center(),
+                egui::Align2::CENTER_CENTER,
+                format!(
+                    "◈ DROP FILE OR FOLDER TO SCAN WITH: {} ◈",
+                    self.cfg.enabled_scanner_summary().to_uppercase()
+                ),
+                FontId::new(20.0, FontFamily::Monospace),
+                NEON_CYAN,
+            );
+        }
+    }
+}
+
+impl CyberScannerApp {
+    fn ui_dashboard(&mut self, ui: &mut egui::Ui) {
+        if self.scanning {
+            self.ui_scanning_hud(ui);
+            return;
+        }
+
+        if let Some(err) = self.last_error.clone() {
+            cyber_card(ui, NEON_RED, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("✖ SCAN ERROR")
+                            .font(FontId::monospace(13.5))
+                            .color(NEON_RED)
+                            .strong(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("OPEN API & SCANNERS").clicked() {
+                            self.page = SidebarPage::ApiConfig;
+                        }
+                        if ui.button("DISMISS").clicked() {
+                            self.last_error = None;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new(err).font(FontId::monospace(12.0)));
+            });
+            ui.add_space(12.0);
+        }
+
+        // ── DROP-A-FOLDER MULTI-FILE AUDIT QUEUE TABLE (shown whenever a folder audit is active or completed) ──
+        if !self.batch_items.is_empty() {
+            self.ui_batch_queue_card(ui);
+            ui.add_space(10.0);
+        }
+
+        let Some(cur) = self.current.clone() else {
+            if !self.batch_items.is_empty() {
+                cyber_card(ui, NEON_CYAN, |ui| {
+                    ui.label(
+                        RichText::new("◈ Folder audit is scanning the first file — full results & tabs will appear here automatically as each file finishes.")
+                            .font(FontId::monospace(12.0))
+                            .color(NEON_CYAN),
+                    );
+                });
+            } else {
+                self.ui_empty_dropzone(ui);
+            }
+            return;
+        };
+
+        // ── ORGANIZED TOP RESULT TAB STRIP: [SUMMARY] + [EACH SCANNER] + [LOCAL PE & YARA-X] ──
+        Frame::new()
+            .fill(BG_SIDEBAR)
+            .stroke(Stroke::new(1.0_f32, BORDER_DIM))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    result_tab_btn(
+                        ui,
+                        "◈ SUMMARY (ALL)",
+                        NEON_CYAN,
+                        self.result_tab == ResultTab::Summary,
+                        "Unified overview combining all scanners, local checks, Plain-English summary, and Crack-vs-Malware verdict.",
+                        &mut self.result_tab,
+                        ResultTab::Summary,
+                    );
+
+                    for (idx, sr) in cur.bundle.results.iter().enumerate() {
+                        let (tab_label, tab_col) = scanner_tab_badge(sr);
+                        result_tab_btn(
+                            ui,
+                            &tab_label,
+                            tab_col,
+                            self.result_tab == ResultTab::Scanner(idx),
+                            &format!("View detailed results returned specifically by {}.", sr.provider_name),
+                            &mut self.result_tab,
+                            ResultTab::Scanner(idx),
+                        );
+                    }
+
+                    if cur.local_enabled {
+                        let yara_hits = cur.local.yarax.matches.len();
+                        let local_col = if cur
+                            .local
+                            .yarax
+                            .matches
+                            .iter()
+                            .any(|m| m.severity == "critical" || m.severity == "high")
+                        {
+                            NEON_RED
+                        } else if yara_hits > 0 {
+                            NEON_CYAN
+                        } else {
+                            NEON_GREEN
+                        };
+                        result_tab_btn(
+                            ui,
+                            &format!("LOCAL PE & YARA-X ({yara_hits})"),
+                            local_col,
+                            self.result_tab == ResultTab::LocalStatic,
+                            "Offline inspection: file hashes, digital signature, PE structure/entropy, YARA-X matches, and IOCs.",
+                            &mut self.result_tab,
+                            ResultTab::LocalStatic,
+                        );
+                    }
+                });
+            });
+
+        ui.add_space(12.0);
+
+        ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| match self.result_tab {
+            ResultTab::Summary => self.ui_summary_tab(ui, &cur),
+            ResultTab::Scanner(idx) => {
+                if let Some(sr) = cur.bundle.results.get(idx) {
+                    self.ui_individual_scanner_tab(ui, idx, sr);
+                }
+            }
+            ResultTab::LocalStatic => self.ui_local_static_tab(ui, &cur),
+        });
+    }
+
+    /// Drop-a-Folder Multi-File Verdict Table — click any completed row to open its full multi-scanner tabs!
+    fn ui_batch_queue_card(&mut self, ui: &mut egui::Ui) {
+        let theme_col = theme_accent(&self.cfg.ui.accent_theme);
+        let folder = self.batch_folder_name.clone().unwrap_or_else(|| "Folder".into());
+        let total = self.batch_items.len();
+        let done_n = self
+            .batch_items
+            .iter()
+            .filter(|i| matches!(i.status, BatchItemStatus::Done(_)))
+            .count();
+        let failed_n = self
+            .batch_items
+            .iter()
+            .filter(|i| matches!(i.status, BatchItemStatus::Failed(_)))
+            .count();
+        let mal_n = self
+            .batch_items
+            .iter()
+            .filter(|i| {
+                matches!(&i.status, BatchItemStatus::Done(c) if c.analysis.verdict == "MALICIOUS_NON_CRACK")
+            })
+            .count();
+
+        let accent = if mal_n > 0 {
+            NEON_RED
+        } else if self.batch_running {
+            NEON_PURPLE
+        } else {
+            theme_col
+        };
+
+        let mut select_idx: Option<usize> = None;
+        let mut clear_queue = false;
+
+        cyber_card(ui, accent, |ui| {
+            ui.horizontal(|ui| {
+                section_heading(
+                    ui,
+                    &format!(
+                        "FOLDER AUDIT QUEUE :: {} ({}/{} DONE{}{})",
+                        folder.to_uppercase(),
+                        done_n,
+                        total,
+                        if failed_n > 0 { format!(", {failed_n} ERR") } else { String::new() },
+                        if mal_n > 0 { format!(" | {mal_n} MALICIOUS!") } else { String::new() },
+                    ),
+                    accent,
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.batch_running {
+                        if ui
+                            .small_button(RichText::new("✖ STOP QUEUE").font(FontId::monospace(10.5)).color(NEON_RED))
+                            .clicked()
+                        {
+                            self.batch_cancel.store(true, Ordering::Relaxed);
+                            self.set_toast("Stopping folder audit after current file...", NEON_AMBER);
+                        }
+                    } else if ui
+                        .small_button(RichText::new("✖ CLEAR QUEUE").font(FontId::monospace(10.5)).color(TEXT_MUTED))
+                        .clicked()
+                    {
+                        clear_queue = true;
+                    }
+                });
+            });
+
+            if self.batch_running && !self.batch_status.is_empty() {
+                ui.label(
+                    RichText::new(&self.batch_status)
+                        .font(FontId::monospace(10.8))
+                        .color(NEON_CYAN),
+                );
+                ui.add_space(3.0);
+            }
+
+            ScrollArea::vertical()
+                .id_salt("batch_queue_table_scroll")
+                .max_height(175.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for (idx, item) in self.batch_items.iter().enumerate() {
+                        let is_selected = self.batch_active_idx == Some(idx);
+                        let row_bg = if is_selected {
+                            Color32::from_rgba_unmultiplied(theme_col.r(), theme_col.g(), theme_col.b(), 26)
+                        } else {
+                            BG_PANEL_ALT
+                        };
+                        let row_border = if is_selected { theme_col } else { BORDER_DIM };
+
+                        Frame::new()
+                            .fill(row_bg)
+                            .stroke(Stroke::new(1.0_f32, row_border))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("#{:02}", idx + 1))
+                                            .font(FontId::monospace(10.5))
+                                            .color(TEXT_MUTED),
+                                    );
+                                    ui.label(
+                                        RichText::new(&item.rel_label)
+                                            .font(FontId::monospace(11.0))
+                                            .color(if is_selected { theme_col } else { TEXT_BRIGHT })
+                                            .strong(),
+                                    );
+
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        match &item.status {
+                                            BatchItemStatus::Queued => {
+                                                neon_badge(ui, "QUEUED", TEXT_MUTED);
+                                            }
+                                            BatchItemStatus::Scanning => {
+                                                neon_badge(ui, "SCANNING...", NEON_CYAN);
+                                            }
+                                            BatchItemStatus::Failed(err) => {
+                                                neon_badge(ui, "ERR", NEON_AMBER);
+                                                ui.label(
+                                                    RichText::new(err.chars().take(48).collect::<String>())
+                                                        .font(FontId::monospace(10.0))
+                                                        .color(NEON_AMBER),
+                                                );
+                                            }
+                                            BatchItemStatus::Done(comp) => {
+                                                let btn_lbl = if is_selected { "VIEWING" } else { "OPEN →" };
+                                                if ui
+                                                    .small_button(
+                                                        RichText::new(btn_lbl)
+                                                            .font(FontId::monospace(10.2))
+                                                            .color(if is_selected { NEON_GREEN } else { theme_col }),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    select_idx = Some(idx);
+                                                }
+                                                let comb = comp.bundle.combined_stats();
+                                                ui.label(
+                                                    RichText::new(format!("AV {}/{}", comb.malicious, comb.total()))
+                                                        .font(FontId::monospace(10.2))
+                                                        .color(TEXT_MUTED),
+                                                );
+                                                let (vcol, _) = verdict_color_title(&comp.analysis.verdict);
+                                                ui.label(
+                                                    RichText::new(format!("{}/100", comp.analysis.risk_score))
+                                                        .font(FontId::monospace(10.8))
+                                                        .color(vcol)
+                                                        .strong(),
+                                                );
+                                                neon_badge(ui, &comp.analysis.verdict, vcol);
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(3.0);
+                    }
+                });
+        });
+
+        if let Some(i) = select_idx {
+            if let Some(BatchItemStatus::Done(comp)) = self.batch_items.get(i).map(|b| b.status.clone()) {
+                self.current = Some(*comp);
+                self.batch_active_idx = Some(i);
+                self.result_tab = ResultTab::Summary;
+                self.chat_history.clear();
+            }
+        }
+        if clear_queue {
+            self.batch_items.clear();
+            self.batch_folder_name = None;
+            self.batch_active_idx = None;
+            self.batch_status.clear();
+        }
+    }
+
+    /// Main Tab: Clean, uniform report.html-style Summary of ALL scanners.
+    fn ui_summary_tab(&mut self, ui: &mut egui::Ui, cur: &CompletedScan) {
+        let theme_col = theme_accent(&self.cfg.ui.accent_theme);
+        let (accent, verdict_title) = verdict_color_title(&cur.analysis.verdict);
+        let comb = cur.bundle.combined_stats();
+        let simple_text = if !cur.analysis.plain_english_summary.trim().is_empty() {
+            cur.analysis.plain_english_summary.as_str()
+        } else {
+            cur.analysis.executive_summary.as_str()
+        };
+        let auth_st = cur
+            .local
+            .authenticode
+            .get("Status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown");
+        let auth_sg = cur
+            .local
+            .authenticode
+            .get("SignerSubject")
+            .and_then(|v| v.as_str())
+            .map(|s| format!(" ({})", s.chars().take(60).collect::<String>()))
+            .unwrap_or_default();
+
+        // 1. Hero Verdict Card (full-width)
+        cyber_card(ui, accent, |ui| {
+            ui.horizontal(|ui| {
+                draw_cyber_gauge(
+                    ui,
+                    cur.analysis.risk_score as f32 / 100.0,
+                    &format!("{}", cur.analysis.risk_score),
+                    "RISK / 100",
+                    accent,
+                    86.0,
+                    "Overall Risk Score (0–100):\n• 0–15: Clean / Safe\n• 16–39: Likely benign crack/tool\n• 40–69: Suspicious / Unverified\n• 70–100: Confirmed non-crack malware",
+                );
+                ui.add_space(6.0);
+                let total = comb.total();
+                let ratio = if total > 0 { comb.malicious as f32 / total as f32 } else { 0.0 };
+                let det_col = if comb.malicious == 0 {
+                    NEON_GREEN
+                } else if cur
+                    .bundle
+                    .combined_bucket_counts()
+                    .get("high_severity_malware")
+                    .copied()
+                    .unwrap_or(0)
+                    > 0
+                {
+                    NEON_RED
+                } else {
+                    theme_col
+                };
+                draw_cyber_gauge(
+                    ui,
+                    ratio,
+                    &format!("{}/{}", comb.malicious, total),
+                    "COMBINED AV",
+                    det_col,
+                    86.0,
+                    "Combined Antivirus Detections across all cloud scanners that ran.",
+                );
+                ui.add_space(12.0);
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        neon_badge(ui, verdict_title, accent);
+                        if cur.analysis.has_non_crack_behavior {
+                            neon_badge(ui, "NON-CRACK MALWARE: DETECTED", NEON_RED);
+                        } else {
+                            neon_badge(ui, "NON-CRACK MALWARE: NOT DETECTED", NEON_GREEN);
+                        }
+                        neon_badge(ui, &format!("CONFIDENCE: {}", cur.analysis.confidence), NEON_PURPLE);
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(&cur.local.file_name)
+                            .font(FontId::new(18.0, FontFamily::Monospace))
+                            .color(Color32::WHITE)
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{}  •  {}  •  ENTROPY {}/8.0  •  AI: {} / {}",
+                            cur.local.size_human,
+                            cur.local.detected_format,
+                            cur.local.overall_entropy,
+                            cur.ai_provider,
+                            cur.model_used
+                        ))
+                        .font(FontId::monospace(10.5))
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&cur.analysis.executive_summary).size(13.0));
+                });
+            });
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button(RichText::new("◈ HTML DASHBOARD").font(FontId::monospace(11.0)).color(theme_col))
+                    .on_hover_text("Open the standalone Cyber-SOC report.html in your browser.")
+                    .clicked()
+                {
+                    let _ = open::that(&cur.html_path);
+                }
+                if ui
+                    .button(RichText::new("▤ REPORT FOLDER").font(FontId::monospace(11.0)))
+                    .on_hover_text("Open the folder containing report.html, analysis_summary.md, and vt_full_report.json.")
+                    .clicked()
+                {
+                    let _ = open::that(&cur.report_dir);
+                }
+                if ui
+                    .button(RichText::new("⎘ COPY BRIEF").font(FontId::monospace(11.0)))
+                    .on_hover_text("Copy a clean Markdown summary to clipboard.")
+                    .clicked()
+                {
+                    let md = generate_markdown_report(
+                        &cur.local,
+                        &cur.bundle,
+                        &cur.analysis,
+                        &cur.ai_provider,
+                        &cur.model_used,
+                    );
+                    match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(md)) {
+                        Ok(_) => self.set_toast("Copied Markdown summary to clipboard", NEON_GREEN),
+                        Err(e) => self.set_toast(format!("Clipboard error: {e}"), NEON_RED),
+                    }
+                }
+                if ui
+                    .button(RichText::new("◆ ASK AI CHAT").font(FontId::monospace(11.0)).color(NEON_PURPLE))
+                    .clicked()
+                {
+                    self.page = SidebarPage::AiChat;
+                }
+                if let Some(ref fp) = cur.filepath {
+                    if ui
+                        .button(RichText::new("↻ FORCE RESCAN").font(FontId::monospace(11.0)).color(NEON_AMBER))
+                        .clicked()
+                    {
+                        self.start_scan(fp.clone(), true);
+                    }
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+
+        // 2. Simple Summary (Plain English) — full-width
+        cyber_card(ui, NEON_GREEN, |ui| {
+            section_heading(ui, "SIMPLE SUMMARY (PLAIN ENGLISH)", NEON_GREEN);
+            ui.label(RichText::new(simple_text).size(13.0).color(Color32::WHITE));
+            if !cur.analysis.plain_english_bullets.is_empty() {
+                ui.add_space(5.0);
+                for bullet in &cur.analysis.plain_english_bullets {
+                    ui.label(RichText::new(format!("  •  {bullet}")).size(12.5).color(TEXT_BRIGHT));
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // 3. Per-Scanner Results Overview — uniform 4-column rows, pixel-exact synced card heights, clickable scanner name →!
+        let total_cards = cur.bundle.results.len() + if cur.local_enabled { 1 } else { 0 };
+        section_heading(ui, &format!("SCANNER RESULTS OVERVIEW ({total_cards} RUN)"), theme_col);
+        let ov_h_id = egui::Id::new("scanner_overview_card_h").with(&cur.local.sha256);
+        let synced_ov_h = ui.ctx().data(|d| d.get_temp::<f32>(ov_h_id)).unwrap_or(68.0).max(68.0);
+        let mut max_ov_nat = 68.0_f32;
+
+        let chunk_size = 4usize;
+        let num_rows = (total_cards + chunk_size - 1) / chunk_size;
+        for row in 0..num_rows {
+            let row_start = row * chunk_size;
+            let row_end = (row_start + chunk_size).min(total_cards);
+            // Always use 4 columns (or total_cards if <4) so every card in every row has the EXACT same width!
+            let cols_in_row = if total_cards >= chunk_size { chunk_size } else { total_cards.max(1) };
+            ui.columns(cols_in_row, |cols| {
+                for (c_idx, card_idx) in (row_start..row_end).enumerate() {
+                    let col = &mut cols[c_idx];
+                    if card_idx < cur.bundle.results.len() {
+                        let sr = &cur.bundle.results[card_idx];
+                        let (_, card_accent) = scanner_tab_badge(sr);
+                        let nat = cyber_card_sized(col, card_accent, Some(synced_ov_h), |ui| {
+                            ui.horizontal(|ui| {
+                                let name_resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(format!("{}  →", sr.short_label.to_uppercase()))
+                                                .font(FontId::monospace(12.0))
+                                                .color(Color32::WHITE)
+                                                .strong(),
+                                        )
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(format!("Click to open the full {} results tab", sr.provider_name));
+                                if name_resp.clicked() {
+                                    self.result_tab = ResultTab::Scanner(card_idx);
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{:.1}s", sr.elapsed_ms as f32 / 1000.0))
+                                            .font(FontId::monospace(10.0))
+                                            .color(TEXT_MUTED),
+                                    );
+                                });
+                            });
+                            ui.add_space(5.0);
+                            if let Some(ref err) = sr.error {
+                                neon_badge(ui, "ERROR", NEON_AMBER);
+                                ui.add_space(3.0);
+                                let short_err: String = err.chars().take(42).collect();
+                                ui.label(
+                                    RichText::new(if err.len() > 42 { format!("{short_err}...") } else { short_err })
+                                        .font(FontId::monospace(10.0))
+                                        .color(NEON_AMBER),
+                                )
+                                .on_hover_text(err);
+                            } else if let Some(ref intel) = sr.intel {
+                                ui.horizontal_wrapped(|ui| {
+                                    if sr.provider == ScannerProvider::Die {
+                                        if intel.stats.suspicious > 0 {
+                                            neon_badge(ui, &format!("{} PACKER/PROT", intel.stats.suspicious), NEON_PURPLE);
+                                        } else {
+                                            neon_badge(ui, "IDENTIFIED", NEON_CYAN);
+                                        }
+                                        neon_badge(ui, "OFFLINE", NEON_PURPLE);
+                                    } else if !intel.found_in_db && intel.stats.total() == 0 {
+                                        neon_badge(ui, "NOT IN DB", TEXT_MUTED);
+                                    } else if intel.stats.malicious > 0 {
+                                        neon_badge(
+                                            ui,
+                                            &format!("{} / {} MALICIOUS", intel.stats.malicious, intel.stats.total()),
+                                            card_accent,
+                                        );
+                                    } else {
+                                        neon_badge(ui, &format!("0 / {} CLEAN", intel.stats.total()), NEON_GREEN);
+                                    }
+                                    if intel.uploaded_fresh {
+                                        neon_badge(ui, "UPLOADED", theme_col);
+                                    }
+                                });
+                                if let Some(ref lbl) = intel.popular_threat_label {
+                                    ui.add_space(3.0);
+                                    let short_lbl: String = lbl.chars().take(34).collect();
+                                    ui.label(
+                                        RichText::new(if lbl.len() > 34 { format!("{short_lbl}...") } else { short_lbl })
+                                            .font(FontId::monospace(10.0))
+                                            .color(TEXT_BRIGHT),
+                                    )
+                                    .on_hover_text(lbl);
+                                }
+                            }
+                        });
+                        max_ov_nat = max_ov_nat.max(nat);
+                    } else if cur.local_enabled {
+                        let yara_hits = cur.local.yarax.matches.len();
+                        let high_hits = cur
+                            .local
+                            .yarax
+                            .matches
+                            .iter()
+                            .filter(|m| m.severity == "critical" || m.severity == "high")
+                            .count();
+                        let (badge_txt, card_accent) = if high_hits > 0 {
+                            (format!("{yara_hits} HITS ({high_hits} HIGH)"), NEON_RED)
+                        } else if yara_hits > 0 {
+                            (format!("{yara_hits} HITS"), theme_col)
+                        } else {
+                            ("0 HITS · CLEAN".to_string(), NEON_GREEN)
+                        };
+                        let nat = cyber_card_sized(col, card_accent, Some(synced_ov_h), |ui| {
+                            ui.horizontal(|ui| {
+                                let name_resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new("LOCAL PE & YARA-X  →")
+                                                .font(FontId::monospace(12.0))
+                                                .color(Color32::WHITE)
+                                                .strong(),
+                                        )
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Click to open the full offline Local PE & YARA-X tab");
+                                if name_resp.clicked() {
+                                    self.result_tab = ResultTab::LocalStatic;
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{:.1}s", cur.local_elapsed_ms as f32 / 1000.0))
+                                            .font(FontId::monospace(10.0))
+                                            .color(TEXT_MUTED),
+                                    );
+                                });
+                            });
+                            ui.add_space(5.0);
+                            ui.horizontal_wrapped(|ui| {
+                                neon_badge(ui, &badge_txt, card_accent);
+                                neon_badge(ui, "OFFLINE", NEON_PURPLE);
+                            });
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new(format!("Sig: {auth_st} | Ent: {:.2}", cur.local.overall_entropy))
+                                    .font(FontId::monospace(10.0))
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                        max_ov_nat = max_ov_nat.max(nat);
+                    }
+                }
+            });
+            if row + 1 < num_rows {
+                ui.add_space(8.0);
+            }
+        }
+        if (synced_ov_h - max_ov_nat).abs() > 0.5 {
+            ui.ctx().data_mut(|d| d.insert_temp(ov_h_id, max_ov_nat));
+            ui.ctx().request_repaint();
+        }
+
+        ui.add_space(10.0);
+
+        // 4. Non-Crack Malicious Red Flags (full-width)
+        if cur.analysis.non_crack_red_flags.is_empty() {
+            cyber_card(ui, NEON_GREEN, |ui| {
+                section_heading(ui, "NON-CRACK MALICIOUS RED FLAGS", theme_col);
+                ui.label(
+                    RichText::new("No specific non-crack malicious behaviors were detected across the scanners and local analysis.")
+                        .size(12.8)
+                        .color(TEXT_BRIGHT),
+                );
+            });
+        } else {
+            cyber_card(ui, NEON_RED, |ui| {
+                section_heading(
+                    ui,
+                    &format!("⚠ NON-CRACK MALICIOUS RED FLAGS ({})", cur.analysis.non_crack_red_flags.len()),
+                    NEON_RED,
+                );
+                for rf in &cur.analysis.non_crack_red_flags {
+                    let sev_col = match rf.severity.as_str() {
+                        "CRITICAL" | "HIGH" => NEON_RED,
+                        "MEDIUM" => NEON_AMBER,
+                        _ => theme_col,
+                    };
+                    let inner_w = (ui.available_width() - 20.0).max(120.0);
+                    Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(255, 42, 109, 16))
+                        .stroke(Stroke::new(1.0_f32, sev_col))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(inner_w);
+                            ui.horizontal_wrapped(|ui| {
+                                neon_badge(ui, &rf.severity, sev_col);
+                                ui.label(
+                                    RichText::new(format!("[{}] {}", rf.category, rf.title))
+                                        .font(FontId::monospace(12.0))
+                                        .color(Color32::WHITE)
+                                        .strong(),
+                                );
+                            });
+                            ui.label(RichText::new(&rf.evidence).font(FontId::monospace(11.0)).color(TEXT_MUTED));
+                        });
+                    ui.add_space(4.0);
+                }
+            });
+        }
+
+        ui.add_space(10.0);
+
+        // 5. Side-by-Side Row (matching report.html): Crack vs Non-Crack | Combined Intent Split & Actions (auto-synced equal height!)
+        let pair_id = egui::Id::new("crack_intent_pair_h").with(&cur.local.sha256);
+        let synced_h: Option<f32> = ui.ctx().data(|d| d.get_temp::<f32>(pair_id));
+        let mut left_nat = 0.0_f32;
+        let mut right_nat = 0.0_f32;
+
+        ui.columns(2, |cols| {
+            left_nat = cyber_card_sized(&mut cols[0], theme_col, synced_h, |ui| {
+                section_heading(ui, "CRACK VS NON-CRACK ASSESSMENT", theme_col);
+                ui.label(RichText::new(&cur.analysis.non_crack_assessment).size(12.8));
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("EXPECTED CRACK / TOOL / PACKER ARTIFACTS")
+                        .font(FontId::monospace(10.5))
+                        .color(theme_col)
+                        .strong(),
+                );
+                if cur.analysis.expected_crack_behaviors.is_empty() {
+                    ui.label(RichText::new("None observed.").color(TEXT_MUTED));
+                } else {
+                    for b in &cur.analysis.expected_crack_behaviors {
+                        ui.label(RichText::new(format!("  • {b}")).color(theme_col).size(12.2));
+                    }
+                }
+                if !cur.analysis.malware_families_identified.is_empty() {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("FAMILIES:").font(FontId::monospace(10.5)).color(TEXT_MUTED));
+                        for fam in &cur.analysis.malware_families_identified {
+                            neon_badge(ui, fam, NEON_AMBER);
+                        }
+                    });
+                }
+            });
+
+            right_nat = cyber_card_sized(&mut cols[1], NEON_GREEN, synced_h, |ui| {
+                section_heading(ui, "COMBINED INTENT SPLIT & ACTIONS", NEON_PURPLE);
+                let c = cur.bundle.combined_bucket_counts();
+                let hi = c.get("high_severity_malware").copied().unwrap_or(0);
+                let cr = c.get("crack_hacktool_pua").copied().unwrap_or(0);
+                let pk = c.get("packer_obfuscator").copied().unwrap_or(0);
+                let gn = c.get("generic_heuristic_ai").copied().unwrap_or(0);
+                draw_intent_bar(ui, hi, cr, pk, gn);
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("■ High-Sev: {hi}")).font(FontId::monospace(10.5)).color(NEON_RED));
+                    ui.label(RichText::new(format!("■ Crack/PUA: {cr}")).font(FontId::monospace(10.5)).color(theme_col));
+                    ui.label(RichText::new(format!("■ Packer: {pk}")).font(FontId::monospace(10.5)).color(NEON_PURPLE));
+                    ui.label(RichText::new(format!("■ Generic/AI: {gn}")).font(FontId::monospace(10.5)).color(NEON_AMBER));
+                });
+                ui.add_space(8.0);
+                section_heading(ui, "RECOMMENDED ACTIONS", NEON_GREEN);
+                for (i, act) in cur.analysis.recommended_actions.iter().enumerate() {
+                    ui.label(RichText::new(format!("  {}. {act}", i + 1)).size(12.5));
+                }
+                if !cur.analysis.data_coverage_limitations.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("⚠ COVERAGE NOTES").font(FontId::monospace(10.5)).color(NEON_AMBER).strong());
+                    for lim in &cur.analysis.data_coverage_limitations {
+                        ui.label(RichText::new(format!("  • {lim}")).color(NEON_AMBER).size(11.8));
+                    }
+                }
+            });
+        });
+
+        let target_pair_h = left_nat.max(right_nat);
+        if synced_h.map(|h| (h - target_pair_h).abs() > 1.0).unwrap_or(true) {
+            ui.ctx().data_mut(|d| d.insert_temp(pair_id, target_pair_h));
+            ui.ctx().request_repaint();
+        }
+
+        ui.add_space(10.0);
+
+        // 6. File & Signature Identity (full-width 2-column KV)
+        cyber_card(ui, theme_col, |ui| {
+            section_heading(ui, "FILE & SIGNATURE IDENTITY", theme_col);
+            ui.columns(2, |cols| {
+                mono_kv(&mut cols[0], "File Name", &cur.local.file_name);
+                mono_kv(&mut cols[0], "Size", &format!("{} ({} bytes)", cur.local.size_human, cur.local.size_bytes));
+                mono_kv(&mut cols[0], "Format", &cur.local.detected_format);
+                mono_kv(&mut cols[0], "Entropy", &format!("{:.4} / 8.0", cur.local.overall_entropy));
+
+                mono_kv(&mut cols[1], "Signature", &format!("{auth_st}{auth_sg}"));
+                cols[1].horizontal(|ui| {
+                    mono_kv(ui, "SHA-256", &format!("{}...", &cur.local.sha256[..28]));
+                    if ui.small_button("Copy").on_hover_text("Copy full SHA-256 hash").clicked() {
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            let _ = cb.set_text(cur.local.sha256.clone());
+                            self.set_toast("Copied full SHA-256 hash", NEON_GREEN);
+                        }
+                    }
+                });
+                mono_kv(&mut cols[1], "AI Analyst", &format!("{} / {}", cur.ai_provider, cur.model_used));
+            });
+        });
+
+        ui.add_space(10.0);
+
+        // 7. Antivirus Detections (full-width)
+        cyber_card(ui, theme_col, |ui| {
+            ui.horizontal(|ui| {
+                section_heading(ui, "ANTIVIRUS DETECTIONS", theme_col);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut self.av_filter)
+                            .hint_text("Filter vendor or label...")
+                            .desired_width(220.0),
+                    );
+                });
+            });
+            let filter = self.av_filter.to_lowercase();
+            let mut total_dets = 0usize;
+            let mut shown_dets = 0usize;
+            for sr in &cur.bundle.results {
+                let Some(ref intel) = sr.intel else { continue };
+                for bkey in [
+                    "high_severity_malware",
+                    "crack_hacktool_pua",
+                    "packer_obfuscator",
+                    "generic_heuristic_ai",
+                    "other_detection",
+                ] {
+                    if let Some(list) = intel.categorized_detections.buckets.get(bkey) {
+                        for d in list {
+                            total_dets += 1;
+                            if !filter.is_empty()
+                                && !d.engine.to_lowercase().contains(&filter)
+                                && !d.result.to_lowercase().contains(&filter)
+                                && !sr.short_label.to_lowercase().contains(&filter)
+                            {
+                                continue;
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                neon_badge(ui, &sr.short_label, theme_col);
+                                av_row(ui, d);
+                            });
+                            shown_dets += 1;
+                        }
+                    }
+                }
+            }
+            if total_dets == 0 {
+                ui.label(
+                    RichText::new("0 antivirus engines flagged this file across all enabled scanners.")
+                        .size(12.5)
+                        .color(NEON_GREEN),
+                );
+            } else if shown_dets == 0 {
+                ui.label(RichText::new("No antivirus detections match the current filter.").size(12.0).color(TEXT_MUTED));
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // 8. Sandbox Behaviour & Network Findings (full-width)
+        cyber_card(ui, theme_col, |ui| {
+            section_heading(ui, "SANDBOX BEHAVIOUR & NETWORK FINDINGS", theme_col);
+            if !cur.analysis.behavioral_and_network_findings.trim().is_empty() {
+                ui.label(RichText::new(&cur.analysis.behavioral_and_network_findings).size(12.5).color(TEXT_BRIGHT));
+                ui.add_space(4.0);
+            }
+            let mut any_beh = false;
+            for sr in &cur.bundle.results {
+                let Some(ref intel) = sr.intel else { continue };
+                let Some(obj) = intel.behaviour_summary.as_object() else { continue };
+                for (label, key) in [
+                    ("Commands Executed", "command_executions"),
+                    ("Processes Created", "processes_created"),
+                    ("Processes Injected", "processes_injected"),
+                    ("DNS Lookups", "dns_lookups"),
+                    ("IP Traffic", "ip_traffic"),
+                    ("Dropped Files", "files_dropped"),
+                    ("Registry Keys Set", "registry_keys_set"),
+                    ("Sensitive Files Opened", "sensitive_files_opened"),
+                    ("Mutexes Created", "mutexes_created"),
+                ] {
+                    if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+                        if !arr.is_empty() {
+                            any_beh = true;
+                            egui::CollapsingHeader::new(
+                                RichText::new(format!("[{}] {} ({})", sr.short_label, label, arr.len()))
+                                    .font(FontId::monospace(11.5))
+                                    .color(theme_col)
+                                    .strong(),
+                            )
+                            .id_salt(format!("sum_beh_{}_{}", sr.short_label, key))
+                            .show(ui, |ui| {
+                                for item in arr.iter().take(25) {
+                                    let s = match item { Value::String(s) => s.clone(), other => other.to_string() };
+                                    ui.label(RichText::new(format!("  • {s}")).font(FontId::monospace(10.8)).color(TEXT_BRIGHT));
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            if !any_beh && cur.analysis.behavioral_and_network_findings.trim().is_empty() {
+                ui.label(RichText::new("No sandbox execution or network telemetry recorded.").size(12.2).color(TEXT_MUTED));
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // 9. MITRE ATT&CK Tactics & Techniques (full-width, clean horizontal pills!)
+        cyber_card(ui, NEON_PURPLE, |ui| {
+            section_heading(ui, "MITRE ATT&CK TACTICS & TECHNIQUES", theme_col);
+            let mut any_mitre = false;
+            for sr in &cur.bundle.results {
+                let Some(ref intel) = sr.intel else { continue };
+                let Some(obj) = intel.mitre_attack.as_object() else { continue };
+                for (tactic, techs) in obj {
+                    let Some(arr) = techs.as_array() else { continue };
+                    if arr.is_empty() { continue; }
+                    any_mitre = true;
+                    ui.label(
+                        RichText::new(format!("[{}] {tactic}:", sr.short_label))
+                            .font(FontId::monospace(11.5))
+                            .color(Color32::WHITE)
+                            .strong(),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        for t in arr.iter().take(20) {
+                            let id = t.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                            let nm = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            let badge = if nm.is_empty() { id.to_string() } else { format!("{id} {nm}") };
+                            neon_badge(ui, &badge, NEON_PURPLE);
+                        }
+                    });
+                    ui.add_space(3.0);
+                }
+            }
+            if !any_mitre {
+                ui.label(RichText::new("No MITRE ATT&CK techniques recorded across enabled scanners.").size(12.2).color(TEXT_MUTED));
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // 10. Community Comments (full-width)
+        cyber_card(ui, NEON_AMBER, |ui| {
+            section_heading(ui, "COMMUNITY COMMENTS", theme_col);
+            let mut any_comments = false;
+            for sr in &cur.bundle.results {
+                let Some(ref intel) = sr.intel else { continue };
+                for cm in intel.community_comments.iter().take(10) {
+                    any_comments = true;
+                    let dt = cm.get("date").and_then(|v| v.as_str()).unwrap_or("");
+                    let txt = cm.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    let inner_w = (ui.available_width() - 20.0).max(120.0);
+                    Frame::new()
+                        .fill(BG_PANEL_ALT)
+                        .stroke(Stroke::new(1.0_f32, BORDER_DIM))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(inner_w);
+                            ui.horizontal_wrapped(|ui| {
+                                neon_badge(ui, &sr.short_label, NEON_AMBER);
+                                ui.label(RichText::new(dt).font(FontId::monospace(10.0)).color(TEXT_MUTED));
+                            });
+                            ui.label(RichText::new(txt).size(12.2).color(TEXT_BRIGHT));
+                        });
+                    ui.add_space(4.0);
+                }
+            }
+            if !any_comments {
+                ui.label(RichText::new("No community comments found.").size(12.2).color(TEXT_MUTED));
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // 11. Deep Technical Synthesis (full-width collapsible)
+        cyber_card(ui, BORDER_DIM, |ui| {
+            egui::CollapsingHeader::new(
+                RichText::new("// DEEP TECHNICAL SYNTHESIS (CLICK TO EXPAND)")
+                    .font(FontId::monospace(11.5))
+                    .color(theme_col)
+                    .strong(),
+            )
+            .id_salt("sum_deep_tech")
+            .default_open(self.cfg.ui.expand_technical_by_default)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.columns(2, |cols| {
+                    kv_block(&mut cols[0], "AV Consensus", &cur.analysis.av_consensus_analysis);
+                    kv_block(&mut cols[0], "Static, Signature & Community", &cur.analysis.static_and_signature_findings);
+                    kv_block(&mut cols[1], "Sandbox & Network Telemetry", &cur.analysis.behavioral_and_network_findings);
+                });
+            });
+        });
+    }
+
+    /// Launch the corresponding local offline tool directly on the currently scanned file!
+    fn launch_local_tool(&mut self, provider: ScannerProvider) {
+        let target_path = self
+            .current
+            .as_ref()
+            .and_then(|c| c.filepath.clone().or_else(|| {
+                let p = PathBuf::from(&c.local.file_path);
+                if p.is_file() { Some(p) } else { None }
+            }));
+
+        match provider {
+            ScannerProvider::Die => {
+                if let Some(die_gui) = find_bundled_tool("die/die.exe").or_else(|| find_bundled_tool("die.exe")) {
+                    let mut cmd = std::process::Command::new(&die_gui);
+                    if let Some(ref fp) = target_path {
+                        cmd.arg(fp);
+                    }
+                    match cmd.spawn() {
+                        Ok(_) => self.set_toast("Launched Detect It Easy GUI (die.exe)", NEON_CYAN),
+                        Err(e) => self.set_toast(format!("Failed launching die.exe: {e}"), NEON_RED),
+                    }
+                } else {
+                    self.set_toast("tools/die/die.exe not found", NEON_AMBER);
+                }
+            }
+            ScannerProvider::Capa => {
+                if let Some(capa_exe) = find_bundled_tool("capa.exe") {
+                    let ps_cmd = if let Some(ref fp) = target_path {
+                        format!(
+                            "& '{}' -vv '{}'",
+                            capa_exe.display().to_string().replace('\'', "''"),
+                            fp.display().to_string().replace('\'', "''")
+                        )
+                    } else {
+                        format!("& '{}' --help", capa_exe.display().to_string().replace('\'', "''"))
+                    };
+                    match std::process::Command::new("powershell")
+                        .args(["-NoProfile", "-NoExit", "-Command", &ps_cmd])
+                        .spawn()
+                    {
+                        Ok(_) => self.set_toast("Opened Mandiant capa (-vv) in PowerShell", NEON_PURPLE),
+                        Err(e) => self.set_toast(format!("Failed launching capa terminal: {e}"), NEON_RED),
+                    }
+                } else {
+                    self.set_toast("tools/capa.exe not found", NEON_AMBER);
+                }
+            }
+            ScannerProvider::Floss => {
+                if let Some(floss_exe) = find_bundled_tool("floss.exe") {
+                    let ps_cmd = if let Some(ref fp) = target_path {
+                        format!(
+                            "& '{}' '{}'",
+                            floss_exe.display().to_string().replace('\'', "''"),
+                            fp.display().to_string().replace('\'', "''")
+                        )
+                    } else {
+                        format!("& '{}' --help", floss_exe.display().to_string().replace('\'', "''"))
+                    };
+                    match std::process::Command::new("powershell")
+                        .args(["-NoProfile", "-NoExit", "-Command", &ps_cmd])
+                        .spawn()
+                    {
+                        Ok(_) => self.set_toast("Opened Mandiant FLOSS in PowerShell", NEON_PURPLE),
+                        Err(e) => self.set_toast(format!("Failed launching FLOSS terminal: {e}"), NEON_RED),
+                    }
+                } else {
+                    self.set_toast("tools/floss.exe not found", NEON_AMBER);
+                }
+            }
+            ScannerProvider::WindowsDefender => {
+                match open::that("windowsdefender://threat") {
+                    Ok(_) => self.set_toast("Opened Windows Security (Virus & Threat Protection)", NEON_CYAN),
+                    Err(e) => self.set_toast(format!("Failed opening Windows Security: {e}"), NEON_RED),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Dedicated Tab for one individual Scanner — clean uniform full-width report.html-style panels
+    /// showing ALL detailed data from that site + Scan-Only-With-This-Scanner button!
+    fn ui_individual_scanner_tab(&mut self, ui: &mut egui::Ui, idx: usize, sr: &ScannerRunResult) {
+        let theme_col = theme_accent(&self.cfg.ui.accent_theme);
+        let (_, accent) = scanner_tab_badge(sr);
+        let (mode_badge, has_sandbox, _) = sr.provider.scan_mode_info();
+        let is_this_scanning = matches!(self.single_scanning, Some((i, _)) if i == idx);
+        let any_busy = self.scanning || self.single_scanning.is_some();
+
+        // 1. Header Card + Local/Web Launcher + Single-Scanner Scan + Ask AI + Universal Top Search Bar
+        cyber_card(ui, accent, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(sr.provider_name.to_uppercase())
+                                .font(FontId::new(15.5, FontFamily::Monospace))
+                                .color(Color32::WHITE)
+                                .strong(),
+                        );
+                        neon_badge(ui, mode_badge, if has_sandbox { NEON_PURPLE } else { theme_col });
+                    });
+                    ui.label(
+                        RichText::new(format!("Query time: {:.2}s", sr.elapsed_ms as f32 / 1000.0))
+                            .font(FontId::monospace(10.5))
+                            .color(TEXT_MUTED),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // Rightmost button: Local Tool Launcher for offline scanners, or Open on Web / Configure Key for cloud scanners
+                    if sr.provider.is_local_only() {
+                        let (loc_lbl, loc_tip) = match sr.provider {
+                            ScannerProvider::Die => (
+                                "↗ OPEN DIE GUI",
+                                "Open the scanned file directly in Detect It Easy desktop GUI (tools/die/die.exe).",
+                            ),
+                            ScannerProvider::Capa => (
+                                "↗ OPEN IN TERMINAL",
+                                "Run Mandiant capa (-vv verbose) on this file in a local PowerShell window.",
+                            ),
+                            ScannerProvider::Floss => (
+                                "↗ OPEN IN TERMINAL",
+                                "Run Mandiant FLOSS on this file in a local PowerShell window.",
+                            ),
+                            ScannerProvider::WindowsDefender => (
+                                "↗ OPEN WIN SECURITY",
+                                "Open Windows Security (Virus & Threat Protection) locally.",
+                            ),
+                            _ => ("↗ OPEN TOOL", "Open local tool"),
+                        };
+                        if ui
+                            .button(RichText::new(loc_lbl).font(FontId::monospace(11.0)).color(theme_col).strong())
+                            .on_hover_text(loc_tip)
+                            .clicked()
+                        {
+                            self.launch_local_tool(sr.provider);
+                        }
+                    } else if let Some(ref intel) = sr.intel {
+                        if ui
+                            .button(RichText::new("↗ OPEN ON WEB").font(FontId::monospace(11.0)).color(theme_col))
+                            .on_hover_text(format!("Open full report on {}", intel.web_url))
+                            .clicked()
+                        {
+                            let _ = open::that(&intel.web_url);
+                        }
+                    } else if sr.provider.requires_api_key()
+                        && ui
+                            .button(RichText::new("⚙ CONFIGURE KEY").font(FontId::monospace(11.0)).color(NEON_AMBER))
+                            .clicked()
+                    {
+                        self.page = SidebarPage::ApiConfig;
+                    }
+
+                    let scan_label = if is_this_scanning {
+                        format!("⏳ SCANNING {}...", sr.short_label.to_uppercase())
+                    } else {
+                        format!("↻ SCAN ONLY WITH {}", sr.short_label.to_uppercase())
+                    };
+                    let single_btn = egui::Button::new(
+                        RichText::new(scan_label)
+                            .font(FontId::monospace(11.0))
+                            .color(if any_busy { TEXT_MUTED } else { BG_VOID })
+                            .strong(),
+                    )
+                    .fill(if any_busy { BG_PANEL_ALT } else { NEON_GREEN });
+                    if ui
+                        .add_enabled(!any_busy, single_btn)
+                        .on_hover_text(format!(
+                            "Scan/re-scan this file using ONLY {} (without re-running the other scanners).\nUpdates this tab and automatically refreshes the Summary.",
+                            sr.provider_name
+                        ))
+                        .clicked()
+                    {
+                        self.start_single_scanner_scan(idx, sr.provider);
+                    }
+
+                    // Ask AI specifically about THIS scanner's results!
+                    let ask_btn = egui::Button::new(
+                        RichText::new(format!("◆ ASK AI FOR {}", sr.short_label.to_uppercase()))
+                            .font(FontId::monospace(11.0))
+                            .color(if self.chat_waiting { TEXT_MUTED } else { Color32::WHITE })
+                            .strong(),
+                    )
+                    .fill(if self.chat_waiting {
+                        BG_PANEL_ALT
+                    } else {
+                        Color32::from_rgba_unmultiplied(NEON_PURPLE.r(), NEON_PURPLE.g(), NEON_PURPLE.b(), 145)
+                    })
+                    .stroke(Stroke::new(1.0_f32, NEON_PURPLE));
+                    if ui
+                        .add_enabled(!self.chat_waiting, ask_btn)
+                        .on_hover_text(format!(
+                            "Open AI Analyst and ask it to explain ONLY what {} found (detections, threat indicators, sandbox/MITRE) and whether it indicates real malware or a benign crack.",
+                            sr.provider_name
+                        ))
+                        .clicked()
+                    {
+                        let q = format!(
+                            "Focus ONLY on the results from {} ({}). Explain in detail what this specific scanner found (detections, threat indicators, tags, sandbox behavior, MITRE techniques, or errors) and tell me clearly in plain English whether its specific findings mean this file acts as harmful malware/stealer or just a normal crack/false positive.",
+                            sr.provider_name, sr.short_label
+                        );
+                        self.page = SidebarPage::AiChat;
+                        self.send_chat_question(q);
+                    }
+
+                    // Universal Tab Search Bar right beside ASK AI!
+                    if !self.av_filter.is_empty()
+                        && ui
+                            .small_button(RichText::new("✖").font(FontId::monospace(10.5)).color(TEXT_MUTED))
+                            .on_hover_text("Clear search filter")
+                            .clicked()
+                    {
+                        self.av_filter.clear();
+                    }
+                    ui.add(
+                        TextEdit::singleline(&mut self.av_filter)
+                            .hint_text("Search all details...")
+                            .desired_width(185.0)
+                            .font(FontId::monospace(11.0)),
+                    )
+                    .on_hover_text("Filter all detections, strings, capabilities, signatures, MITRE techniques, and artifacts in this tab.");
+                });
+            });
+
+            if let Some((s_idx, ref s_msg)) = self.single_scanning {
+                if s_idx == idx {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("⏳ LIVE :: {s_msg}")).font(FontId::monospace(11.0)).color(theme_col).strong());
+                }
+            }
+
+            if let Some(ref err) = sr.error {
+                ui.add_space(8.0);
+                ui.label(RichText::new(format!("✖ {err}")).font(FontId::monospace(12.0)).color(NEON_RED));
+                return;
+            }
+
+            if let Some(ref intel) = sr.intel {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let det_text = format!(
+                        "{} MALICIOUS / {} SUSPICIOUS / {} TOTAL",
+                        intel.stats.malicious,
+                        intel.stats.suspicious,
+                        intel.stats.total()
+                    );
+                    neon_badge(ui, &det_text, accent);
+                    if let Some(ref lbl) = intel.popular_threat_label {
+                        neon_badge(ui, &format!("LABEL: {lbl}"), NEON_AMBER);
+                    }
+                    if let Some(rep) = intel.reputation {
+                        neon_badge(ui, &format!("SCORE: {rep}"), theme_col);
+                    }
+                    if let Some(ref fs) = intel.first_seen {
+                        neon_badge(ui, &format!("FIRST SEEN: {fs}"), TEXT_MUTED);
+                    }
+                    if let Some(ref la) = intel.last_analysis {
+                        neon_badge(ui, &format!("LAST: {la}"), TEXT_MUTED);
+                    }
+                    if let Some(ts) = intel.times_submitted {
+                        neon_badge(ui, &format!("SUBMISSIONS: {ts}"), TEXT_MUTED);
+                    }
+                    if let Some(ref votes) = intel.total_votes {
+                        let h = votes.get("harmless").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let m = votes.get("malicious").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if h > 0 || m > 0 {
+                            neon_badge(ui, &format!("VOTES: +{h}/-{m}"), if m > h { NEON_RED } else { NEON_GREEN });
+                        }
+                    }
+                });
+                if !intel.names_seen.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Known Filenames: {}",
+                            intel.names_seen.iter().take(10).cloned().collect::<Vec<_>>().join("  •  ")
+                        ))
+                        .font(FontId::monospace(10.5))
+                        .color(TEXT_BRIGHT),
+                    );
+                }
+                if !intel.tags.is_empty() {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("TAGS:").font(FontId::monospace(10.0)).color(TEXT_MUTED));
+                        for t in intel.tags.iter().take(24) {
+                            neon_badge(ui, t, NEON_PURPLE);
+                        }
+                    });
+                }
+                for n in &intel.enrichment_notes {
+                    ui.label(RichText::new(format!("ℹ {n}")).font(FontId::monospace(10.2)).color(TEXT_MUTED));
+                }
+            }
+        });
+
+        let Some(ref intel) = sr.intel else {
+            return;
+        };
+        let raw = &intel.provider_raw_summary;
+
+        // 2A. FileScan.io Threat Indicators
+        if let Some(arr) = raw.get("threat_indicators").and_then(|v| v.as_array()) {
+            if !arr.is_empty() {
+                ui.add_space(10.0);
+                cyber_card(ui, NEON_AMBER, |ui| {
+                    section_heading(ui, &format!("FILESCAN.IO THREAT INDICATORS ({})", arr.len()), theme_col);
+                    for (i_idx, ind) in arr.iter().enumerate() {
+                        let gid = ind.get("id").and_then(|v| v.as_str()).unwrap_or("SIG");
+                        let desc = ind.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                        let verdict = ind.get("verdict").and_then(|v| v.as_str()).unwrap_or("UNKNOWN");
+                        let vlabel = ind.get("verdict_label").and_then(|v| v.as_str()).unwrap_or("");
+                        let badge_txt = if !vlabel.is_empty() {
+                            vlabel.replace('_', " ").to_uppercase()
+                        } else {
+                            verdict.to_uppercase()
+                        };
+                        let col = match verdict.to_uppercase().as_str() {
+                            "MALICIOUS" => NEON_RED,
+                            "LIKELY_MALICIOUS" => NEON_AMBER,
+                            "SUSPICIOUS" => theme_col,
+                            "NO_THREAT" | "BENIGN" => NEON_GREEN,
+                            _ => TEXT_MUTED,
+                        };
+                        let sigs = ind.get("signals").and_then(|v| v.as_array());
+                        let sig_count = sigs.map(|a| a.len()).unwrap_or(0);
+                        let inner_w = (ui.available_width() - 20.0).max(120.0);
+                        Frame::new()
+                            .fill(BG_PANEL_ALT)
+                            .stroke(Stroke::new(1.0_f32, if verdict == "MALICIOUS" { NEON_RED } else { BORDER_DIM }))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(inner_w);
+                                egui::CollapsingHeader::new(
+                                    RichText::new(format!("[{gid}] {desc}  —  {badge_txt} ({sig_count} signals)"))
+                                        .font(FontId::monospace(11.2))
+                                        .color(col)
+                                        .strong(),
+                                )
+                                .id_salt(format!("fs_ind_{i_idx}_{gid}"))
+                                .default_open(verdict == "MALICIOUS")
+                                .show(ui, |ui| {
+                                    if let Some(marr) = ind.get("mitre").and_then(|v| v.as_array()) {
+                                        if !marr.is_empty() {
+                                            ui.horizontal_wrapped(|ui| {
+                                                for m in marr {
+                                                    if let Some(ms) = m.as_str() {
+                                                        neon_badge(ui, ms, NEON_PURPLE);
+                                                    }
+                                                }
+                                            });
+                                            ui.add_space(3.0);
+                                        }
+                                    }
+                                    if let Some(sarr) = sigs {
+                                        for s in sarr {
+                                            let txt = s.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                                            let strn = s.get("strength").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                            let scol = if strn >= 0.9 { NEON_RED } else if strn >= 0.65 { NEON_AMBER } else { TEXT_BRIGHT };
+                                            ui.label(
+                                                RichText::new(format!("  • [{:.0}%] {txt}", strn * 100.0))
+                                                    .font(FontId::monospace(10.8))
+                                                    .color(scol),
+                                            );
+                                        }
+                                    }
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
+                });
+            }
+        }
+
+        // 2B. AlienVault OTX Threat Pulses
+        if let Some(pulses) = raw.pointer("/pulse_info/pulses").and_then(|v| v.as_array()) {
+            if !pulses.is_empty() {
+                ui.add_space(10.0);
+                cyber_card(ui, NEON_AMBER, |ui| {
+                    section_heading(ui, &format!("ALIENVAULT OTX THREAT PULSES ({})", pulses.len()), NEON_AMBER);
+                    for p in pulses.iter().take(25) {
+                        let nm = p.get("name").and_then(|v| v.as_str()).unwrap_or("Unnamed Pulse");
+                        let author = p.pointer("/author/username").and_then(|v| v.as_str()).unwrap_or("unknown");
+                        let created = p.get("created").and_then(|v| v.as_str()).unwrap_or("");
+                        let desc = p.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                        let inner_w = (ui.available_width() - 20.0).max(120.0);
+                        Frame::new()
+                            .fill(BG_PANEL_ALT)
+                            .stroke(Stroke::new(1.0_f32, BORDER_DIM))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(inner_w);
+                                ui.horizontal_wrapped(|ui| {
+                                    neon_badge(ui, "PULSE", NEON_AMBER);
+                                    ui.label(RichText::new(nm).font(FontId::monospace(11.5)).color(Color32::WHITE).strong());
+                                    ui.label(RichText::new(format!("by {author} • {created}")).font(FontId::monospace(10.0)).color(TEXT_MUTED));
+                                });
+                                if !desc.is_empty() {
+                                    ui.label(RichText::new(desc).size(12.0).color(TEXT_BRIGHT));
+                                }
+                                if let Some(tarr) = p.get("tags").and_then(|v| v.as_array()) {
+                                    if !tarr.is_empty() {
+                                        ui.horizontal_wrapped(|ui| {
+                                            for t in tarr.iter().take(12) {
+                                                if let Some(ts) = t.as_str() {
+                                                    neon_badge(ui, ts, NEON_PURPLE);
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                            });
+                        ui.add_space(4.0);
+                    }
+                });
+            }
+        }
+
+        // 2C. Tria.ge Sandbox Signatures
+        if let Some(sigs) = raw.get("signatures").and_then(|v| v.as_array()) {
+            if !sigs.is_empty() {
+                ui.add_space(10.0);
+                cyber_card(ui, NEON_PURPLE, |ui| {
+                    section_heading(ui, &format!("SANDBOX SIGNATURES ({})", sigs.len()), NEON_PURPLE);
+                    for s in sigs {
+                        let name = s.get("name").and_then(|v| v.as_str()).unwrap_or("signature");
+                        let desc = s.get("desc").or_else(|| s.get("description")).and_then(|v| v.as_str()).unwrap_or("");
+                        let sc = s.get("score").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let col = if sc >= 7 { NEON_RED } else if sc >= 4 { NEON_AMBER } else { theme_col };
+                        ui.horizontal_wrapped(|ui| {
+                            neon_badge(ui, &format!("{sc}/10"), col);
+                            ui.label(RichText::new(name).font(FontId::monospace(11.5)).color(Color32::WHITE).strong());
+                            if !desc.is_empty() {
+                                ui.label(RichText::new(format!("— {desc}")).size(11.8).color(TEXT_MUTED));
+                            }
+                        });
+                        ui.add_space(2.0);
+                    }
+                });
+            }
+        }
+
+        // 2D. Hybrid Analysis Full Details
+        if sr.provider == ScannerProvider::HybridAnalysis
+            && raw.as_object().map(|m| !m.is_empty()).unwrap_or(false)
+        {
+            ui.add_space(10.0);
+            cyber_card(ui, theme_col, |ui| {
+                section_heading(ui, "HYBRID ANALYSIS (FALCON SANDBOX) FULL DETAILS", theme_col);
+                for (lbl, key) in [
+                    ("Verdict", "verdict"),
+                    ("Threat Score", "threat_score"),
+                    ("AV Detect %", "av_detect"),
+                    ("Malware Family", "vx_family"),
+                    ("Environment", "environment_description"),
+                    ("File Type", "type"),
+                    ("Architecture", "architecture"),
+                    ("Submit Name", "submit_name"),
+                ] {
+                    if let Some(v) = raw.get(key) {
+                        if !v.is_null() {
+                            let s = match v { Value::String(st) => st.clone(), other => other.to_string() };
+                            if !s.is_empty() { mono_kv(ui, lbl, &s); }
+                        }
+                    }
+                }
+                if let Some(scanners_arr) = raw.get("scanners").or_else(|| raw.get("scanners_v2")).and_then(|v| v.as_array()) {
+                    if !scanners_arr.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("MULTI-SCANNER ENGINES:").font(FontId::monospace(10.5)).color(theme_col).strong());
+                        for sc in scanners_arr {
+                            let nm = sc.get("name").and_then(|v| v.as_str()).unwrap_or("scanner");
+                            let st = sc.get("status").and_then(|v| v.as_str()).unwrap_or("unknown");
+                            let pos = sc.get("positives").and_then(|v| v.as_u64());
+                            let tot = sc.get("total").and_then(|v| v.as_u64());
+                            let extra = match (pos, tot) { (Some(p), Some(t)) => format!("{st} ({p}/{t})"), _ => st.to_string() };
+                            mono_kv(ui, nm, &extra);
+                        }
+                    }
+                }
+            });
+        }
+
+        // 2E. MalwareBazaar / ThreatFox Database Records
+        if (sr.provider == ScannerProvider::Malwarebazaar || sr.provider == ScannerProvider::Threatfox)
+            && raw.get("data").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false)
+        {
+            if let Some(arr) = raw.get("data").and_then(|v| v.as_array()) {
+                ui.add_space(10.0);
+                cyber_card(ui, NEON_AMBER, |ui| {
+                    section_heading(ui, &format!("{} DATABASE RECORDS ({})", sr.short_label.to_uppercase(), arr.len()), NEON_AMBER);
+                    for rec in arr.iter().take(10) {
+                        if let Some(obj) = rec.as_object() {
+                            for (k, v) in obj {
+                                if v.is_null() { continue; }
+                                let s = match v {
+                                    Value::String(st) if !st.is_empty() => st.clone(),
+                                    Value::Number(n) => n.to_string(),
+                                    Value::Bool(b) => b.to_string(),
+                                    Value::Array(a) if !a.is_empty() => a.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", "),
+                                    _ => continue,
+                                };
+                                mono_kv(ui, k, &s);
+                            }
+                            ui.separator();
+                        }
+                    }
+                });
+            }
+        }
+
+        // 2F. Local Windows Defender CLI Output
+        if sr.provider == ScannerProvider::WindowsDefender
+            && raw.as_object().map(|m| !m.is_empty()).unwrap_or(false)
+        {
+            ui.add_space(10.0);
+            cyber_card(ui, NEON_PURPLE, |ui| {
+                section_heading(ui, "WINDOWS DEFENDER OFFLINE ENGINE OUTPUT", NEON_PURPLE);
+                if let Some(p) = raw.get("mpcmdrun_path").and_then(|v| v.as_str()) { mono_kv(ui, "Engine Path", p); }
+                if let Some(ec) = raw.get("exit_code").and_then(|v| v.as_i64()) {
+                    mono_kv(ui, "Exit Code", &format!("{ec} ({})", if ec == 0 { "Clean" } else if ec == 2 { "Threat Detected" } else { "Other" }));
+                }
+                if let Some(th) = raw.get("threat").and_then(|v| v.as_str()) { mono_kv(ui, "Threat Found", th); }
+                if let Some(out) = raw.get("raw_output").or_else(|| raw.get("stdout")).and_then(|v| v.as_str()) {
+                    ui.add_space(4.0);
+                    Frame::new()
+                        .fill(BG_VOID)
+                        .stroke(Stroke::new(1.0_f32, BORDER_DIM))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(out.trim()).font(FontId::monospace(10.8)).color(NEON_GREEN));
+                        });
+                }
+            });
+        }
+
+        // 2G. Mandiant FLARE capa Capabilities Panel (ALL capabilities + live search filter)
+        let tab_q = self.av_filter.trim().to_lowercase();
+        if let Some(caps) = raw.get("capa_capabilities").and_then(|v| v.as_array()) {
+            ui.add_space(10.0);
+            cyber_card(ui, NEON_PURPLE, |ui| {
+                if let Some(meta) = raw.get("capa_meta") {
+                    let ver = meta.get("version").and_then(|v| v.as_str()).unwrap_or("");
+                    let fmt = meta.pointer("/analysis/format").and_then(|v| v.as_str()).unwrap_or("");
+                    let arch = meta.pointer("/analysis/arch").and_then(|v| v.as_str()).unwrap_or("");
+                    let os = meta.pointer("/analysis/os").and_then(|v| v.as_str()).unwrap_or("");
+                    if !ver.is_empty() || !fmt.is_empty() {
+                        mono_kv(ui, "Engine Info", &format!("capa v{ver} | {fmt} {arch} ({os})"));
+                    }
+                }
+                let matched_caps: Vec<&Value> = caps
+                    .iter()
+                    .filter(|cap| {
+                        if tab_q.is_empty() {
+                            return true;
+                        }
+                        cap.to_string().to_lowercase().contains(&tab_q)
+                    })
+                    .collect();
+                section_heading(
+                    ui,
+                    &format!(
+                        "MANDIANT CAPA CAPABILITIES DETECTED ({}{})",
+                        matched_caps.len(),
+                        if !tab_q.is_empty() { format!(" / {} total", caps.len()) } else { String::new() }
+                    ),
+                    NEON_PURPLE,
+                );
+                if matched_caps.is_empty() {
+                    ui.label(
+                        RichText::new(if caps.is_empty() {
+                            "0 capabilities matched by Mandiant capa."
+                        } else {
+                            "0 capabilities match your search filter."
+                        })
+                        .color(if caps.is_empty() { NEON_GREEN } else { TEXT_MUTED }),
+                    );
+                } else {
+                    for cap in matched_caps {
+                        let name = cap.get("name").and_then(|v| v.as_str()).unwrap_or("capability");
+                        let ns = cap.get("namespace").and_then(|v| v.as_str()).unwrap_or("");
+                        let sev = cap.get("severity").and_then(|v| v.as_str()).unwrap_or("info");
+                        let scope = cap.get("scope").and_then(|v| v.as_str()).unwrap_or("");
+                        let desc = cap.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                        let matches = cap.get("matches").and_then(|v| v.as_u64()).unwrap_or(1);
+                        let scol = match sev {
+                            "high" => NEON_RED,
+                            "medium" => NEON_AMBER,
+                            _ => theme_col,
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            neon_badge(ui, &sev.to_uppercase(), scol);
+                            ui.label(
+                                RichText::new(format!("{name}  ({matches}x)"))
+                                    .font(FontId::monospace(11.5))
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            );
+                            if !ns.is_empty() {
+                                ui.label(RichText::new(format!("[{ns}]")).font(FontId::monospace(10.0)).color(TEXT_MUTED));
+                            }
+                            if !scope.is_empty() {
+                                ui.label(RichText::new(format!("({scope})")).font(FontId::monospace(9.8)).color(TEXT_MUTED));
+                            }
+                            if let Some(atks) = cap.get("attack").and_then(|v| v.as_array()) {
+                                for a in atks {
+                                    if let Some(as_s) = a.as_str() {
+                                        neon_badge(ui, as_s, NEON_PURPLE);
+                                    }
+                                }
+                            }
+                            if let Some(mbcs) = cap.get("mbc").and_then(|v| v.as_array()) {
+                                for m in mbcs {
+                                    if let Some(ms) = m.as_str() {
+                                        neon_badge(ui, ms, NEON_AMBER);
+                                    }
+                                }
+                            }
+                        });
+                        if !desc.is_empty() {
+                            ui.label(RichText::new(format!("   {desc}")).size(11.0).color(TEXT_MUTED));
+                        }
+                        ui.add_space(2.0);
+                    }
+                }
+            });
+        }
+
+        // 2H. Mandiant FLARE FLOSS Deobfuscated / Stack / Tight / Static Strings Panel (ALL strings + live search filter)
+        if let Some(floss_obj) = raw.get("floss_results").and_then(|v| v.as_object()) {
+            ui.add_space(10.0);
+            let dec_n = floss_obj.get("decoded_count").and_then(|v| v.as_u64()).unwrap_or(0);
+            let stk_n = floss_obj.get("stack_count").and_then(|v| v.as_u64()).unwrap_or(0);
+            let tgt_n = floss_obj.get("tight_count").and_then(|v| v.as_u64()).unwrap_or(0);
+            let stc_n = floss_obj.get("static_count").and_then(|v| v.as_u64()).unwrap_or(0);
+            let ioc_arr = floss_obj.get("ioc_hits").and_then(|v| v.as_array());
+            let ioc_n = ioc_arr.map(|a| a.len()).unwrap_or(0);
+
+            cyber_card(ui, if ioc_n > 0 { NEON_RED } else { NEON_PURPLE }, |ui| {
+                section_heading(
+                    ui,
+                    &format!("MANDIANT FLOSS STRINGS (DECODED: {dec_n} | STACK: {stk_n} | TIGHT: {tgt_n} | STATIC: {stc_n})"),
+                    if ioc_n > 0 { NEON_RED } else { NEON_PURPLE },
+                );
+
+                if let Some(hits) = ioc_arr {
+                    let filtered_hits: Vec<&Value> = hits
+                        .iter()
+                        .filter(|h| tab_q.is_empty() || h.to_string().to_lowercase().contains(&tab_q))
+                        .collect();
+                    if !filtered_hits.is_empty() {
+                        ui.label(
+                            RichText::new(format!("⚠ HIDDEN IOC HITS FOUND IN DEOBFUSCATED STRINGS ({})", filtered_hits.len()))
+                                .font(FontId::monospace(11.0))
+                                .color(NEON_RED)
+                                .strong(),
+                        );
+                        for h in filtered_hits {
+                            let sev = h.get("severity").and_then(|v| v.as_str()).unwrap_or("MEDIUM");
+                            let src = h.get("source").and_then(|v| v.as_str()).unwrap_or("floss");
+                            let cat = h.get("category").and_then(|v| v.as_str()).unwrap_or("IOC");
+                            let val = h.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                            let col = if sev == "HIGH" { NEON_RED } else { NEON_AMBER };
+                            ui.horizontal_wrapped(|ui| {
+                                neon_badge(ui, sev, col);
+                                neon_badge(ui, &src.to_uppercase(), NEON_PURPLE);
+                                ui.label(RichText::new(format!("{cat}: {val}")).font(FontId::monospace(11.0)).color(Color32::WHITE));
+                            });
+                        }
+                        ui.add_space(6.0);
+                    } else if hits.is_empty() {
+                        ui.label(
+                            RichText::new("0 hidden stealer/C2/Defender-tampering IOCs found in deobfuscated strings.")
+                                .color(NEON_GREEN),
+                        );
+                    }
+                }
+
+                for (title, key) in [
+                    ("Decoded Strings", "decoded_strings"),
+                    ("Stack Strings", "stack_strings"),
+                    ("Tight Strings", "tight_strings"),
+                    ("Static Strings", "static_strings"),
+                ] {
+                    if let Some(arr) = floss_obj.get(key).and_then(|v| v.as_array()) {
+                        let matched: Vec<&str> = arr
+                            .iter()
+                            .filter_map(|s| s.as_str())
+                            .filter(|s| tab_q.is_empty() || s.to_lowercase().contains(&tab_q))
+                            .collect();
+                        if !matched.is_empty() {
+                            let hdr = if tab_q.is_empty() {
+                                format!("{title} ({})", matched.len())
+                            } else {
+                                format!("{title} ({} matching / {} total)", matched.len(), arr.len())
+                            };
+                            let header = egui::CollapsingHeader::new(
+                                RichText::new(hdr)
+                                    .font(FontId::monospace(11.2))
+                                    .color(theme_col),
+                            )
+                            .id_salt(format!("floss_{idx}_{key}"))
+                            .default_open(key == "decoded_strings" && matched.len() <= 30);
+                            let header = if !tab_q.is_empty() { header.open(Some(true)) } else { header };
+                            header.show(ui, |ui| {
+                                ScrollArea::vertical()
+                                    .id_salt(format!("floss_sc_{idx}_{key}"))
+                                    .max_height(320.0)
+                                    .show(ui, |ui| {
+                                        for st in matched {
+                                            ui.label(RichText::new(format!("  • {st}")).font(FontId::monospace(10.5)).color(TEXT_BRIGHT));
+                                        }
+                                    });
+                            });
+                        }
+                    }
+                }
+            });
+        }
+
+        // 2I. Detect It Easy (Packer / Protector / Crypter / Compiler / Installer ID) Panel (ALL detections + live search filter)
+        if let Some(die_arr) = raw.get("die_detections").and_then(|v| v.as_array()) {
+            ui.add_space(10.0);
+            let p_count = raw.get("packer_or_protector_count").and_then(|v| v.as_u64()).unwrap_or(0);
+            let die_accent = if p_count > 0 { NEON_PURPLE } else { theme_col };
+            let filtered_die: Vec<&Value> = die_arr
+                .iter()
+                .filter(|d| tab_q.is_empty() || d.to_string().to_lowercase().contains(&tab_q))
+                .collect();
+            cyber_card(ui, die_accent, |ui| {
+                section_heading(
+                    ui,
+                    &format!(
+                        "DETECT IT EASY — SIGNATURES IDENTIFIED ({} TOTAL | {} PACKER/PROTECTOR)",
+                        filtered_die.len(),
+                        p_count
+                    ),
+                    die_accent,
+                );
+                if filtered_die.is_empty() {
+                    ui.label(
+                        RichText::new(if die_arr.is_empty() {
+                            "No packer, compiler, or installer signatures matched."
+                        } else {
+                            "0 DIE signatures match your search filter."
+                        })
+                        .color(TEXT_MUTED),
+                    );
+                } else {
+                    for d in filtered_die {
+                        let dtype = d.get("type").and_then(|v| v.as_str()).unwrap_or("info");
+                        let name = d.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        let ver = d.get("version").and_then(|v| v.as_str()).unwrap_or("");
+                        let info = d.get("info").and_then(|v| v.as_str()).unwrap_or("");
+                        let ftype = d.get("filetype").and_then(|v| v.as_str()).unwrap_or("");
+                        let part = d.get("part").and_then(|v| v.as_str()).unwrap_or("");
+                        let offset = d.get("offset").and_then(|v| v.as_str()).unwrap_or("");
+                        let is_p = d.get("is_packer_or_protector").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let badge_col = if is_p {
+                            NEON_PURPLE
+                        } else if dtype.eq_ignore_ascii_case("compiler") || dtype.eq_ignore_ascii_case("language") {
+                            NEON_CYAN
+                        } else if dtype.eq_ignore_ascii_case("installer") || dtype.eq_ignore_ascii_case("sfx") {
+                            NEON_AMBER
+                        } else {
+                            NEON_GREEN
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            neon_badge(ui, &dtype.to_uppercase(), badge_col);
+                            if !ftype.is_empty() {
+                                neon_badge(ui, ftype, TEXT_MUTED);
+                            }
+                            let label_txt = if ver.is_empty() {
+                                name.to_string()
+                            } else {
+                                format!("{name} ({ver})")
+                            };
+                            ui.label(
+                                RichText::new(label_txt)
+                                    .font(FontId::monospace(11.5))
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            );
+                            if !info.is_empty() {
+                                ui.label(RichText::new(format!("[{info}]")).font(FontId::monospace(10.5)).color(TEXT_MUTED));
+                            }
+                            if !part.is_empty() || !offset.is_empty() {
+                                ui.label(
+                                    RichText::new(format!("@ {part} (off {offset})"))
+                                        .font(FontId::monospace(9.8))
+                                        .color(TEXT_MUTED),
+                                );
+                            }
+                        });
+                        ui.add_space(2.0);
+                    }
+                }
+            });
+        }
+
+        ui.add_space(10.0);
+
+        // 3. Antivirus Detections Matrix (uses the universal top search bar!)
+        cyber_card(ui, theme_col, |ui| {
+            section_heading(ui, "ANTIVIRUS DETECTIONS", theme_col);
+            if !intel.categorized_detections.tier1_detections.is_empty() {
+                ui.label(RichText::new("★ TIER-1 VENDOR DETECTIONS").font(FontId::monospace(11.0)).color(NEON_AMBER).strong());
+                for d in &intel.categorized_detections.tier1_detections {
+                    av_row(ui, d);
+                }
+                ui.separator();
+            }
+            let filter = self.av_filter.to_lowercase();
+            let mut shown = 0usize;
+            for bkey in [
+                "high_severity_malware",
+                "crack_hacktool_pua",
+                "packer_obfuscator",
+                "generic_heuristic_ai",
+                "other_detection",
+            ] {
+                if let Some(list) = intel.categorized_detections.buckets.get(bkey) {
+                    for d in list {
+                        if !filter.is_empty()
+                            && !d.engine.to_lowercase().contains(&filter)
+                            && !d.result.to_lowercase().contains(&filter)
+                        {
+                            continue;
+                        }
+                        av_row(ui, d);
+                        shown += 1;
+                    }
+                }
+            }
+            if shown == 0 {
+                ui.label(
+                    RichText::new(if !intel.found_in_db {
+                        "Hash not found in this scanner's database."
+                    } else {
+                        "0 antivirus detections flagged by this scanner."
+                    })
+                    .color(NEON_GREEN),
+                );
+            }
+        });
+
+        // 4. Sandbox Verdicts
+        if let Some(sb_obj) = intel.sandbox_verdicts.as_object() {
+            if !sb_obj.is_empty() {
+                ui.add_space(10.0);
+                cyber_card(ui, NEON_PURPLE, |ui| {
+                    section_heading(ui, "SANDBOX VERDICTS", NEON_PURPLE);
+                    for (sb_name, sb_val) in sb_obj {
+                        let summary_str = if let Some(inner) = sb_val.as_object() {
+                            let cat = inner.get("category").and_then(|v| v.as_str()).unwrap_or("");
+                            let conf = inner.get("confidence").and_then(|v| v.as_u64()).map(|c| format!(" ({c}% conf)")).unwrap_or_default();
+                            let cls = inner
+                                .get("malware_classification")
+                                .and_then(|v| v.as_array())
+                                .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "))
+                                .unwrap_or_default();
+                            if !cat.is_empty() {
+                                format!("{cat}{conf}{}", if cls.is_empty() { String::new() } else { format!(" — {cls}") })
+                            } else {
+                                sb_val.to_string()
+                            }
+                        } else {
+                            sb_val.to_string()
+                        };
+                        mono_kv(ui, sb_name, &summary_str);
+                    }
+                });
+            }
+        }
+
+        // 5. MITRE ATT&CK & Sandbox Behaviour (2-column when both present, full-width when only one!)
+        let has_mitre = intel.mitre_attack.as_object().map(|m| !m.is_empty()).unwrap_or(false);
+        let has_beh = intel.behaviour_summary.as_object().map(|m| !m.is_empty()).unwrap_or(false);
+        if has_mitre {
+            ui.add_space(10.0);
+            cyber_card(ui, NEON_PURPLE, |ui| {
+                section_heading(ui, "MITRE ATT&CK TECHNIQUES", NEON_PURPLE);
+                if let Some(obj) = intel.mitre_attack.as_object() {
+                    for (tactic, techs) in obj {
+                        let matched_techs: Vec<&Value> = techs
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter(|t| {
+                                        tab_q.is_empty()
+                                            || tactic.to_lowercase().contains(&tab_q)
+                                            || t.to_string().to_lowercase().contains(&tab_q)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if matched_techs.is_empty() {
+                            continue;
+                        }
+                        ui.label(RichText::new(tactic).font(FontId::monospace(11.5)).color(theme_col).strong());
+                        ui.horizontal_wrapped(|ui| {
+                            for t in matched_techs {
+                                let id = t.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                                let nm = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                neon_badge(ui, &format!("{id} {nm}"), NEON_PURPLE);
+                            }
+                        });
+                        ui.add_space(3.0);
+                    }
+                }
+            });
+        }
+
+        if has_beh {
+            ui.add_space(10.0);
+            cyber_card(ui, theme_col, |ui| {
+                section_heading(ui, "SANDBOX BEHAVIOUR ARTIFACTS", theme_col);
+                if let Some(obj) = intel.behaviour_summary.as_object() {
+                    let mut any = false;
+                    for (label, key) in [
+                        ("Commands Executed", "command_executions"),
+                        ("Processes Created", "processes_created"),
+                        ("Processes Injected", "processes_injected"),
+                        ("Processes Terminated", "processes_terminated"),
+                        ("Services Created", "services_created"),
+                        ("Services Started", "services_started"),
+                        ("DNS Lookups", "dns_lookups"),
+                        ("IP Traffic", "ip_traffic"),
+                        ("HTTP Conversations", "http_conversations"),
+                        ("Memory Pattern URLs", "memory_pattern_urls"),
+                        ("Memory Pattern Domains", "memory_pattern_domains"),
+                        ("Memory Pattern IPs", "memory_pattern_ips"),
+                        ("Dropped Files", "files_dropped"),
+                        ("Files Written", "files_written"),
+                        ("Files Deleted", "files_deleted"),
+                        ("Registry Keys Set", "registry_keys_set"),
+                        ("Registry Keys Deleted", "registry_keys_deleted"),
+                        ("Sensitive Files Opened", "sensitive_files_opened"),
+                        ("Sensitive Registry Opened", "sensitive_registry_keys_opened"),
+                        ("Mutexes Created", "mutexes_created"),
+                        ("Highlighted API Calls", "calls_highlighted"),
+                        ("Highlighted Text", "text_highlighted"),
+                    ] {
+                        if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+                            let matched: Vec<String> = arr
+                                .iter()
+                                .map(|item| match item {
+                                    Value::String(s) => s.clone(),
+                                    other => other.to_string(),
+                                })
+                                .filter(|s| {
+                                    tab_q.is_empty()
+                                        || label.to_lowercase().contains(&tab_q)
+                                        || s.to_lowercase().contains(&tab_q)
+                                })
+                                .collect();
+                            if !matched.is_empty() {
+                                any = true;
+                                let hdr = egui::CollapsingHeader::new(
+                                    RichText::new(format!("{label} ({})", matched.len()))
+                                        .font(FontId::monospace(11.5))
+                                        .color(theme_col),
+                                )
+                                .id_salt(format!("tab_beh_{idx}_{key}"));
+                                let hdr = if !tab_q.is_empty() { hdr.open(Some(true)) } else { hdr };
+                                hdr.show(ui, |ui| {
+                                    for s in matched {
+                                        ui.label(RichText::new(s).font(FontId::monospace(10.5)));
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    if !any {
+                        ui.label(RichText::new("No sandbox behavior fields.").color(TEXT_MUTED));
+                    }
+                }
+            });
+        }
+
+        // 6. Rules, IDS & Community Comments
+        if !intel.crowdsourced_yara.is_empty()
+            || !intel.crowdsourced_ids.is_empty()
+            || !intel.sigma_results.is_empty()
+            || !intel.community_comments.is_empty()
+        {
+            ui.add_space(10.0);
+            cyber_card(ui, NEON_AMBER, |ui| {
+                section_heading(ui, "RULES, IDS & COMMUNITY COMMENTS", NEON_AMBER);
+                for y in &intel.crowdsourced_yara {
+                    let rn = y.get("rule_name").and_then(|v| v.as_str()).unwrap_or("yara");
+                    let desc = y.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                    ui.horizontal_wrapped(|ui| {
+                        neon_badge(ui, "YARA", NEON_PURPLE);
+                        ui.label(RichText::new(format!("{rn} — {desc}")).font(FontId::monospace(11.0)));
+                    });
+                }
+                for ids in &intel.crowdsourced_ids {
+                    let msg = ids.get("rule_msg").and_then(|v| v.as_str()).unwrap_or("ids alert");
+                    let sev = ids.get("alert_severity").and_then(|v| v.as_str()).unwrap_or("info");
+                    ui.horizontal_wrapped(|ui| {
+                        neon_badge(ui, &format!("IDS {sev}"), NEON_RED);
+                        ui.label(RichText::new(msg).font(FontId::monospace(11.0)));
+                    });
+                }
+                for s in &intel.sigma_results {
+                    let t = s.get("rule_title").and_then(|v| v.as_str()).unwrap_or("sigma");
+                    ui.horizontal_wrapped(|ui| {
+                        neon_badge(ui, "SIGMA", NEON_RED);
+                        ui.label(RichText::new(t).font(FontId::monospace(11.0)));
+                    });
+                }
+                for cm in intel.community_comments.iter().take(15) {
+                    let dt = cm.get("date").and_then(|v| v.as_str()).unwrap_or("");
+                    let txt = cm.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    let inner_w = (ui.available_width() - 20.0).max(120.0);
+                    Frame::new()
+                        .fill(BG_PANEL_ALT)
+                        .stroke(Stroke::new(1.0_f32, BORDER_DIM))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(inner_w);
+                            ui.label(RichText::new(dt).font(FontId::monospace(10.0)).color(TEXT_MUTED));
+                            ui.label(RichText::new(txt).size(12.2));
+                        });
+                    ui.add_space(4.0);
+                }
+            });
+        }
+
+        // 7. Deep Relationships
+        if let Some(rel_obj) = intel.relationships.as_object() {
+            if !rel_obj.is_empty() {
+                ui.add_space(10.0);
+                cyber_card(ui, theme_col, |ui| {
+                    section_heading(ui, "DEEP RELATIONSHIPS & INFRASTRUCTURE", theme_col);
+                    for (rel_name, rel_val) in rel_obj {
+                        if let Some(arr) = rel_val.as_array() {
+                            if arr.is_empty() { continue; }
+                            egui::CollapsingHeader::new(
+                                RichText::new(format!("{rel_name} ({})", arr.len()))
+                                    .font(FontId::monospace(11.5))
+                                    .color(theme_col),
+                            )
+                            .id_salt(format!("tab_rel_{idx}_{rel_name}"))
+                            .show(ui, |ui| {
+                                for item in arr.iter().take(30) {
+                                    ui.label(RichText::new(format!("  • {item}")).font(FontId::monospace(10.5)).color(TEXT_BRIGHT));
+                                }
+                            });
+                        }
+                    }
+                });
+            }
+        }
+
+        // 8. Full Raw API JSON
+        if !raw.is_null() && raw.as_object().map(|m| !m.is_empty()).unwrap_or(true) {
+            ui.add_space(10.0);
+            cyber_card(ui, BORDER_DIM, |ui| {
+                ui.horizontal(|ui| {
+                    section_heading(ui, "FULL RAW API DATA FROM SITE (JSON)", TEXT_MUTED);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .small_button(RichText::new("⎘ COPY FULL JSON").font(FontId::monospace(10.5)).color(theme_col))
+                            .clicked()
+                        {
+                            if let Ok(pretty) = serde_json::to_string_pretty(raw) {
+                                if let Ok(mut cb) = arboard::Clipboard::new() {
+                                    let _ = cb.set_text(pretty);
+                                    self.set_toast(format!("Copied full {} API JSON", sr.short_label), NEON_GREEN);
+                                }
+                            }
+                        }
+                    });
+                });
+                egui::CollapsingHeader::new(
+                    RichText::new("Expand complete raw JSON returned by this site")
+                        .font(FontId::monospace(10.5))
+                        .color(TEXT_MUTED),
+                )
+                .id_salt(format!("tab_raw_json_{idx}"))
+                .show(ui, |ui| {
+                    let pretty = serde_json::to_string_pretty(raw).unwrap_or_else(|_| "{}".into());
+                    let display = if pretty.len() > 24_000 {
+                        let preview: String = pretty.chars().take(24_000).collect();
+                        format!("{preview}...\n\n[Truncated preview at 24K chars — click COPY FULL JSON for all {} bytes]", pretty.len())
+                    } else {
+                        pretty
+                    };
+                    ScrollArea::vertical()
+                        .id_salt(format!("tab_raw_scroll_{idx}"))
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(display).font(FontId::monospace(10.2)).color(TEXT_BRIGHT));
+                        });
+                });
+            });
+        }
+    }
+
+    /// Dedicated Offline Static, PE, Authenticode, Local YARA-X & IOC Tab — uniform 2-column layout!
+    fn ui_local_static_tab(&mut self, ui: &mut egui::Ui, cur: &CompletedScan) {
+        let theme_col = theme_accent(&self.cfg.ui.accent_theme);
+
+        cyber_card(ui, NEON_PURPLE, |ui| {
+            ui.horizontal(|ui| {
+                section_heading(ui, "WHAT IS LOCAL PE & YARA-X?", NEON_PURPLE);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .button(RichText::new("↗ REPORT FOLDER").font(FontId::monospace(10.5)).color(theme_col))
+                        .on_hover_text("Open this scan's saved reports/ folder locally in File Explorer.")
+                        .clicked()
+                    {
+                        let _ = open::that(&cur.report_dir);
+                    }
+                    if ui
+                        .button(RichText::new("↗ RULES FOLDER").font(FontId::monospace(10.5)).color(theme_col))
+                        .on_hover_text("Open the local rules/ folder (threat_and_crack.yar + yara-forge-core.yar) in File Explorer.")
+                        .clicked()
+                    {
+                        let _ = open::that(&self.paths.rules_dir);
+                    }
+                    let ask_btn = egui::Button::new(
+                        RichText::new("◆ ASK AI FOR LOCAL PE & YARA-X")
+                            .font(FontId::monospace(11.0))
+                            .color(if self.chat_waiting { TEXT_MUTED } else { Color32::WHITE })
+                            .strong(),
+                    )
+                    .fill(if self.chat_waiting {
+                        BG_PANEL_ALT
+                    } else {
+                        Color32::from_rgba_unmultiplied(NEON_PURPLE.r(), NEON_PURPLE.g(), NEON_PURPLE.b(), 145)
+                    })
+                    .stroke(Stroke::new(1.0_f32, NEON_PURPLE));
+                    if ui
+                        .add_enabled(!self.chat_waiting, ask_btn)
+                        .on_hover_text("Ask AI Analyst to explain ONLY the offline PE structure, digital signature, YARA-X rule matches, and extracted IOC strings.")
+                        .clicked()
+                    {
+                        let q = "Focus ONLY on the offline Local PE & YARA-X static analysis results (digital signature, PE sections/entropy, suspicious API imports, YARA-X matches, and extracted IOC strings). Explain in plain English what they mean and whether they indicate harmful malware/stealer or expected crack/packer artifacts.".to_string();
+                        self.page = SidebarPage::AiChat;
+                        self.send_chat_question(q);
+                    }
+                    if !self.av_filter.is_empty()
+                        && ui
+                            .small_button(RichText::new("✖").font(FontId::monospace(10.5)).color(TEXT_MUTED))
+                            .on_hover_text("Clear search filter")
+                            .clicked()
+                    {
+                        self.av_filter.clear();
+                    }
+                    ui.add(
+                        TextEdit::singleline(&mut self.av_filter)
+                            .hint_text("Search all details...")
+                            .desired_width(185.0)
+                            .font(FontId::monospace(11.0)),
+                    )
+                    .on_hover_text("Filter PE sections, imported DLLs, suspicious APIs, YARA-X matches, .lnk fields, archive entries, and IOC URLs/IPs.");
+                });
+            });
+            ui.label(
+                RichText::new(
+                    "Runs 100% offline on your PC (read-only — never executes the file). \
+                     PE Analysis inspects the executable's signature, sections, entropy, and APIs; \
+                     YARA-X checks local rules in rules/ (custom crack/stealer rules + 5,081 YARA-Forge Core rules).",
+                )
+                .size(12.5)
+                .color(TEXT_BRIGHT),
+            );
+        });
+        let loc_q = self.av_filter.trim().to_lowercase();
+        ui.add_space(10.0);
+
+        ui.columns(2, |cols| {
+            cyber_card(&mut cols[0], theme_col, |ui| {
+                section_heading(ui, "FILE IDENTITY & AUTHENTICODE", theme_col);
+                ui.horizontal(|ui| {
+                    mono_kv(ui, "SHA-256", &cur.local.sha256);
+                    if ui.small_button("Copy").clicked() {
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            let _ = cb.set_text(cur.local.sha256.clone());
+                            self.set_toast("Copied SHA-256 hash", NEON_GREEN);
+                        }
+                    }
+                });
+                mono_kv(ui, "SHA-1", &cur.local.sha1);
+                mono_kv(ui, "MD5", &cur.local.md5);
+                let auth_st = cur.local.authenticode.get("Status").and_then(|v| v.as_str()).unwrap_or("Unknown");
+                let auth_sg = cur.local.authenticode.get("SignerSubject").and_then(|v| v.as_str()).unwrap_or("");
+                mono_kv(ui, "Authenticode", &format!("{auth_st} {auth_sg}"));
+
+                ui.add_space(10.0);
+                section_heading(ui, "PE EXECUTABLE STRUCTURE", theme_col);
+                if let Some(ref pe) = cur.local.pe_analysis {
+                    mono_kv(ui, "Arch / Subsys", &format!("{} | {}", pe.architecture, pe.subsystem));
+                    mono_kv(ui, "Compiled", &pe.compile_time_utc);
+                    mono_kv(ui, "Overlay", &format!("{} ({}%)", pe.overlay_size_human, pe.overlay_ratio_percent));
+                    if !pe.packer_hints.is_empty() {
+                        mono_kv(ui, "Packer Hints", &pe.packer_hints.join(", "));
+                    }
+                    ui.add_space(6.0);
+                    for s in &pe.sections {
+                        if !loc_q.is_empty() && !s.name.to_lowercase().contains(&loc_q) && !s.permissions.to_lowercase().contains(&loc_q) {
+                            continue;
+                        }
+                        let ent_col = if s.entropy >= 7.2 { NEON_AMBER } else { NEON_GREEN };
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{:<10} {:<4}", s.name, s.permissions)).font(FontId::monospace(11.0)));
+                            let frac = (s.entropy as f32 / 8.0).clamp(0.0, 1.0);
+                            let (rect, _) = ui.allocate_exact_size(Vec2::new(115.0, 9.0), Sense::hover());
+                            ui.painter().rect_filled(rect, CornerRadius::same(2), BG_VOID);
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(rect.min, Vec2::new(rect.width() * frac, rect.height())),
+                                CornerRadius::same(2),
+                                ent_col,
+                            );
+                            ui.label(
+                                RichText::new(format!("{:.2}  (raw {}B / virt {}B)", s.entropy, s.raw_size, s.virtual_size))
+                                    .font(FontId::monospace(10.0))
+                                    .color(ent_col),
+                            );
+                        });
+                    }
+                    if !pe.suspicious_api_imports.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("SUSPICIOUS WINDOWS API IMPORTS").font(FontId::monospace(10.5)).color(NEON_AMBER).strong());
+                        for (grp, apis) in &pe.suspicious_api_imports {
+                            let line = format!("  {grp}: {}", apis.join(", "));
+                            if !loc_q.is_empty() && !line.to_lowercase().contains(&loc_q) {
+                                continue;
+                            }
+                            ui.label(RichText::new(line).font(FontId::monospace(10.2)).color(TEXT_MUTED));
+                        }
+                    }
+                    if !pe.imported_dlls_sample.is_empty() {
+                        ui.add_space(6.0);
+                        let matched_dlls: Vec<&String> = pe
+                            .imported_dlls_sample
+                            .iter()
+                            .filter(|d| loc_q.is_empty() || d.to_lowercase().contains(&loc_q))
+                            .collect();
+                        if !matched_dlls.is_empty() {
+                            let hdr = egui::CollapsingHeader::new(
+                                RichText::new(format!(
+                                    "Imported DLLs ({} / {} total imports)",
+                                    matched_dlls.len(),
+                                    pe.total_imports
+                                ))
+                                .font(FontId::monospace(10.8))
+                                .color(theme_col),
+                            )
+                            .id_salt("loc_imported_dlls");
+                            let hdr = if !loc_q.is_empty() { hdr.open(Some(true)) } else { hdr };
+                            hdr.show(ui, |ui| {
+                                for dll in matched_dlls {
+                                    ui.label(RichText::new(format!("  • {dll}")).font(FontId::monospace(10.0)).color(TEXT_BRIGHT));
+                                }
+                            });
+                        }
+                    }
+                } else {
+                    ui.label(RichText::new("Not a Windows PE executable/DLL.").color(TEXT_MUTED));
+                }
+            });
+
+            cyber_card(&mut cols[1], NEON_PURPLE, |ui| {
+                let yara_hdr = if cur.local.yarax.loaded_rule_count > 0 {
+                    format!(
+                        "LOCAL YARA-X + YARA-FORGE ({} RULES LOADED)",
+                        cur.local.yarax.loaded_rule_count
+                    )
+                } else {
+                    "LOCAL VIRUSTOTAL YARA-X MATCHES".to_string()
+                };
+                section_heading(ui, &yara_hdr, NEON_PURPLE);
+                if !cur.local.yarax.rule_files.is_empty() {
+                    ui.label(
+                        RichText::new(format!("Rule packs: {}", cur.local.yarax.rule_files.join("  •  ")))
+                            .font(FontId::monospace(10.0))
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(3.0);
+                }
+                if cur.local.yarax.matches.is_empty() {
+                    ui.label(RichText::new("0 local YARA-X / YARA-Forge rules matched.").color(NEON_GREEN));
+                } else {
+                    for m in &cur.local.yarax.matches {
+                        if !loc_q.is_empty()
+                            && !m.rule.to_lowercase().contains(&loc_q)
+                            && !m.description.to_lowercase().contains(&loc_q)
+                            && !m.category.to_lowercase().contains(&loc_q)
+                        {
+                            continue;
+                        }
+                        let c = if m.severity == "critical" || m.severity == "high" { NEON_RED } else { theme_col };
+                        ui.horizontal_wrapped(|ui| {
+                            neon_badge(ui, &m.severity.to_uppercase(), c);
+                            ui.label(RichText::new(&m.rule).font(FontId::monospace(11.5)).color(Color32::WHITE).strong());
+                            if !m.matched_patterns.is_empty() {
+                                ui.label(
+                                    RichText::new(format!("[{}]", m.matched_patterns.join(", ")))
+                                        .font(FontId::monospace(9.8))
+                                        .color(TEXT_MUTED),
+                                );
+                            }
+                        });
+                        if !m.description.is_empty() {
+                            ui.label(RichText::new(&m.description).size(11.5).color(TEXT_MUTED));
+                        }
+                        ui.add_space(3.0);
+                    }
+                }
+
+                if let Some(ref lnk) = cur.local.lnk_analysis {
+                    ui.add_space(10.0);
+                    let lnk_col = if lnk.suspicious_indicators.is_empty() { theme_col } else { NEON_RED };
+                    section_heading(ui, "WINDOWS SHORTCUT (.LNK) TRIAGE", lnk_col);
+                    mono_kv(ui, "Window Mode", &lnk.show_command);
+                    if let Some(ref t) = lnk.target_path {
+                        mono_kv(ui, "Target Path", t);
+                    }
+                    if let Some(ref r) = lnk.relative_path {
+                        mono_kv(ui, "Relative Path", r);
+                    }
+                    if let Some(ref a) = lnk.arguments {
+                        mono_kv(ui, "Arguments", a);
+                    }
+                    if let Some(ref w) = lnk.working_dir {
+                        mono_kv(ui, "Working Dir", w);
+                    }
+                    if let Some(ref ic) = lnk.icon_location {
+                        mono_kv(ui, "Icon Location", ic);
+                    }
+                    if !lnk.suspicious_indicators.is_empty() {
+                        ui.add_space(4.0);
+                        for ind in &lnk.suspicious_indicators {
+                            ui.label(
+                                RichText::new(format!("⚠ {ind}"))
+                                    .font(FontId::monospace(10.5))
+                                    .color(NEON_RED)
+                                    .strong(),
+                            );
+                        }
+                    } else {
+                        ui.label(RichText::new("No hidden LOLBin or obfuscated shortcut indicators detected.").color(NEON_GREEN));
+                    }
+                }
+
+                if let Some(ref arc) = cur.local.archive_analysis {
+                    ui.add_space(10.0);
+                    section_heading(ui, "ARCHIVE / INSTALLER TRIAGE (.ZIP/.7Z/.RAR/.ISO/.MSI)", NEON_AMBER);
+                    if !arc.format_note.is_empty() {
+                        mono_kv(ui, "Format", &arc.format_note);
+                    }
+                    mono_kv(ui, "Entries", &arc.total_entries.to_string());
+                    mono_kv(ui, "Encrypted", if arc.is_password_protected { "YES (password-protected!)" } else { "No" });
+                    if !arc.risky_nested_files.is_empty() {
+                        ui.label(RichText::new(format!("Risky nested: {}", arc.risky_nested_files.join(", "))).font(FontId::monospace(10.5)).color(NEON_AMBER));
+                    }
+                    if !arc.sample_entries.is_empty() {
+                        egui::CollapsingHeader::new(
+                            RichText::new(format!("Sample Contents ({})", arc.sample_entries.len()))
+                                .font(FontId::monospace(10.5))
+                                .color(theme_col),
+                        )
+                        .id_salt("arc_sample_entries")
+                        .show(ui, |ui| {
+                            for e in &arc.sample_entries {
+                                ui.label(RichText::new(format!("  • {e}")).font(FontId::monospace(10.0)).color(TEXT_MUTED));
+                            }
+                        });
+                    }
+                }
+
+                ui.add_space(10.0);
+                section_heading(ui, "EXTRACTED IOC STRINGS", NEON_AMBER);
+                for s in &cur.local.ioc_strings.suspicious_string_hits {
+                    let line = format!("[{}] {}: {}", s.severity.to_uppercase(), s.indicator, s.evidence);
+                    if !loc_q.is_empty() && !line.to_lowercase().contains(&loc_q) {
+                        continue;
+                    }
+                    ui.label(RichText::new(line).font(FontId::monospace(10.5)).color(NEON_RED));
+                }
+                if !cur.local.ioc_strings.external_urls.is_empty() {
+                    let matched_urls: Vec<&String> = cur
+                        .local
+                        .ioc_strings
+                        .external_urls
+                        .iter()
+                        .filter(|u| loc_q.is_empty() || u.to_lowercase().contains(&loc_q))
+                        .collect();
+                    if !matched_urls.is_empty() {
+                        let hdr = egui::CollapsingHeader::new(
+                            RichText::new(format!("External URLs ({})", matched_urls.len())).font(FontId::monospace(11.0)),
+                        )
+                        .id_salt("loc_urls");
+                        let hdr = if !loc_q.is_empty() { hdr.open(Some(true)) } else { hdr };
+                        hdr.show(ui, |ui| {
+                            for u in matched_urls {
+                                ui.label(RichText::new(u).font(FontId::monospace(10.0)).color(TEXT_MUTED));
+                            }
+                        });
+                    }
+                }
+                if !cur.local.ioc_strings.external_ips.is_empty() {
+                    let matched_ips: Vec<&String> = cur
+                        .local
+                        .ioc_strings
+                        .external_ips
+                        .iter()
+                        .filter(|ip| loc_q.is_empty() || ip.to_lowercase().contains(&loc_q))
+                        .collect();
+                    if !matched_ips.is_empty() {
+                        let hdr = egui::CollapsingHeader::new(
+                            RichText::new(format!("External IPs ({})", matched_ips.len())).font(FontId::monospace(11.0)),
+                        )
+                        .id_salt("loc_ips");
+                        let hdr = if !loc_q.is_empty() { hdr.open(Some(true)) } else { hdr };
+                        hdr.show(ui, |ui| {
+                            for ip in matched_ips {
+                                ui.label(RichText::new(ip).font(FontId::monospace(10.0)).color(TEXT_MUTED));
+                            }
+                        });
+                    }
+                }
+                if cur.local.ioc_strings.suspicious_string_hits.is_empty()
+                    && cur.local.ioc_strings.external_urls.is_empty()
+                    && cur.local.ioc_strings.external_ips.is_empty()
+                {
+                    ui.label(RichText::new("No suspicious URLs, IPs, or command strings found.").color(TEXT_MUTED));
+                }
+            });
+        });
+    }
+
+    fn ui_empty_dropzone(&mut self, ui: &mut egui::Ui) {
+        let avail = ui.available_size();
+        ui.vertical_centered(|ui| {
+            ui.add_space((avail.y * 0.14).max(20.0));
+            let w = (avail.x * 0.72).clamp(480.0, 740.0);
+            ui.allocate_ui(Vec2::new(w, 320.0), |ui| {
+                cyber_card(ui, NEON_CYAN, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(18.0);
+                        ui.label(
+                            RichText::new("◈ MULTI-SCANNER CYBER THREAT ANALYZER ◈")
+                                .font(FontId::new(17.5, FontFamily::Monospace))
+                                .color(NEON_CYAN)
+                                .strong(),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("DRAG & DROP ANY FILE OR FOLDER HERE TO RUN ALL SELECTED SCANNERS")
+                                .font(FontId::monospace(12.0))
+                                .color(TEXT_BRIGHT),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Use 1-Click Presets (QUICK / DEEP / OFFLINE) in the left sidebar • Drop a whole crack folder for batch audit")
+                                .size(12.5)
+                                .color(TEXT_MUTED),
+                        );
+                        ui.add_space(22.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space((ui.available_width() - 500.0).max(0.0) / 2.0);
+                            let btn = egui::Button::new(
+                                RichText::new("  + SELECT FILE  ")
+                                    .font(FontId::monospace(12.0))
+                                    .color(BG_VOID)
+                                    .strong(),
+                            )
+                            .fill(NEON_CYAN);
+                            if ui.add_sized([155.0, 38.0], btn).clicked() {
+                                if let Some(path) = rfd::FileDialog::new().pick_file() {
+                                    self.start_scan(path, false);
+                                }
+                            }
+                            ui.add_space(10.0);
+                            let fld_btn = egui::Button::new(
+                                RichText::new("  + AUDIT FOLDER  ")
+                                    .font(FontId::monospace(12.0))
+                                    .color(NEON_CYAN)
+                                    .strong(),
+                            )
+                            .fill(BG_PANEL_ALT)
+                            .stroke(Stroke::new(1.2_f32, NEON_CYAN));
+                            if ui.add_sized([165.0, 38.0], fld_btn).clicked() {
+                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                    self.start_folder_scan(dir);
+                                }
+                            }
+                            ui.add_space(10.0);
+                            let cfg_btn = egui::Button::new(
+                                RichText::new("  ⚙ API & SCANNERS  ")
+                                    .font(FontId::monospace(12.0))
+                                    .color(NEON_PURPLE)
+                                    .strong(),
+                            )
+                            .fill(BG_PANEL_ALT)
+                            .stroke(Stroke::new(1.2_f32, NEON_PURPLE));
+                            if ui.add_sized([160.0, 38.0], cfg_btn).clicked() {
+                                self.page = SidebarPage::ApiConfig;
+                            }
+                        });
+                        ui.add_space(20.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "ENABLED SCANNERS: {}",
+                                self.cfg.enabled_scanner_summary()
+                            ))
+                            .font(FontId::monospace(11.5))
+                            .color(NEON_GREEN),
+                        );
+                        ui.add_space(14.0);
+                    });
+                });
+            });
+        });
+    }
+
+    fn ui_scanning_hud(&self, ui: &mut egui::Ui) {
+        let elapsed = self
+            .scan_started_at
+            .map(|t| t.elapsed().as_secs_f32())
+            .unwrap_or(0.0);
+
+        ui.vertical_centered(|ui| {
+            ui.add_space(20.0);
+            let w = (ui.available_width() * 0.82).clamp(540.0, 880.0);
+            ui.allocate_ui(Vec2::new(w, 460.0), |ui| {
+                cyber_card(ui, NEON_CYAN, |ui| {
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(68.0), Sense::hover());
+                        let p = ui.painter();
+                        let c = rect.center();
+                        let r = 28.0_f32;
+                        p.circle_stroke(c, r, Stroke::new(2.0_f32, BORDER_DIM));
+                        p.circle_stroke(c, r * 0.58, Stroke::new(1.0_f32, GRID_LINE));
+                        let angle = elapsed * 3.2;
+                        draw_arc(p, c, r, angle, 1.8, Stroke::new(3.5_f32, NEON_CYAN));
+                        draw_arc(p, c, r * 0.65, -angle * 1.4, 1.3, Stroke::new(2.0_f32, NEON_PURPLE));
+                        p.text(
+                            c,
+                            egui::Align2::CENTER_CENTER,
+                            format!("{}/3", self.scan_phase),
+                            FontId::monospace(13.0),
+                            NEON_CYAN,
+                        );
+
+                        ui.add_space(12.0);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("◈ MULTI-SCANNER TELEMETRY ACTIVE")
+                                    .font(FontId::new(16.0, FontFamily::Monospace))
+                                    .color(NEON_CYAN)
+                                    .strong(),
+                            );
+                            ui.label(RichText::new(&self.target_path_label).font(FontId::monospace(11.0)).color(TEXT_MUTED));
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!("{}  ({:.0}s elapsed)", self.scan_status, elapsed))
+                                    .font(FontId::monospace(12.0))
+                                    .color(NEON_GREEN),
+                            );
+                        });
+                    });
+
+                    ui.add_space(12.0);
+                    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 10.0), Sense::hover());
+                    let bp = ui.painter();
+                    bp.rect_filled(bar_rect, CornerRadius::same(4), BG_VOID);
+                    bp.rect_stroke(bar_rect, CornerRadius::same(4), Stroke::new(1.0_f32, BORDER_DIM), StrokeKind::Inside);
+                    let base_prog = (self.scan_phase as f32 - 0.35).clamp(0.1, 2.8) / 3.0;
+                    bp.rect_filled(
+                        Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width() * base_prog, bar_rect.height())),
+                        CornerRadius::same(4),
+                        Color32::from_rgba_unmultiplied(0, 240, 255, 85),
+                    );
+                    let sweep = ((elapsed * 0.55) % 1.0) * (bar_rect.width() - 90.0).max(10.0);
+                    bp.rect_filled(
+                        Rect::from_min_size(Pos2::new(bar_rect.min.x + sweep, bar_rect.min.y), Vec2::new(90.0, bar_rect.height())),
+                        CornerRadius::same(4),
+                        NEON_CYAN,
+                    );
+
+                    ui.add_space(12.0);
+                    ui.horizontal_wrapped(|ui| {
+                        phase_pill(ui, "1. LOCAL PE / YARA-X", self.scan_phase >= 1, self.scan_phase > 1);
+                        phase_pill(
+                            ui,
+                            &format!("2. PARALLEL SCANNERS ({})", self.cfg.scanners.enabled_providers().len()),
+                            self.scan_phase >= 2,
+                            self.scan_phase > 2,
+                        );
+                        phase_pill(ui, "3. AI CROSS-SCANNER SUMMARY", self.scan_phase >= 3, false);
+                    });
+
+                    ui.add_space(12.0);
+                    Frame::new()
+                        .fill(Color32::from_rgb(4, 7, 13))
+                        .stroke(Stroke::new(1.0_f32, BORDER_DIM))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ScrollArea::vertical()
+                                .max_height(210.0)
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| {
+                                    for line in &self.live_logs {
+                                        ui.label(RichText::new(line).font(FontId::monospace(11.0)).color(NEON_GREEN));
+                                    }
+                                });
+                        });
+                });
+            });
+        });
+    }
+
+    fn ui_ai_chat(&mut self, ui: &mut egui::Ui) {
+        let Some(cur) = self.current.clone() else {
+            cyber_card(ui, NEON_PURPLE, |ui| {
+                ui.label(
+                    RichText::new("Scan a file (or load one from History) to start an AI forensic Q&A session.")
+                        .font(FontId::monospace(13.0))
+                        .color(TEXT_MUTED),
+                );
+            });
+            return;
+        };
+
+        cyber_card(ui, NEON_PURPLE, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("✦ AI FORENSIC CHAT :: {}", cur.local.file_name))
+                        .font(FontId::monospace(14.0))
+                        .color(NEON_PURPLE)
+                        .strong(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{} / {}", cur.ai_provider, cur.model_used))
+                            .font(FontId::monospace(11.0))
+                            .color(TEXT_MUTED),
+                    );
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for prompt in [
+                    "Compare what each scanner found",
+                    "Any non-crack stealer or C2 signs?",
+                    "Is it safe if blocked in Firewall?",
+                    "Summarize sandbox & comments",
+                ] {
+                    if ui
+                        .add_enabled(
+                            !self.chat_waiting,
+                            egui::Button::new(RichText::new(prompt).font(FontId::monospace(11.0)).color(NEON_CYAN)),
+                        )
+                        .clicked()
+                    {
+                        self.send_chat_question(prompt.to_string());
+                    }
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+
+        let chat_h = (ui.available_height() - 62.0).max(160.0);
+        Frame::new()
+            .fill(Color32::from_rgb(6, 10, 19))
+            .stroke(Stroke::new(1.0_f32, BORDER_DIM))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ScrollArea::vertical()
+                    .max_height(chat_h)
+                    .auto_shrink([false; 2])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if self.chat_history.is_empty() && !self.chat_waiting {
+                            ui.label(
+                                RichText::new("▸ Ask any follow-up question grounded in all scanner & local static telemetry...")
+                                    .font(FontId::monospace(12.0))
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                        for (q, a) in &self.chat_history {
+                            Frame::new()
+                                .fill(Color32::from_rgb(16, 30, 52))
+                                .stroke(Stroke::new(1.0_f32, NEON_CYAN))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("YOU").font(FontId::monospace(10.5)).color(NEON_CYAN).strong());
+                                    ui.label(RichText::new(q).size(13.0));
+                                });
+                            ui.add_space(4.0);
+                            Frame::new()
+                                .fill(BG_PANEL)
+                                .stroke(Stroke::new(1.0_f32, NEON_PURPLE))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("AI ANALYST").font(FontId::monospace(10.5)).color(NEON_PURPLE).strong());
+                                    ui.label(RichText::new(a).size(13.0));
+                                });
+                            ui.add_space(10.0);
+                        }
+                        if self.chat_waiting {
+                            ui.label(RichText::new("▸ Thinking with AI analyst...").font(FontId::monospace(12.0)).color(NEON_CYAN));
+                        }
+                    });
+            });
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let input_resp = ui.add_sized(
+                [ui.available_width() - 115.0, 34.0],
+                TextEdit::singleline(&mut self.chat_input)
+                    .hint_text("Type a question and press Enter...")
+                    .font(FontId::monospace(12.5)),
+            );
+            let enter_hit = input_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let send_btn = egui::Button::new(
+                RichText::new("  SEND ▸  ")
+                    .font(FontId::monospace(12.5))
+                    .color(BG_VOID)
+                    .strong(),
+            )
+            .fill(NEON_PURPLE);
+            if (ui.add_enabled(!self.chat_waiting, send_btn).clicked() || enter_hit)
+                && !self.chat_input.trim().is_empty()
+            {
+                let q = self.chat_input.clone();
+                self.send_chat_question(q);
+            }
+        });
+    }
+
+    /// Clean 2-Column Multi-Scanner Grid (All 9 Scanners) + AI Analyst Config Panel.
+    fn ui_api_config(&mut self, ui: &mut egui::Ui) {
+        let theme_col = theme_accent(&self.cfg.ui.accent_theme);
+        ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            section_heading(
+                ui,
+                "MULTI-SCANNER API PROFILES (12 SCANNERS — CLICK ANY NAME TO OPEN ITS SITE)",
+                theme_col,
+            );
+            ui.add_space(4.0);
+
+            let all = ScannerProvider::ALL;
+            let mut idx = 0usize;
+            while idx < all.len() {
+                if idx + 1 < all.len() {
+                    let left = all[idx];
+                    let right = all[idx + 1];
+                    ui.columns(2, |cols| {
+                        self.ui_scanner_profile_card(&mut cols[0], left, idx);
+                        self.ui_scanner_profile_card(&mut cols[1], right, idx + 1);
+                    });
+                    idx += 2;
+                } else {
+                    let single = all[idx];
+                    ui.columns(2, |cols| {
+                        self.ui_scanner_profile_card(&mut cols[0], single, idx);
+                    });
+                    idx += 1;
+                }
+                ui.add_space(10.0);
+            }
+
+            ui.add_space(4.0);
+
+            // AI Analyst Card
+            cyber_card(ui, NEON_PURPLE, |ui| {
+                section_heading(ui, "AI ANALYST CONFIGURATION", NEON_PURPLE);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Quick Presets:").font(FontId::monospace(10.5)).color(TEXT_MUTED));
+                    let presets: &[(&str, AiProvider, &str, &str, Option<&str>)] = &[
+                        ("Gemini Auto", AiProvider::Gemini, "", "", None),
+                        ("OpenAI", AiProvider::OpenaiCompatible, "https://api.openai.com/v1", "gpt-4o-mini", None),
+                        ("OpenRouter", AiProvider::OpenaiCompatible, "https://openrouter.ai/api/v1", "google/gemini-2.5-flash", None),
+                        ("Groq", AiProvider::OpenaiCompatible, "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile", None),
+                        ("DeepSeek", AiProvider::OpenaiCompatible, "https://api.deepseek.com/v1", "deepseek-chat", None),
+                        ("LM Studio", AiProvider::OpenaiCompatible, "http://127.0.0.1:1234/v1", "local-model", Some("lm-studio")),
+                        ("Ollama", AiProvider::OpenaiCompatible, "http://127.0.0.1:11434/v1", "llama3.1", Some("ollama")),
+                        ("Claude", AiProvider::Anthropic, "", "claude-3-5-sonnet-latest", None),
+                    ];
+                    for &(label, ref prov, url, model, opt_key) in presets {
+                        if ui.button(RichText::new(label).font(FontId::monospace(10.5)).color(theme_col)).clicked() {
+                            self.cfg.ai.provider = prov.clone();
+                            self.cfg.ai.base_url = url.to_string();
+                            self.cfg.ai.model = model.to_string();
+                            if let Some(k) = opt_key {
+                                self.cfg.ai.api_key = k.to_string();
+                            }
+                            self.set_toast(format!("Preset '{label}' applied — click SAVE ALL SETTINGS"), NEON_AMBER);
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                ui.columns(2, |cols| {
+                    cols[0].label(RichText::new("AI Provider").font(FontId::monospace(10.5)).color(TEXT_MUTED));
+                    egui::ComboBox::from_id_salt("ai_prov_cb")
+                        .width(cols[0].available_width() - 8.0)
+                        .selected_text(self.cfg.ai.provider.display_name())
+                        .show_ui(&mut cols[0], |ui| {
+                            for p in [AiProvider::Gemini, AiProvider::OpenaiCompatible, AiProvider::Anthropic] {
+                                if ui.selectable_value(&mut self.cfg.ai.provider, p.clone(), p.display_name()).changed() {
+                                    self.cfg.ai.base_url.clear();
+                                    self.cfg.ai.model.clear();
+                                }
+                            }
+                        });
+                    cols[0].add_space(6.0);
+                    cols[0].label(
+                        RichText::new(format!("Custom Base URL (blank = {})", self.cfg.ai.provider.default_base_url()))
+                            .font(FontId::monospace(10.0))
+                            .color(TEXT_MUTED),
+                    );
+                    cols[0].add(
+                        TextEdit::singleline(&mut self.cfg.ai.base_url)
+                            .hint_text(self.cfg.ai.provider.default_base_url())
+                            .desired_width(f32::INFINITY)
+                            .font(FontId::monospace(11.0)),
+                    );
+
+                    cols[1].horizontal(|ui| {
+                        ui.label(RichText::new("AI API Key").font(FontId::monospace(10.5)).color(TEXT_MUTED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.checkbox(&mut self.show_ai_key, RichText::new("Show").font(FontId::monospace(10.0)));
+                        });
+                    });
+                    cols[1].add(
+                        TextEdit::singleline(&mut self.cfg.ai.api_key)
+                            .password(!self.show_ai_key)
+                            .desired_width(f32::INFINITY)
+                            .font(FontId::monospace(11.0)),
+                    );
+                    cols[1].add_space(6.0);
+                    cols[1].label(
+                        RichText::new(format!("Model ID (blank = {})", self.cfg.ai.provider.default_model()))
+                            .font(FontId::monospace(10.0))
+                            .color(TEXT_MUTED),
+                    );
+                    cols[1].add(
+                        TextEdit::singleline(&mut self.cfg.ai.model)
+                            .hint_text(self.cfg.ai.provider.default_model())
+                            .desired_width(f32::INFINITY)
+                            .font(FontId::monospace(11.0)),
+                    );
+                });
+            });
+
+            ui.add_space(10.0);
+
+            // Preferences, Encrypted Backup & Save Bar
+            cyber_card(ui, NEON_GREEN, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.cfg.preferences.auto_open_html, "Auto-open HTML report");
+                    ui.add_space(10.0);
+                    ui.checkbox(&mut self.cfg.preferences.save_to_desktop, "Copy reports to Desktop");
+                    ui.add_space(10.0);
+                    ui.checkbox(&mut self.cfg.preferences.allow_upload_by_default, "Allow file uploads");
+                });
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    neon_badge(ui, "● ENCRYPTED (config.enc)", NEON_GREEN);
+                    let theme_col = theme_accent(&self.cfg.ui.accent_theme);
+                    let exp_btn = egui::Button::new(
+                        RichText::new("  ⬆ EXPORT SETTINGS  ")
+                            .font(FontId::monospace(11.5))
+                            .color(theme_col)
+                            .strong(),
+                    )
+                    .fill(BG_PANEL_ALT)
+                    .stroke(Stroke::new(1.0_f32, theme_col));
+                    if ui
+                        .add(exp_btn)
+                        .on_hover_text("Export ALL settings & API keys into a password-encrypted portable .cotbackup file.")
+                        .clicked()
+                    {
+                        self.open_export_modal();
+                    }
+
+                    let imp_btn = egui::Button::new(
+                        RichText::new("  ⬇ IMPORT SETTINGS  ")
+                            .font(FontId::monospace(11.5))
+                            .color(NEON_PURPLE)
+                            .strong(),
+                    )
+                    .fill(BG_PANEL_ALT)
+                    .stroke(Stroke::new(1.0_f32, NEON_PURPLE));
+                    if ui
+                        .add(imp_btn)
+                        .on_hover_text("Import settings & API keys from an encrypted .cotbackup (or legacy .vtbackup / .toml) file.")
+                        .clicked()
+                    {
+                        self.trigger_import_picker(ui.ctx());
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let save_btn = egui::Button::new(
+                            RichText::new("  ✔ SAVE ALL SETTINGS  ")
+                                .font(FontId::monospace(12.0))
+                                .color(BG_VOID)
+                                .strong(),
+                        )
+                        .fill(NEON_GREEN);
+                        if ui
+                            .add_sized([210.0, 32.0], save_btn)
+                            .on_hover_text("Encrypt & save all Scanner API keys, AI provider settings, and preferences to config.enc.")
+                            .clicked()
+                        {
+                            self.opt_no_upload = !self.cfg.preferences.allow_upload_by_default;
+                            match save_config(&self.paths.config_path, &self.cfg) {
+                                Ok(_) => self.set_toast("Encrypted & saved all settings to config.enc", NEON_GREEN),
+                                Err(e) => self.set_toast(format!("Save failed: {e}"), NEON_RED),
+                            }
+                        }
+                    });
+                });
+            });
+        });
+    }
+
+    fn ui_scanner_profile_card(&mut self, ui: &mut egui::Ui, provider: ScannerProvider, idx: usize) {
+        let theme_col = theme_accent(&self.cfg.ui.accent_theme);
+        let prof = self.cfg.scanners.get_mut(provider);
+        let accent = if prof.enabled {
+            if provider.is_local_only() {
+                NEON_PURPLE
+            } else if provider.requires_api_key() && prof.api_key.trim().is_empty() {
+                NEON_AMBER
+            } else {
+                NEON_GREEN
+            }
+        } else {
+            BORDER_DIM
+        };
+        let (mode_badge, has_sandbox, mode_desc) = provider.scan_mode_info();
+        let mode_col = if provider.is_local_only() || has_sandbox {
+            NEON_PURPLE
+        } else if mode_badge.contains("HASH LOOKUP ONLY") {
+            NEON_GREEN
+        } else {
+            theme_col
+        };
+        let portal_url = provider.api_portal_url();
+        let tip = scanner_tooltip(provider);
+
+        cyber_card_sized(ui, accent, Some(195.0), |ui| {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut prof.enabled, "").on_hover_text(&tip);
+                let title_str = if portal_url.is_some() {
+                    format!("{} ↗", provider.display_name())
+                } else {
+                    provider.display_name().to_string()
+                };
+                let mut name_resp = ui.add(
+                    egui::Label::new(
+                        RichText::new(title_str)
+                            .font(FontId::monospace(12.0))
+                            .color(if portal_url.is_some() {
+                                if prof.enabled { theme_col } else { TEXT_BRIGHT }
+                            } else if prof.enabled {
+                                Color32::WHITE
+                            } else {
+                                TEXT_MUTED
+                            })
+                            .strong(),
+                    )
+                    .sense(if portal_url.is_some() { Sense::click() } else { Sense::hover() }),
+                );
+                if portal_url.is_some() {
+                    name_resp = name_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                }
+                let name_resp = name_resp.on_hover_text(&tip);
+                if let Some(url) = portal_url {
+                    if name_resp.clicked() {
+                        let _ = open::that(url);
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    neon_badge(ui, if prof.enabled { "ON" } else { "OFF" }, if prof.enabled { accent } else { TEXT_MUTED });
+                });
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                neon_badge(ui, mode_badge, mode_col);
+                if has_sandbox {
+                    neon_badge(ui, "VIRTUAL ENV", theme_col);
+                }
+                if let Some(url) = portal_url {
+                    let link_lbl = if provider.is_local_only() { "GitHub Docs ↗" } else { "Get API Key ↗" };
+                    if ui
+                        .small_button(RichText::new(link_lbl).font(FontId::monospace(10.0)).color(theme_col))
+                        .on_hover_text(format!("Open {url} in your browser"))
+                        .clicked()
+                    {
+                        let _ = open::that(url);
+                    }
+                }
+            });
+            ui.add_space(3.0);
+            ui.label(RichText::new(mode_desc).size(11.5).color(TEXT_MUTED));
+
+            ui.add_space(5.0);
+            if provider.is_local_only() {
+                ui.label(
+                    RichText::new("No API key or URL required — ready immediately.")
+                        .font(FontId::monospace(10.5))
+                        .color(NEON_GREEN),
+                );
+                return;
+            }
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(if provider == ScannerProvider::Threatfox {
+                        "Auth-Key (optional — reuses MalwareBazaar key if blank)"
+                    } else if provider.requires_api_key() {
+                        "API Key (required)"
+                    } else {
+                        "Auth-Key (optional)"
+                    })
+                    .font(FontId::monospace(10.2))
+                    .color(TEXT_MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.checkbox(&mut self.show_keys[idx], RichText::new("Show").font(FontId::monospace(10.0)));
+                });
+            });
+            ui.add(
+                TextEdit::singleline(&mut prof.api_key)
+                    .password(!self.show_keys[idx])
+                    .desired_width(f32::INFINITY)
+                    .font(FontId::monospace(11.0)),
+            );
+
+            ui.add_space(4.0);
+            ui.label(RichText::new("Custom Base URL (blank = official)").font(FontId::monospace(10.0)).color(TEXT_MUTED));
+            ui.add(
+                TextEdit::singleline(&mut prof.base_url)
+                    .hint_text(provider.default_base_url())
+                    .desired_width(f32::INFINITY)
+                    .font(FontId::monospace(10.5)),
+            );
+        });
+    }
+
+    /// Dedicated Display, DPI Zoom, Font Size, Theme & App Preferences page — auto-saves + explicit Save button!
+    fn ui_display_settings(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let mut live_changed = false;
+        let mut pref_changed = false;
+        let active_accent = theme_accent(&self.cfg.ui.accent_theme);
+
+        ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            section_heading(ui, "UI DISPLAY, DPI SCALING, THEME & APP SETTINGS", active_accent);
+            ui.add_space(4.0);
+
+            ui.columns(2, |cols| {
+                // LEFT CARD: Display, DPI, Font Size, Cyber Accent Theme
+                cyber_card(&mut cols[0], active_accent, |ui| {
+                    section_heading(ui, "DISPLAY, DPI & FONT SCALING", active_accent);
+
+                    ui.label(
+                        RichText::new(format!("DPI / UI Zoom Scale:  {:.0}%", self.cfg.ui.ui_scale * 100.0))
+                            .font(FontId::monospace(12.0))
+                            .color(Color32::WHITE)
+                            .strong(),
+                    );
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.cfg.ui.ui_scale, 0.75..=1.75)
+                                .step_by(0.05)
+                                .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
+                        )
+                        .changed()
+                    {
+                        live_changed = true;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Presets:").font(FontId::monospace(10.5)).color(TEXT_MUTED));
+                        for (lbl, val) in [("85%", 0.85_f32), ("100%", 1.0), ("115%", 1.15), ("125%", 1.25), ("150%", 1.50)] {
+                            let sel = (self.cfg.ui.ui_scale - val).abs() < 0.01;
+                            if ui.selectable_label(sel, RichText::new(lbl).font(FontId::monospace(11.0))).clicked() {
+                                self.cfg.ui.ui_scale = val;
+                                live_changed = true;
+                            }
+                        }
+                    });
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    ui.label(
+                        RichText::new(format!("Base Font Size:  {:.1} px", self.cfg.ui.font_size))
+                            .font(FontId::monospace(12.0))
+                            .color(Color32::WHITE)
+                            .strong(),
+                    );
+                    if ui
+                        .add(egui::Slider::new(&mut self.cfg.ui.font_size, 10.0..=18.0).step_by(0.5).suffix(" px"))
+                        .changed()
+                    {
+                        live_changed = true;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Presets:").font(FontId::monospace(10.5)).color(TEXT_MUTED));
+                        for (lbl, val) in [("Small (11)", 11.0_f32), ("Normal (13)", 13.0), ("Large (15)", 15.0), ("XL (17)", 17.0)] {
+                            let sel = (self.cfg.ui.font_size - val).abs() < 0.1;
+                            if ui.selectable_label(sel, RichText::new(lbl).font(FontId::monospace(11.0))).clicked() {
+                                self.cfg.ui.font_size = val;
+                                live_changed = true;
+                            }
+                        }
+                    });
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    ui.label(RichText::new("Cyber Accent Theme").font(FontId::monospace(12.0)).color(Color32::WHITE).strong());
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for (id, label, swatch) in [
+                            ("cyber_cyan", "Cyber Cyan", NEON_CYAN),
+                            ("matrix_green", "Matrix Green", NEON_GREEN),
+                            ("synthwave_purple", "Synthwave Purple", NEON_PURPLE),
+                            ("crimson_redline", "Crimson Redline", NEON_RED),
+                            ("amber_terminal", "Amber Terminal", NEON_AMBER),
+                        ] {
+                            let is_sel = theme_accent(&self.cfg.ui.accent_theme) == swatch;
+                            let btn = egui::Button::new(
+                                RichText::new(format!("● {label}"))
+                                    .font(FontId::monospace(11.0))
+                                    .color(if is_sel { BG_VOID } else { swatch })
+                                    .strong(),
+                            )
+                            .fill(if is_sel { swatch } else { BG_PANEL_ALT })
+                            .stroke(Stroke::new(1.0_f32, swatch));
+                            if ui.add(btn).clicked() {
+                                self.cfg.ui.accent_theme = id.to_string();
+                                live_changed = true;
+                            }
+                        }
+                    });
+                });
+
+                // RIGHT CARD: Layout, Sidebar Width & App Behavior
+                cyber_card(&mut cols[1], NEON_PURPLE, |ui| {
+                    section_heading(ui, "LAYOUT & APP BEHAVIOR", NEON_PURPLE);
+
+                    if ui.checkbox(&mut self.cfg.ui.show_cyber_grid, "Show holographic background grid").changed() {
+                        live_changed = true;
+                    }
+                    ui.add_space(3.0);
+                    if ui.checkbox(&mut self.cfg.ui.compact_mode, "Compact layout spacing").changed() {
+                        live_changed = true;
+                    }
+                    ui.add_space(3.0);
+                    if ui.checkbox(&mut self.cfg.ui.expand_technical_by_default, "Expand Deep Technical Synthesis by default").changed() {
+                        pref_changed = true;
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Left Sidebar Width:").font(FontId::monospace(11.0)).color(TEXT_BRIGHT));
+                        if ui
+                            .add(egui::Slider::new(&mut self.cfg.ui.sidebar_width, 190.0..=420.0).step_by(5.0).suffix(" px"))
+                            .on_hover_text("You can also drag the right edge of the left sidebar directly!")
+                            .changed()
+                        {
+                            pref_changed = true;
+                        }
+                    });
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    section_heading(ui, "SCANNER & REPORT DEFAULTS", NEON_GREEN);
+                    if ui.checkbox(&mut self.cfg.preferences.auto_open_html, "Auto-open HTML report in browser after scan").changed() {
+                        pref_changed = true;
+                    }
+                    ui.add_space(3.0);
+                    if ui.checkbox(&mut self.cfg.preferences.save_to_desktop, "Also save report copies to Desktop").changed() {
+                        pref_changed = true;
+                    }
+                    ui.add_space(3.0);
+                    if ui.checkbox(&mut self.cfg.preferences.allow_upload_by_default, "Allow file uploads to cloud scanners by default").changed() {
+                        self.opt_no_upload = !self.cfg.preferences.allow_upload_by_default;
+                        pref_changed = true;
+                    }
+                    ui.add_space(3.0);
+                    if ui.checkbox(&mut self.cfg.preferences.enable_local_pe_yarax, "Run offline Local PE & YARA-X engine on every scan").changed() {
+                        pref_changed = true;
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("AI Request Timeout:").font(FontId::monospace(11.0)).color(TEXT_BRIGHT));
+                        if ui.add(egui::DragValue::new(&mut self.cfg.ai.timeout_secs).range(20..=180).suffix(" sec")).changed() {
+                            pref_changed = true;
+                        }
+                    });
+                });
+            });
+
+            if live_changed {
+                apply_cyber_theme(ctx, &self.cfg.ui);
+                let _ = save_config(&self.paths.config_path, &self.cfg);
+            } else if pref_changed {
+                let _ = save_config(&self.paths.config_path, &self.cfg);
+            }
+
+            ui.add_space(10.0);
+
+            // Bottom Action Bar: Reset Defaults + Encrypted Export/Import + Explicit Save Button
+            cyber_card(ui, NEON_GREEN, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(RichText::new("↺ RESET UI DEFAULTS").font(FontId::monospace(11.5)).color(NEON_AMBER))
+                        .on_hover_text("Restore DPI scale to 100%, font size to 13px, sidebar to 240px, and Cyber Cyan theme.")
+                        .clicked()
+                    {
+                        self.cfg.ui = crate::config::UiSettings::default();
+                        apply_cyber_theme(ctx, &self.cfg.ui);
+                        let _ = save_config(&self.paths.config_path, &self.cfg);
+                        self.set_toast("Reset UI defaults & saved to encrypted config.enc", NEON_AMBER);
+                    }
+                    let theme_col = theme_accent(&self.cfg.ui.accent_theme);
+                    let exp_btn = egui::Button::new(
+                        RichText::new("  ⬆ EXPORT SETTINGS  ")
+                            .font(FontId::monospace(11.5))
+                            .color(theme_col)
+                            .strong(),
+                    )
+                    .fill(BG_PANEL_ALT)
+                    .stroke(Stroke::new(1.0_f32, theme_col));
+                    if ui
+                        .add(exp_btn)
+                        .on_hover_text("Export ALL settings & API keys into a password-encrypted portable .cotbackup file.")
+                        .clicked()
+                    {
+                        self.open_export_modal();
+                    }
+                    let imp_btn = egui::Button::new(
+                        RichText::new("  ⬇ IMPORT SETTINGS  ")
+                            .font(FontId::monospace(11.5))
+                            .color(NEON_PURPLE)
+                            .strong(),
+                    )
+                    .fill(BG_PANEL_ALT)
+                    .stroke(Stroke::new(1.0_f32, NEON_PURPLE));
+                    if ui
+                        .add(imp_btn)
+                        .on_hover_text("Import settings & API keys from an encrypted .cotbackup (or legacy .vtbackup / .toml) file.")
+                        .clicked()
+                    {
+                        self.trigger_import_picker(ctx);
+                    }
+                    neon_badge(ui, "● ENCRYPTED (config.enc)", NEON_GREEN);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let save_btn = egui::Button::new(
+                            RichText::new("  ✔ SAVE SETTINGS  ")
+                                .font(FontId::monospace(12.0))
+                                .color(BG_VOID)
+                                .strong(),
+                        )
+                        .fill(NEON_GREEN);
+                        if ui
+                            .add_sized([190.0, 32.0], save_btn)
+                            .on_hover_text("Encrypt & save all display, theme, sidebar, API keys, and app settings to config.enc.")
+                            .clicked()
+                        {
+                            self.opt_no_upload = !self.cfg.preferences.allow_upload_by_default;
+                            match save_config(&self.paths.config_path, &self.cfg) {
+                                Ok(_) => self.set_toast("Encrypted & saved all settings to config.enc!", NEON_GREEN),
+                                Err(e) => self.set_toast(format!("Save failed: {e}"), NEON_RED),
+                            }
+                        }
+                    });
+                });
+            });
+        });
+    }
+
+    fn open_export_modal(&mut self) {
+        self.backup_pass.clear();
+        self.backup_pass_confirm.clear();
+        self.backup_show_pass = false;
+        self.backup_error = None;
+        self.backup_modal = Some(BackupModalMode::Export);
+    }
+
+    fn trigger_import_picker(&mut self, ctx: &egui::Context) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Import Encrypted Settings Backup")
+            .add_filter("CrackOrTrap Backup", &["cotbackup", "vtbackup", "enc", "toml"])
+            .pick_file()
+        {
+            if is_encrypted_backup_file(&path) {
+                self.backup_pass.clear();
+                self.backup_pass_confirm.clear();
+                self.backup_show_pass = false;
+                self.backup_error = None;
+                self.backup_modal = Some(BackupModalMode::Import(path));
+            } else {
+                match import_encrypted_config(&path, "") {
+                    Ok(new_cfg) => {
+                        self.cfg = new_cfg;
+                        self.opt_no_upload = !self.cfg.preferences.allow_upload_by_default;
+                        apply_cyber_theme(ctx, &self.cfg.ui);
+                        let _ = save_config(&self.paths.config_path, &self.cfg);
+                        self.set_toast("Imported settings & saved to encrypted config.enc!", NEON_GREEN);
+                    }
+                    Err(e) => {
+                        self.set_toast(format!("Import failed: {e:#}"), NEON_RED);
+                    }
+                }
+            }
+        }
+    }
+
+    fn ui_backup_modal(&mut self, ctx: &egui::Context) {
+        let Some(mode) = self.backup_modal.clone() else {
+            return;
+        };
+        let theme_col = theme_accent(&self.cfg.ui.accent_theme);
+        let is_export = matches!(mode, BackupModalMode::Export);
+        let title = if is_export {
+            "⬆ EXPORT ENCRYPTED SETTINGS (.cotbackup)"
+        } else {
+            "⬇ IMPORT ENCRYPTED SETTINGS"
+        };
+
+        let mut close_modal = false;
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(430.0)
+            .max_width(430.0)
+            .frame(
+                Frame::new()
+                    .fill(BG_PANEL)
+                    .stroke(Stroke::new(1.5_f32, theme_col))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                if is_export {
+                    ui.label(
+                        RichText::new(
+                            "Set a passphrase to encrypt ALL settings & API keys (PBKDF2-HMAC-SHA256 + Encrypt-then-MAC).\n\
+                             You can safely move this .cotbackup file to another PC.",
+                        )
+                        .size(12.0)
+                        .color(TEXT_BRIGHT),
+                    );
+                } else if let BackupModalMode::Import(ref p) = mode {
+                    let fname = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    ui.label(
+                        RichText::new(format!("Enter the passphrase to decrypt '{fname}':"))
+                            .size(12.0)
+                            .color(TEXT_BRIGHT),
+                    );
+                }
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Passphrase").font(FontId::monospace(11.0)).color(TEXT_MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.checkbox(&mut self.backup_show_pass, RichText::new("Show").font(FontId::monospace(10.5)));
+                    });
+                });
+                ui.add(
+                    TextEdit::singleline(&mut self.backup_pass)
+                        .password(!self.backup_show_pass)
+                        .hint_text("Minimum 4 characters...")
+                        .desired_width(f32::INFINITY)
+                        .font(FontId::monospace(12.0)),
+                );
+
+                if is_export {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Confirm Passphrase").font(FontId::monospace(11.0)).color(TEXT_MUTED));
+                    ui.add(
+                        TextEdit::singleline(&mut self.backup_pass_confirm)
+                            .password(!self.backup_show_pass)
+                            .hint_text("Re-enter passphrase...")
+                            .desired_width(f32::INFINITY)
+                            .font(FontId::monospace(12.0)),
+                    );
+                }
+
+                if let Some(ref err) = self.backup_error {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("✖ {err}")).font(FontId::monospace(11.0)).color(NEON_RED));
+                }
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(RichText::new("  CANCEL  ").font(FontId::monospace(11.5)).color(TEXT_MUTED))
+                        .clicked()
+                    {
+                        close_modal = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let ok_lbl = if is_export {
+                            "  ✔ CHOOSE FILE & EXPORT  "
+                        } else {
+                            "  ✔ DECRYPT & IMPORT  "
+                        };
+                        let ok_btn = egui::Button::new(
+                            RichText::new(ok_lbl)
+                                .font(FontId::monospace(11.5))
+                                .color(BG_VOID)
+                                .strong(),
+                        )
+                        .fill(if is_export { NEON_GREEN } else { theme_col });
+
+                        if ui.add(ok_btn).clicked() {
+                            if is_export {
+                                if self.backup_pass.len() < 4 {
+                                    self.backup_error = Some("Passphrase must be at least 4 characters.".into());
+                                } else if self.backup_pass != self.backup_pass_confirm {
+                                    self.backup_error = Some("Passphrases do not match.".into());
+                                } else if let Some(dest) = rfd::FileDialog::new()
+                                    .set_title("Save Encrypted Settings Backup")
+                                    .set_file_name("crackortrap_backup.cotbackup")
+                                    .add_filter("CrackOrTrap Encrypted Backup", &["cotbackup"])
+                                    .save_file()
+                                {
+                                    match export_encrypted_config(&dest, &self.cfg, &self.backup_pass) {
+                                        Ok(_) => {
+                                            self.set_toast(
+                                                format!("Exported encrypted backup to {}", dest.display()),
+                                                NEON_GREEN,
+                                            );
+                                            close_modal = true;
+                                        }
+                                        Err(e) => {
+                                            self.backup_error = Some(format!("{e:#}"));
+                                        }
+                                    }
+                                }
+                            } else if let BackupModalMode::Import(ref src) = mode {
+                                if self.backup_pass.is_empty() {
+                                    self.backup_error = Some("Enter the backup passphrase.".into());
+                                } else {
+                                    match import_encrypted_config(src, &self.backup_pass) {
+                                        Ok(new_cfg) => {
+                                            self.cfg = new_cfg;
+                                            self.opt_no_upload = !self.cfg.preferences.allow_upload_by_default;
+                                            apply_cyber_theme(ctx, &self.cfg.ui);
+                                            let _ = save_config(&self.paths.config_path, &self.cfg);
+                                            self.set_toast(
+                                                "Decrypted & imported ALL settings + API keys into config.enc!",
+                                                NEON_GREEN,
+                                            );
+                                            close_modal = true;
+                                        }
+                                        Err(e) => {
+                                            self.backup_error = Some(format!("{e:#}"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+
+        if close_modal {
+            self.backup_modal = None;
+            self.backup_pass.clear();
+            self.backup_pass_confirm.clear();
+            self.backup_error = None;
+        }
+    }
+
+    fn ui_history(&mut self, ui: &mut egui::Ui) {
+        let theme_col = theme_accent(&self.cfg.ui.accent_theme);
+        ui.horizontal(|ui| {
+            section_heading(ui, &format!("SCAN HISTORY ({})", self.history_items.len()), theme_col);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("↻ REFRESH").clicked() {
+                    self.history_items = load_scan_history(&self.paths.reports_dir);
+                }
+                if ui.button("▤ OPEN FOLDER").clicked() {
+                    let _ = open::that(&self.paths.reports_dir);
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        let items = self.history_items.clone();
+        ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            if items.is_empty() {
+                cyber_card(ui, BORDER_DIM, |ui| {
+                    ui.label(RichText::new("No saved scan reports yet.").color(TEXT_MUTED));
+                });
+                return;
+            }
+            for item in &items {
+                let (col, _) = verdict_color_title(&item.verdict);
+                cyber_card(ui, col, |ui| {
+                    ui.horizontal(|ui| {
+                        neon_badge(ui, &item.verdict, col);
+                        ui.label(RichText::new(format!("{}/100", item.risk_score)).font(FontId::monospace(11.5)).color(col).strong());
+                        ui.label(RichText::new(&item.file_name).font(FontId::monospace(12.5)).color(Color32::WHITE).strong());
+                        ui.label(RichText::new(&item.scanners_label).font(FontId::monospace(10.5)).color(theme_col));
+                        ui.label(RichText::new(&item.generated_at).font(FontId::monospace(10.5)).color(TEXT_MUTED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("FOLDER").clicked() {
+                                let _ = open::that(&item.dir);
+                            }
+                            if ui.button("HTML").clicked() {
+                                let _ = open::that(&item.html_path);
+                            }
+                            if ui.button(RichText::new("LOAD IN HUD").color(theme_col)).clicked() {
+                                self.load_history_into_hud(item);
+                            }
+                        });
+                    });
+                });
+                ui.add_space(6.0);
+            }
+        });
+    }
+}
+
+// ── Reusable Cyber HUD Helpers ────────────────────────────────────────────────
+
+fn scanner_tab_badge(sr: &ScannerRunResult) -> (String, Color32) {
+    if sr.error.is_some() {
+        return (format!("{} · ERR", sr.short_label.to_uppercase()), NEON_AMBER);
+    }
+    if let Some(ref intel) = sr.intel {
+        if sr.provider == ScannerProvider::Die {
+            if intel.stats.suspicious > 0 {
+                return (
+                    format!("{} · {} PACKER", sr.short_label.to_uppercase(), intel.stats.suspicious),
+                    NEON_PURPLE,
+                );
+            }
+            let total_d = intel
+                .provider_raw_summary
+                .get("total_detections")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            return (
+                format!("{} · {} SIGS", sr.short_label.to_uppercase(), total_d),
+                NEON_CYAN,
+            );
+        }
+        if sr.provider == ScannerProvider::Capa {
+            if !intel.found_in_db {
+                return (format!("{} · N/A", sr.short_label.to_uppercase()), TEXT_MUTED);
+            }
+            let total_c = intel
+                .provider_raw_summary
+                .get("total_capabilities")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let col = if intel.stats.malicious > 0 {
+                NEON_RED
+            } else if intel.stats.suspicious > 0 {
+                NEON_AMBER
+            } else {
+                NEON_GREEN
+            };
+            return (format!("{} · {} CAPS", sr.short_label.to_uppercase(), total_c), col);
+        }
+        if sr.provider == ScannerProvider::Floss {
+            if !intel.found_in_db {
+                return (format!("{} · N/A", sr.short_label.to_uppercase()), TEXT_MUTED);
+            }
+            let fl = intel.provider_raw_summary.get("floss_results");
+            let dec = fl.and_then(|f| f.get("decoded_count")).and_then(|v| v.as_u64()).unwrap_or(0);
+            let stk = fl.and_then(|f| f.get("stack_count")).and_then(|v| v.as_u64()).unwrap_or(0);
+            let tgt = fl.and_then(|f| f.get("tight_count")).and_then(|v| v.as_u64()).unwrap_or(0);
+            let stc = fl.and_then(|f| f.get("static_count")).and_then(|v| v.as_u64()).unwrap_or(0);
+            let total_s = dec + stk + tgt + stc;
+            if intel.stats.malicious > 0 {
+                return (
+                    format!("{} · {} IOCs", sr.short_label.to_uppercase(), intel.stats.malicious),
+                    NEON_RED,
+                );
+            }
+            return (
+                format!("{} · {} STR", sr.short_label.to_uppercase(), total_s),
+                if intel.stats.suspicious > 0 { NEON_AMBER } else { NEON_GREEN },
+            );
+        }
+        if !intel.found_in_db && intel.stats.total() == 0 {
+            return (format!("{} · N/A", sr.short_label.to_uppercase()), TEXT_MUTED);
+        }
+        let col = if intel.stats.malicious == 0 {
+            NEON_GREEN
+        } else if intel
+            .categorized_detections
+            .counts_by_bucket
+            .get("high_severity_malware")
+            .copied()
+            .unwrap_or(0)
+            > 0
+        {
+            NEON_RED
+        } else {
+            NEON_CYAN
+        };
+        return (
+            format!("{} · {}/{}", sr.short_label.to_uppercase(), intel.stats.malicious, intel.stats.total()),
+            col,
+        );
+    }
+    (sr.short_label.to_uppercase(), TEXT_MUTED)
+}
+
+fn scanner_tooltip(p: ScannerProvider) -> String {
+    let (badge, has_sandbox, desc) = p.scan_mode_info();
+    let env_line = if has_sandbox {
+        "Testing Mode: Cloud Virtual Environment / Sandbox + Database Lookup"
+    } else if p.is_local_only() {
+        "Testing Mode: 100% Offline Local Engine (No Upload, No Cloud)"
+    } else if badge.contains("HASH LOOKUP ONLY") {
+        "Testing Mode: Hash Lookup Only in Database (Never Uploads Your File)"
+    } else {
+        "Testing Mode: Hash Lookup + Multi-AV File Upload (No VM Sandbox)"
+    };
+    match p.api_portal_url() {
+        Some(url) => format!(
+            "{}\n[{}]\n{}\n{}\n\n↗ Click the scanner name to open its API website:\n{}",
+            p.display_name(),
+            badge,
+            env_line,
+            desc,
+            url
+        ),
+        None => format!(
+            "{}\n[{}]\n{}\n{}",
+            p.display_name(),
+            badge,
+            env_line,
+            desc
+        ),
+    }
+}
+
+fn sidebar_nav_btn(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    count: Option<usize>,
+    page: SidebarPage,
+    active: &mut SidebarPage,
+    accent: Color32,
+    tooltip: &str,
+) {
+    let is_active = *active == page;
+    let w = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
+    let hovered = resp.hovered();
+
+    let bg = if is_active {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26)
+    } else if hovered {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let border = if is_active {
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 170))
+    } else if hovered {
+        Stroke::new(1.0_f32, BORDER_DIM)
+    } else {
+        Stroke::NONE
+    };
+
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(5), bg);
+    if border != Stroke::NONE {
+        p.rect_stroke(rect, CornerRadius::same(5), border, StrokeKind::Inside);
+    }
+    if is_active {
+        let bar = Rect::from_min_size(
+            Pos2::new(rect.min.x + 2.0, rect.min.y + 6.0),
+            Vec2::new(3.0, rect.height() - 12.0),
+        );
+        p.rect_filled(bar, CornerRadius::same(2), accent);
+    }
+
+    let fg = if is_active {
+        accent
+    } else if hovered {
+        Color32::WHITE
+    } else {
+        TEXT_BRIGHT
+    };
+
+    // Fixed-column left-aligned icon + crisp left-aligned label
+    p.text(
+        Pos2::new(rect.min.x + 18.0, rect.center().y),
+        egui::Align2::CENTER_CENTER,
+        icon,
+        FontId::monospace(12.5),
+        fg,
+    );
+    p.text(
+        Pos2::new(rect.min.x + 34.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::monospace(12.0),
+        fg,
+    );
+
+    // Sleek right-aligned count pill for AI Analyst & History
+    if let Some(n) = count {
+        let txt = n.to_string();
+        let pill_col = if is_active { accent } else { TEXT_MUTED };
+        let galley = p.layout_no_wrap(txt, FontId::monospace(10.0), pill_col);
+        let pill_w = (galley.size().x + 12.0).max(22.0);
+        let pill_h = 17.0_f32;
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(rect.max.x - pill_w - 8.0, rect.center().y - pill_h * 0.5),
+            Vec2::new(pill_w, pill_h),
+        );
+        p.rect_filled(
+            pill_rect,
+            CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(pill_col.r(), pill_col.g(), pill_col.b(), 28),
+        );
+        p.rect_stroke(
+            pill_rect,
+            CornerRadius::same(4),
+            Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(pill_col.r(), pill_col.g(), pill_col.b(), 120)),
+            StrokeKind::Inside,
+        );
+        p.galley(
+            Pos2::new(
+                pill_rect.center().x - galley.size().x * 0.5,
+                pill_rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            pill_col,
+        );
+    }
+
+    if resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+        .clicked()
+    {
+        *active = page;
+    }
+    ui.add_space(3.0);
+}
+
+fn result_tab_btn(
+    ui: &mut egui::Ui,
+    label: &str,
+    accent: Color32,
+    is_active: bool,
+    tooltip: &str,
+    active: &mut ResultTab,
+    target: ResultTab,
+) {
+    let btn = egui::Button::new(
+        RichText::new(format!(" {label} "))
+            .font(FontId::monospace(11.5))
+            .color(if is_active { BG_VOID } else { accent })
+            .strong(),
+    )
+    .fill(if is_active { accent } else { BG_PANEL_ALT })
+    .stroke(Stroke::new(1.0_f32, if is_active { accent } else { BORDER_DIM }))
+    .corner_radius(CornerRadius::same(4));
+    if ui.add(btn).on_hover_text(tooltip).clicked() {
+        *active = target;
+    }
+}
+
+fn paint_cyber_grid(ui: &egui::Ui) {
+    let rect = ui.max_rect();
+    let p = ui.painter();
+    let step = 40.0_f32;
+    let mut x = rect.min.x;
+    while x <= rect.max.x {
+        p.line_segment([Pos2::new(x, rect.min.y), Pos2::new(x, rect.max.y)], Stroke::new(0.6_f32, GRID_LINE));
+        x += step;
+    }
+    let mut y = rect.min.y;
+    while y <= rect.max.y {
+        p.line_segment([Pos2::new(rect.min.x, y), Pos2::new(rect.max.x, y)], Stroke::new(0.6_f32, GRID_LINE));
+        y += step;
+    }
+}
+
+fn cyber_card(ui: &mut egui::Ui, accent: Color32, add_contents: impl FnOnce(&mut egui::Ui)) {
+    cyber_card_sized(ui, accent, None, add_contents);
+}
+
+fn cyber_card_sized(
+    ui: &mut egui::Ui,
+    accent: Color32,
+    min_height: Option<f32>,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> f32 {
+    // Subtract inner margins + stroke + small right gutter so cards NEVER overflow past the window edge!
+    let target_w = (ui.available_width() - 32.0).max(120.0);
+    let border_col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 165);
+    let mut natural_h = 0.0_f32;
+    Frame::new()
+        .fill(BG_PANEL)
+        .stroke(Stroke::new(1.25_f32, border_col))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(target_w);
+            ui.set_max_width(target_w);
+            // Set exact min_height BEFORE rendering content (zero extra item_spacing overshoot!)
+            if let Some(h) = min_height {
+                ui.set_min_height(h);
+            }
+            // Measure true natural content height inside an isolated scope so synced height stays exact
+            let scoped = ui.scope(|ui| {
+                ui.set_width(target_w);
+                ui.set_max_width(target_w);
+                add_contents(ui);
+            });
+            natural_h = scoped.response.rect.height();
+        });
+    natural_h
+}
+
+fn neon_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
+    let font_id = FontId::monospace(10.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font_id, color);
+    let pad = Vec2::new(14.0, 5.0);
+    let desired = galley.size() + pad;
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(
+        rect,
+        CornerRadius::same(4),
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26),
+    );
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0_f32, color),
+        StrokeKind::Inside,
+    );
+    let text_pos = Pos2::new(
+        rect.min.x + pad.x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    p.galley(text_pos, galley, color);
+}
+
+fn phase_pill(ui: &mut egui::Ui, text: &str, active: bool, done: bool) {
+    let col = if done {
+        NEON_GREEN
+    } else if active {
+        NEON_CYAN
+    } else {
+        TEXT_MUTED
+    };
+    let prefix = if done { "✔ " } else if active { "▸ " } else { "○ " };
+    neon_badge(ui, &format!("{prefix}{text}"), col);
+}
+
+fn section_heading(ui: &mut egui::Ui, title: &str, color: Color32) {
+    ui.label(RichText::new(format!("// {title}")).font(FontId::monospace(12.0)).color(color).strong());
+    ui.add_space(4.0);
+}
+
+fn kv_block(ui: &mut egui::Ui, title: &str, body: &str) {
+    ui.label(RichText::new(title.to_uppercase()).font(FontId::monospace(11.0)).color(NEON_CYAN).strong());
+    ui.label(RichText::new(body).size(12.8));
+    ui.add_space(6.0);
+}
+
+fn mono_kv(ui: &mut egui::Ui, k: &str, v: &str) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(format!("{k:<14}:")).font(FontId::monospace(11.0)).color(TEXT_MUTED));
+        ui.label(RichText::new(v).font(FontId::monospace(11.0)));
+    });
+}
+
+fn av_row(ui: &mut egui::Ui, d: &DetectionEntry) {
+    let col = match d.bucket.as_str() {
+        "high_severity_malware" => NEON_RED,
+        "crack_hacktool_pua" => NEON_CYAN,
+        "packer_obfuscator" => NEON_PURPLE,
+        _ => NEON_AMBER,
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(format!("{}{:<18}", if d.tier1 { "★ " } else { "  " }, d.engine))
+                .font(FontId::monospace(11.5))
+                .color(if d.tier1 { Color32::WHITE } else { TEXT_BRIGHT })
+                .strong(),
+        );
+        neon_badge(ui, &d.bucket, col);
+        ui.label(RichText::new(&d.result).font(FontId::monospace(11.5)).color(TEXT_MUTED));
+    });
+}
+
+fn draw_cyber_gauge(
+    ui: &mut egui::Ui,
+    fraction: f32,
+    center_val: &str,
+    sub_label: &str,
+    accent: Color32,
+    size: f32,
+    tooltip: &str,
+) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    resp.on_hover_text(tooltip);
+    let p = ui.painter();
+    let c = rect.center();
+    let r = size * 0.42;
+
+    p.circle_stroke(c, r, Stroke::new(7.0_f32, Color32::from_rgb(20, 34, 58)));
+    let sweep = fraction.clamp(0.0, 1.0) * TAU;
+    if sweep > 0.02 {
+        draw_arc(p, c, r, -TAU / 4.0, sweep, Stroke::new(7.0_f32, accent));
+    }
+    p.text(
+        Pos2::new(c.x, c.y - 6.0),
+        egui::Align2::CENTER_CENTER,
+        center_val,
+        FontId::new(16.5, FontFamily::Monospace),
+        Color32::WHITE,
+    );
+    p.text(
+        Pos2::new(c.x, c.y + 13.0),
+        egui::Align2::CENTER_CENTER,
+        sub_label,
+        FontId::new(8.5, FontFamily::Monospace),
+        TEXT_MUTED,
+    );
+}
+
+fn draw_arc(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    start_angle: f32,
+    sweep: f32,
+    stroke: Stroke,
+) {
+    let segs = 36usize;
+    let pts: Vec<Pos2> = (0..=segs)
+        .map(|i| {
+            let a = start_angle + sweep * (i as f32 / segs as f32);
+            Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin())
+        })
+        .collect();
+    for pair in pts.windows(2) {
+        painter.line_segment([pair[0], pair[1]], stroke);
+    }
+}
+
+fn draw_intent_bar(ui: &mut egui::Ui, hi: usize, cr: usize, pk: usize, gn: usize) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 12.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(18, 30, 50));
+    let total = hi + cr + pk + gn;
+    if total == 0 {
+        p.rect_filled(rect, CornerRadius::same(4), Color32::from_rgba_unmultiplied(5, 255, 161, 80));
+        return;
+    }
+    let mut x = rect.min.x;
+    for (count, col) in [(hi, NEON_RED), (cr, NEON_CYAN), (pk, NEON_PURPLE), (gn, NEON_AMBER)] {
+        if count > 0 {
+            let w = rect.width() * (count as f32 / total as f32);
+            p.rect_filled(
+                Rect::from_min_size(Pos2::new(x, rect.min.y), Vec2::new(w, rect.height())),
+                CornerRadius::same(2),
+                col,
+            );
+            x += w;
+        }
+    }
+}
+
+fn verdict_color_title(verdict: &str) -> (Color32, &'static str) {
+    match verdict {
+        "CLEAN" => (NEON_GREEN, "CLEAN / SAFE"),
+        "BENIGN_CRACK_OR_TOOL" => (NEON_CYAN, "LIKELY BENIGN CRACK / HACKTOOL"),
+        "MALICIOUS_NON_CRACK" => (NEON_RED, "MALICIOUS — NON-CRACK BEHAVIOR"),
+        _ => (NEON_AMBER, "SUSPICIOUS / UNVERIFIED"),
+    }
+}
+
+fn load_scan_history(reports_dir: &Path) -> Vec<HistoryEntry> {
+    let mut entries = Vec::new();
+    let Ok(rd) = fs::read_dir(reports_dir) else {
+        return entries;
+    };
+    for ent in rd.flatten() {
+        let dir = ent.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let json_path = dir.join("vt_full_report.json");
+        let html_path = dir.join("report.html");
+        if !json_path.is_file() {
+            continue;
+        }
+        let folder_name = ent.file_name().to_string_lossy().to_string();
+        let mut file_name = folder_name.clone();
+        let mut verdict = "UNKNOWN".to_string();
+        let mut risk_score = 0u8;
+        let mut scanners_label = String::new();
+        let mut generated_at = String::new();
+
+        if let Ok(raw) = fs::read_to_string(&json_path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(n) = v.pointer("/local_static/file_name").and_then(|x| x.as_str()) {
+                    file_name = n.to_string();
+                }
+                if let Some(vd) = v.pointer("/ai_analysis/verdict").and_then(|x| x.as_str()) {
+                    verdict = vd.to_string();
+                }
+                if let Some(rs) = v.pointer("/ai_analysis/risk_score").and_then(|x| x.as_u64()) {
+                    risk_score = rs as u8;
+                }
+                if let Some(sp) = v.get("scanner_providers").or_else(|| v.get("scanner_provider")).and_then(|x| x.as_str()) {
+                    scanners_label = sp.to_string();
+                }
+                if let Some(ga) = v.get("generated_at").and_then(|x| x.as_str()) {
+                    generated_at = ga.chars().take(19).collect();
+                }
+            }
+        }
+
+        entries.push(HistoryEntry {
+            folder_name,
+            dir,
+            html_path,
+            json_path,
+            file_name,
+            verdict,
+            risk_score,
+            scanners_label,
+            generated_at,
+        });
+    }
+    entries.sort_by(|a, b| b.folder_name.cmp(&a.folder_name));
+    entries.truncate(30);
+    entries
+}
+
+/// Recursively collect auditable files (executables, DLLs, shortcuts, scripts, installers, archives) from a dropped folder.
+fn collect_folder_targets(root: &Path, max_files: usize) -> Vec<(PathBuf, String)> {
+    const HIGH_PRI: &[&str] = &[".exe", ".msi", ".msp", ".lnk", ".bat", ".cmd", ".ps1", ".vbs", ".hta", ".scr"];
+    const MED_PRI: &[&str] = &[".dll", ".ocx", ".sys", ".cpl", ".js", ".jse", ".vbe", ".jar", ".com", ".pif", ".zip", ".7z", ".rar", ".iso", ".cab"];
+
+    fn walk(base: &Path, dir: &Path, depth: usize, out: &mut Vec<(u8, String, PathBuf)>) {
+        if depth > 3 || out.len() >= 200 {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                let name = ent.file_name().to_string_lossy().to_lowercase();
+                if matches!(name.as_str(), ".git" | "node_modules" | "target" | "__pycache__") {
+                    continue;
+                }
+                walk(base, &p, depth + 1, out);
+            } else if p.is_file() {
+                let ext = p
+                    .extension()
+                    .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+                    .unwrap_or_default();
+                let pri = if HIGH_PRI.contains(&ext.as_str()) {
+                    0u8
+                } else if MED_PRI.contains(&ext.as_str()) {
+                    1u8
+                } else {
+                    continue;
+                };
+                let rel = p
+                    .strip_prefix(base)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .to_string();
+                out.push((pri, rel, p));
+            }
+        }
+    }
+
+    let mut found = Vec::new();
+    walk(root, root, 0, &mut found);
+    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+    found
+        .into_iter()
+        .take(max_files)
+        .map(|(_, rel, p)| (p, rel))
+        .collect()
+}
