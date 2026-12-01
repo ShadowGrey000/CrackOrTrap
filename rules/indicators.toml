@@ -1,0 +1,184 @@
+# CrackOrTrap external detection indicators and keyword tables.
+# Keeping these in rules/ instead of compiling them into the executables
+# avoids self-detection and reduces antivirus false positives on the binaries.
+
+[av_classification]
+high_severity_keywords = [
+    "stealer", "infostealer", "lumma", "redline", "vidar", "raccoon", "stealc",
+    "metastealer", "agenttesla", "formbook", "lokibot", "pony", "azoru",
+    "asyncrat", "remcos", "njrat", "dcrat", "xworm", "darkcomet", "quasar",
+    "nanocore", "warzone", "rat.", ".rat", "backdoor", "rootkit", "bootkit",
+    "ransom", "lockbit", "blackcat", "cryptolocker", "wannacry",
+    "xmrig", "coinminer", "cryptominer", "miner", "clipper", "clipbanker",
+    "keylog", "spyware", "banker", "botnet", "smokeloader", "amadey",
+    "cobalt", "meterpreter", "metasploit", "shellcode", "sliver",
+    "pswtrojan", "trojanpsw", "trojanspy", "trojanbanker", "trojan.psw",
+    "trojan-psw", "trojan-spy", "trojan-ransom", "trojan-banker",
+    "trojan-downloader", "trojan-dropper", "downloader", "dropper",
+    "injector", "worm", "exploit", "phish", "credential",
+]
+
+crack_hacktool_keywords = [
+    "crack", "keygen", "patcher", "patch", "hacktool", "gamehack", "trainer",
+    "cheat", "activator", "kms", "autokms", "steam", "goldberg", "onlinefix",
+    "creamapi", "riskware", "pua", "pup", "not-a-virus", "unwanted", "adware",
+    "warez", "bypass", "license", "grayware", "greyware", "potentially unwanted",
+    "tool.", "tool/", "hktl", "application.", "misleading", "pirat", "loader",
+]
+
+packer_keywords = [
+    "packed", "packer", "themida", "vmprotect", "vmp", "upx", "enigma",
+    "obfuscat", "cryptor", "protector", "pecompact", "aspack", "confuser",
+    "mpress", "pyinstaller", "autoit",
+]
+
+generic_ml_keywords = [
+    "generic", "heur", "suspicious", "ai.", ".ai", "malware.ai", "ml.",
+    "machinelearning", "highconfidence", "malicious_confidence", "unsafe",
+    "aidetect", "gen:", ".gen", "behaveslike", "trojan.gen", "w32.malware",
+    "malicious (score", "static ai", "deepguard", "artemis", "tr/crypt",
+]
+
+fallback_generic_keywords = ["trojan", "malware", "virus"]
+
+[behavior]
+sensitive_terms = [
+    "chrome", "edge", "brave", "opera", "firefox", "mozilla", "discord", "telegram",
+    "tdata", "wallet", "exodus", "electrum", "metamask", "steam", "ssfn", "login data",
+    "local state", "cookies", "vault", "credentials", "defender", "exclusion",
+    "currentversion\\run", "startup", "hosts", "lsass", "powershell", "schtasks", "appdata",
+]
+
+[floss]
+high_ioc_patterns = [
+    { pattern = "discord.com/api/webhooks", description = "Hidden Discord Webhook Exfiltration" },
+    { pattern = "discordapp.com/api/webhooks", description = "Hidden Discord Webhook Exfiltration" },
+    { pattern = "api.telegram.org/bot", description = "Hidden Telegram Bot C2/Exfiltration" },
+    { pattern = "add-mppreference", description = "Hidden Windows Defender Exclusion" },
+    { pattern = "exclusionpath", description = "Hidden Windows Defender Exclusion" },
+    { pattern = "login data", description = "Hidden Browser Password DB Reference" },
+    { pattern = "local state", description = "Hidden Browser Encryption Key Reference" },
+    { pattern = "key4.db", description = "Hidden Firefox Credential DB Reference" },
+    { pattern = "\\tdata", description = "Hidden Telegram Session Theft Reference" },
+    { pattern = "exodus.wallet", description = "Hidden Crypto Wallet Reference" },
+    { pattern = "metamask", description = "Hidden Crypto Wallet Reference" },
+    { pattern = "electrum", description = "Hidden Crypto Wallet Reference" },
+    { pattern = "vssadmin", description = "Hidden Shadow Copy Deletion Reference" },
+    { pattern = "currentversion\\run", description = "Hidden Registry Persistence Key" },
+    { pattern = "schtasks", description = "Hidden Scheduled Task Persistence" },
+    { pattern = "powershell -enc", description = "Hidden Encoded PowerShell Command" },
+    { pattern = "powershell -e ", description = "Hidden Encoded PowerShell Command" },
+    { pattern = "invoke-expression", description = "Hidden PowerShell Execution" },
+    { pattern = "downloadstring", description = "Hidden Remote Payload Download" },
+]
+
+[pe.suspicious_apis]
+process_injection = [
+    "VirtualAllocEx", "WriteProcessMemory", "CreateRemoteThread", "CreateRemoteThreadEx",
+    "NtUnmapViewOfSection", "ZwUnmapViewOfSection", "QueueUserAPC", "SetThreadContext",
+    "NtSetContextThread", "ResumeThread", "NtCreateThreadEx", "RtlCreateUserThread",
+    "NtWriteVirtualMemory", "NtAllocateVirtualMemory",
+]
+credential_and_vault = [
+    "CryptUnprotectData", "CredEnumerateA", "CredEnumerateW", "CredReadA", "CredReadW",
+    "LsaRetrievePrivateData", "NCryptDecrypt", "VaultOpenVault", "VaultEnumerateItems",
+]
+surveillance_keylogger = [
+    "SetWindowsHookExA", "SetWindowsHookExW", "GetAsyncKeyState", "GetKeyState",
+    "GetKeyboardState", "GetForegroundWindow", "capCreateCaptureWindowA",
+    "capCreateCaptureWindowW", "BitBlt", "GetDC",
+]
+persistence_and_services = [
+    "CreateServiceA", "CreateServiceW", "ChangeServiceConfigA", "ChangeServiceConfigW",
+    "OpenSCManagerA", "OpenSCManagerW", "StartServiceA", "StartServiceW",
+    "RegSetValueExA", "RegSetValueExW", "RegCreateKeyExA", "RegCreateKeyExW",
+]
+network_and_download = [
+    "URLDownloadToFileA", "URLDownloadToFileW", "URLDownloadToCacheFileA",
+    "URLDownloadToCacheFileW", "InternetOpenA", "InternetOpenW", "InternetOpenUrlA",
+    "InternetOpenUrlW", "HttpSendRequestA", "HttpSendRequestW", "InternetReadFile",
+    "WinHttpOpen", "WinHttpConnect", "WinHttpSendRequest", "WinHttpReceiveResponse",
+    "WSAStartup", "connect", "send", "recv", "WSAConnect", "DnsQuery_A", "DnsQuery_W",
+]
+evasion_and_privilege = [
+    "IsDebuggerPresent", "CheckRemoteDebuggerPresent", "NtQueryInformationProcess",
+    "VirtualProtect", "VirtualProtectEx", "AdjustTokenPrivileges", "LookupPrivilegeValueA",
+    "LookupPrivilegeValueW", "SetProcessMitigationPolicy", "EtwEventWrite", "AmsiScanBuffer",
+]
+clipboard_access = [
+    "OpenClipboard", "GetClipboardData", "SetClipboardData", "AddClipboardFormatListener",
+]
+process_memory_access = [
+    "OpenProcess", "ReadProcessMemory", "CreateToolhelp32Snapshot", "Process32First",
+    "Process32FirstW", "Process32Next", "Process32NextW", "Module32First",
+    "Module32FirstW", "Module32Next", "Module32NextW",
+]
+
+[pe.packer_sections]
+upx0 = "UPX"
+upx1 = "UPX"
+upx2 = "UPX"
+".vmp0" = "VMProtect"
+".vmp1" = "VMProtect"
+".vmp2" = "VMProtect"
+".themida" = "Themida/WinLicense"
+".winlice" = "WinLicense"
+".enigma1" = "Enigma Protector"
+".enigma2" = "Enigma Protector"
+".mpress1" = "MPRESS"
+".mpress2" = "MPRESS"
+".aspack" = "ASPack"
+".adata" = "ASPack"
+".nsp0" = "NsPack"
+".nsp1" = "NsPack"
+".petite" = "Petite"
+".packed" = "Generic Packer"
+".obsidiu" = "Obsidium"
+".bind" = "SteamStub/Binder"
+
+[lnk]
+lolbins = [
+    { pattern = "powershell", description = "Invokes PowerShell from shortcut" },
+    { pattern = "pwsh", description = "Invokes PowerShell Core from shortcut" },
+    { pattern = "cmd.exe", description = "Invokes Command Prompt (cmd.exe)" },
+    { pattern = "cmd /c", description = "Invokes Command Prompt with /c execution" },
+    { pattern = "mshta", description = "Invokes MSHTA HTML Application host (classic malware dropper)" },
+    { pattern = "wscript", description = "Invokes Windows Script Host (wscript)" },
+    { pattern = "cscript", description = "Invokes Windows Script Host (cscript)" },
+    { pattern = "rundll32", description = "Invokes rundll32 DLL loader" },
+    { pattern = "regsvr32", description = "Invokes regsvr32 COM scriptlet loader" },
+    { pattern = "certutil", description = "Invokes certutil (often abused to download/decode payloads)" },
+    { pattern = "bitsadmin", description = "Invokes bitsadmin background downloader" },
+    { pattern = "curl ", description = "Invokes curl network download" },
+    { pattern = "forfiles", description = "Invokes forfiles indirect command launcher" },
+    { pattern = "conhost", description = "Invokes conhost stealth command wrapper" },
+    { pattern = "msiexec", description = "Invokes msiexec installer" },
+]
+
+flags = [
+    { pattern = "-enc", description = "Uses Base64-encoded PowerShell payload (-enc)" },
+    { pattern = "-encodedcommand", description = "Uses Base64-encoded PowerShell payload (-EncodedCommand)" },
+    { pattern = "-w hidden", description = "Attempts to hide PowerShell window (-w hidden)" },
+    { pattern = "-windowstyle hidden", description = "Attempts to hide PowerShell window (-WindowStyle Hidden)" },
+    { pattern = "iex", description = "Uses Invoke-Expression (IEX) dynamic code execution" },
+    { pattern = "invoke-expression", description = "Uses Invoke-Expression dynamic code execution" },
+    { pattern = "downloadstring", description = "Downloads and runs remote script in memory (DownloadString)" },
+    { pattern = "http://", description = "Contains remote HTTP URL in shortcut command" },
+    { pattern = "https://", description = "Contains remote HTTPS URL in shortcut command" },
+]
+
+script_hosts = ["powershell", "cmd", "mshta", "wscript"]
+masquerade_icons = ["shell32.dll", "imageres.dll", "pdf", "word", "excel"]
+
+[ioc]
+suspicious_patterns = [
+    { name = "discord_webhook", severity = "critical", regex = '''(?i)https?://(?:canary\.|ptb\.)?discord(?:app)?\.com/api/webhooks/[^\s\x22'<>]{10,}''' },
+    { name = "telegram_bot_api", severity = "critical", regex = '''(?i)https?://api\.telegram\.org/bot[0-9A-Za-z:_\-]{10,}''' },
+    { name = "defender_exclusion", severity = "critical", regex = '''(?i)(?:Add|Set)-MpPreference[^\r\n]{0,120}''' },
+    { name = "shadow_copy_delete", severity = "critical", regex = '''(?i)vssadmin(?:\.exe)?\s+delete\s+shadows|wmic\s+shadowcopy\s+delete''' },
+    { name = "powershell_obfuscated", severity = "high", regex = '''(?i)powershell(?:\.exe)?[^\r\n]{0,120}(?:-enc|-encodedcommand|-w\s+hidden|-windowstyle\s+hidden|downloadstring|iex\b)''' },
+    { name = "lolbin_download", severity = "high", regex = '''(?i)(?:certutil(?:\.exe)?\s+-urlcache|mshta(?:\.exe)?\s+https?://|bitsadmin(?:\.exe)?\s+/transfer)''' },
+    { name = "schtasks_create", severity = "high", regex = '''(?i)schtasks(?:\.exe)?\s+/create[^\r\n]{0,120}''' },
+    { name = "stratum_miner", severity = "high", regex = '''(?i)stratum\+(?:tcp|ssl)://[^\s\x22'<>]{5,120}''' },
+    { name = "paste_or_temp_host", severity = "medium", regex = '''(?i)https?://(?:pastebin\.com|raw\.githubusercontent\.com|transfer\.sh|gofile\.io|anonfiles\.com|catbox\.moe|discord\.com/attachments)/[^\s\x22'<>]{5,160}''' },
+]

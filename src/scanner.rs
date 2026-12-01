@@ -25,42 +25,6 @@ const TIER1_VENDORS: &[&str] = &[
     "Windows Defender", "ESET", "Bitdefender",
 ];
 
-const HIGH_SEVERITY_KEYWORDS: &[&str] = &[
-    "stealer", "infostealer", "lumma", "redline", "vidar", "raccoon", "stealc",
-    "metastealer", "agenttesla", "formbook", "lokibot", "pony", "azoru",
-    "asyncrat", "remcos", "njrat", "dcrat", "xworm", "darkcomet", "quasar",
-    "nanocore", "warzone", "rat.", ".rat", "backdoor", "rootkit", "bootkit",
-    "ransom", "lockbit", "blackcat", "cryptolocker", "wannacry",
-    "xmrig", "coinminer", "cryptominer", "miner", "clipper", "clipbanker",
-    "keylog", "spyware", "banker", "botnet", "smokeloader", "amadey",
-    "cobalt", "meterpreter", "metasploit", "shellcode", "sliver",
-    "pswtrojan", "trojanpsw", "trojanspy", "trojanbanker", "trojan.psw",
-    "trojan-psw", "trojan-spy", "trojan-ransom", "trojan-banker",
-    "trojan-downloader", "trojan-dropper", "downloader", "dropper",
-    "injector", "worm", "exploit", "phish", "credential",
-];
-
-const CRACK_HACKTOOL_KEYWORDS: &[&str] = &[
-    "crack", "keygen", "patcher", "patch", "hacktool", "gamehack", "trainer",
-    "cheat", "activator", "kms", "autokms", "steam", "goldberg", "onlinefix",
-    "creamapi", "riskware", "pua", "pup", "not-a-virus", "unwanted", "adware",
-    "warez", "bypass", "license", "grayware", "greyware", "potentially unwanted",
-    "tool.", "tool/", "hktl", "application.", "misleading", "pirat", "loader",
-];
-
-const PACKER_KEYWORDS: &[&str] = &[
-    "packed", "packer", "themida", "vmprotect", "vmp", "upx", "enigma",
-    "obfuscat", "cryptor", "protector", "pecompact", "aspack", "confuser",
-    "mpress", "pyinstaller", "autoit",
-];
-
-const GENERIC_ML_KEYWORDS: &[&str] = &[
-    "generic", "heur", "suspicious", "ai.", ".ai", "malware.ai", "ml.",
-    "machinelearning", "highconfidence", "malicious_confidence", "unsafe",
-    "aidetect", "gen:", ".gen", "behaveslike", "trojan.gen", "w32.malware",
-    "malicious (score", "static ai", "deepguard", "artemis", "tr/crypt",
-];
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DetectionEntry {
     pub engine: String,
@@ -124,20 +88,22 @@ pub struct ScanIntelligence {
 }
 
 pub fn classify_av_label(result_label: &str) -> &'static str {
+    let ind = crate::rules_data::load_indicators(None);
+    let av = &ind.av_classification;
     let low = result_label.to_lowercase();
-    if HIGH_SEVERITY_KEYWORDS.iter().any(|kw| low.contains(kw)) {
+    if av.high_severity_keywords.iter().any(|kw| low.contains(kw.as_str())) {
         return "high_severity_malware";
     }
-    if CRACK_HACKTOOL_KEYWORDS.iter().any(|kw| low.contains(kw)) {
+    if av.crack_hacktool_keywords.iter().any(|kw| low.contains(kw.as_str())) {
         return "crack_hacktool_pua";
     }
-    if PACKER_KEYWORDS.iter().any(|kw| low.contains(kw)) {
+    if av.packer_keywords.iter().any(|kw| low.contains(kw.as_str())) {
         return "packer_obfuscator";
     }
-    if GENERIC_ML_KEYWORDS.iter().any(|kw| low.contains(kw)) {
+    if av.generic_ml_keywords.iter().any(|kw| low.contains(kw.as_str())) {
         return "generic_heuristic_ai";
     }
-    if low.contains("trojan") || low.contains("malware") || low.contains("virus") {
+    if av.fallback_generic_keywords.iter().any(|kw| low.contains(kw.as_str())) {
         return "generic_heuristic_ai";
     }
     "other_detection"
@@ -269,12 +235,8 @@ fn summarize_vt_behaviour(raw: &Value) -> Value {
         }
     }
 
-    const SENSITIVE_TERMS: &[&str] = &[
-        "chrome", "edge", "brave", "opera", "firefox", "mozilla", "discord", "telegram",
-        "tdata", "wallet", "exodus", "electrum", "metamask", "steam", "ssfn", "login data",
-        "local state", "cookies", "vault", "credentials", "defender", "exclusion",
-        "currentversion\\run", "startup", "hosts", "lsass", "powershell", "schtasks", "appdata",
-    ];
+    let ind = crate::rules_data::load_indicators(None);
+    let sensitive_terms = &ind.behavior.sensitive_terms;
 
     for open_key in ["files_opened", "registry_keys_opened"] {
         if let Some(arr) = obj.get(open_key).and_then(|v| v.as_array()) {
@@ -282,7 +244,7 @@ fn summarize_vt_behaviour(raw: &Value) -> Value {
                 .iter()
                 .filter(|item| {
                     let s = item.to_string().to_lowercase();
-                    SENSITIVE_TERMS.iter().any(|t| s.contains(t))
+                    sensitive_terms.iter().any(|t| s.contains(t.as_str()))
                 })
                 .take(35)
                 .cloned()
@@ -487,6 +449,7 @@ pub async fn collect_multi_scan_intelligence(
     allow_upload: bool,
     deep_relationships: bool,
     status_cb: Arc<dyn Fn(String) + Send + Sync>,
+    on_result: Option<Arc<dyn Fn(ScannerRunResult) + Send + Sync>>,
     control: Option<&ScanControl>,
 ) -> Result<MultiScanBundle> {
     let enabled = cfg.scanners.enabled_providers();
@@ -571,6 +534,9 @@ pub async fn collect_multi_scan_intelligence(
     let mut ordered: Vec<(usize, ScannerRunResult)> = Vec::new();
     while let Some(joined) = join_set.join_next().await {
         if let Ok(pair) = joined {
+            if let Some(ref cb) = on_result {
+                cb(pair.1.clone());
+            }
             ordered.push(pair);
         }
     }
@@ -2905,14 +2871,14 @@ mod win_job {
     }
 }
 
-struct ScannerChild {
-    child: Child,
+pub(crate) struct ScannerChild {
+    pub(crate) child: Child,
     #[cfg(windows)]
     job: Option<win_job::ProcessJob>,
 }
 
 impl ScannerChild {
-    fn spawn(mut cmd: Command, exe: &Path) -> Result<Self> {
+    pub(crate) fn spawn(mut cmd: Command, exe: &Path) -> Result<Self> {
         #[cfg(windows)]
         let job = win_job::ProcessJob::new();
 
@@ -3664,28 +3630,9 @@ where
     let tight_strings = extract_str_list("tight_strings");
     let static_strings = extract_str_list("static_strings");
 
-    // Scan all deobfuscated strings for hidden high-signal malware/stealer/C2 IOCs!
-    const HIGH_IOC_PATTERNS: &[(&str, &str)] = &[
-        ("discord.com/api/webhooks", "Hidden Discord Webhook Exfiltration"),
-        ("discordapp.com/api/webhooks", "Hidden Discord Webhook Exfiltration"),
-        ("api.telegram.org/bot", "Hidden Telegram Bot C2/Exfiltration"),
-        ("add-mppreference", "Hidden Windows Defender Exclusion"),
-        ("exclusionpath", "Hidden Windows Defender Exclusion"),
-        ("login data", "Hidden Browser Password DB Reference"),
-        ("local state", "Hidden Browser Encryption Key Reference"),
-        ("key4.db", "Hidden Firefox Credential DB Reference"),
-        ("\\tdata", "Hidden Telegram Session Theft Reference"),
-        ("exodus.wallet", "Hidden Crypto Wallet Reference"),
-        ("metamask", "Hidden Crypto Wallet Reference"),
-        ("electrum", "Hidden Crypto Wallet Reference"),
-        ("vssadmin", "Hidden Shadow Copy Deletion Reference"),
-        ("currentversion\\run", "Hidden Registry Persistence Key"),
-        ("schtasks", "Hidden Scheduled Task Persistence"),
-        ("powershell -enc", "Hidden Encoded PowerShell Command"),
-        ("powershell -e ", "Hidden Encoded PowerShell Command"),
-        ("invoke-expression", "Hidden PowerShell Execution"),
-        ("downloadstring", "Hidden Remote Payload Download"),
-    ];
+    // Scan all deobfuscated strings for hidden high-signal IOCs (loaded from rules/indicators.toml)
+    let ind = crate::rules_data::load_indicators(None);
+    let high_ioc_patterns = &ind.floss.high_ioc_patterns;
 
     let mut ioc_hits: Vec<Value> = Vec::new();
     let mut vt_like = Map::new();
@@ -3700,8 +3647,9 @@ where
         for s in list {
             let low = s.to_lowercase();
             let mut matched_high = false;
-            for &(pat, desc) in HIGH_IOC_PATTERNS {
-                if low.contains(pat) {
+            for entry in high_ioc_patterns {
+                if low.contains(entry.pattern.as_str()) {
+                    let desc = entry.description.as_str();
                     matched_high = true;
                     high_hits += 1;
                     ioc_hits.push(json!({

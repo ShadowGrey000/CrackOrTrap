@@ -26,16 +26,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod signal;
+mod styles;
 
 type ActiveScanners = [(ScanTarget, tokio::sync::watch::Sender<bool>)];
 
 // ── Cyber-SOC Neon Palette ────────────────────────────────────────────────────
 const BG_VOID: Color32 = Color32::from_rgb(5, 8, 15);
-const BG_SIDEBAR: Color32 = Color32::from_rgb(8, 13, 24);
-const BG_PANEL: Color32 = Color32::from_rgb(11, 18, 32);
 const BG_PANEL_ALT: Color32 = Color32::from_rgb(15, 25, 44);
 const BORDER_DIM: Color32 = Color32::from_rgb(28, 46, 78);
-const GRID_LINE: Color32 = Color32::from_rgb(12, 23, 40);
 
 const NEON_CYAN: Color32 = Color32::from_rgb(0, 240, 255);
 const NEON_GREEN: Color32 = Color32::from_rgb(5, 255, 161);
@@ -82,6 +80,14 @@ impl SingleScanLimitChoice {
         match self {
             Self::Unlimited => "Unlimited".to_string(),
             Self::Minutes(m) => format!("{m} min"),
+            Self::Custom => format!("{}s", custom_secs.max(10)),
+        }
+    }
+
+    fn short_badge(self, custom_secs: u64) -> String {
+        match self {
+            Self::Unlimited => "∞".to_string(),
+            Self::Minutes(m) => format!("{m}m"),
             Self::Custom => format!("{}s", custom_secs.max(10)),
         }
     }
@@ -179,6 +185,8 @@ struct BatchItem {
 enum GuiEvent {
     Phase(u8, String),
     Log(String),
+    LiveLocalDone(Box<LocalStaticReport>, bool, u64),
+    LiveScannerDone(Box<ScannerRunResult>),
     ScanDone(Box<CompletedScan>),
     ScanFailed(String),
     ScanStopped(String),
@@ -222,6 +230,9 @@ pub struct CyberScannerApp {
     scan_started_at: Option<Instant>,
     target_path_label: String,
     signal_scan: signal::ScanDetails,
+    live_local: Option<(LocalStaticReport, bool, u64)>,
+    live_results: Vec<ScannerRunResult>,
+    live_inspect: Option<ScanTarget>,
     live_logs: Vec<String>,
     last_error: Option<String>,
     toast: Option<(String, Color32, Instant)>,
@@ -294,74 +305,12 @@ pub fn launch_gui(
 }
 
 fn theme_accent(name: &str) -> Color32 {
-    match name {
-        signal::STYLE_ID => signal::ACCENT,
-        "matrix_green" | "matrix" => NEON_GREEN,
-        "synthwave_purple" | "purple" => NEON_PURPLE,
-        "crimson_redline" | "crimson" => NEON_RED,
-        "amber_terminal" | "amber" => NEON_AMBER,
-        _ => NEON_CYAN,
-    }
+    styles::palette_for(name).accent
 }
 
 fn apply_cyber_theme(ctx: &egui::Context, ui_cfg: &crate::config::UiSettings) {
-    let accent = theme_accent(&ui_cfg.accent_theme);
-    let signal = ui_cfg.accent_theme == signal::STYLE_ID;
-    ctx.set_zoom_factor(ui_cfg.ui_scale.clamp(0.75, 1.75));
-
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = BG_VOID;
-    visuals.panel_fill = BG_VOID;
-    visuals.faint_bg_color = BG_PANEL;
-    visuals.extreme_bg_color = Color32::from_rgb(4, 7, 13);
-    visuals.override_text_color = Some(TEXT_BRIGHT);
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 45);
-    visuals.selection.stroke = Stroke::new(1.0_f32, accent);
-
-    visuals.widgets.noninteractive.bg_fill = BG_PANEL;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_DIM);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(4);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_BRIGHT);
-
-    visuals.widgets.inactive.bg_fill = BG_PANEL_ALT;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_DIM);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_BRIGHT);
-
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(20, 38, 66);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.2_f32, accent);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, accent);
-
-    visuals.widgets.active.bg_fill = Color32::from_rgb(10, 52, 76);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, accent);
-    visuals.widgets.active.corner_radius = CornerRadius::same(4);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-
-    if signal {
-        signal::style_visuals(&mut visuals);
-    }
-    ctx.set_visuals(visuals);
-
-    let base_fs = ui_cfg.font_size.clamp(10.0, 18.0);
-    let mut style = (*ctx.style()).clone();
-    style.text_styles.insert(egui::TextStyle::Body, FontId::proportional(base_fs));
-    let ui_font = if signal { FontFamily::Proportional } else { FontFamily::Monospace };
-    style.text_styles.insert(egui::TextStyle::Button, FontId::new((base_fs - 1.0).max(9.5), ui_font.clone()));
-    style.text_styles.insert(egui::TextStyle::Monospace, FontId::monospace((base_fs - 1.0).max(9.5)));
-    style.text_styles.insert(egui::TextStyle::Small, FontId::proportional((base_fs - 2.0).max(9.0)));
-    style.text_styles.insert(egui::TextStyle::Heading, FontId::new(base_fs + 4.0, ui_font));
-    style.spacing.item_spacing = if ui_cfg.compact_mode {
-        Vec2::new(6.0, 5.0)
-    } else {
-        Vec2::new(8.0, 8.0)
-    };
-    style.spacing.button_padding = if ui_cfg.compact_mode {
-        Vec2::new(9.0, 4.0)
-    } else {
-        Vec2::new(11.0, 6.0)
-    };
-    ctx.set_style(style);
+    let pal = styles::palette_for(&ui_cfg.accent_theme);
+    styles::apply_style_visuals(ctx, pal, ui_cfg);
 }
 
 impl CyberScannerApp {
@@ -402,6 +351,9 @@ impl CyberScannerApp {
             scan_started_at: None,
             target_path_label: String::new(),
             signal_scan: signal::ScanDetails::default(),
+            live_local: None,
+            live_results: Vec::new(),
+            live_inspect: None,
             live_logs: Vec::new(),
             last_error: None,
             toast: None,
@@ -460,6 +412,9 @@ impl CyberScannerApp {
         self.signal_scan = signal::ScanDetails::new(&filepath, &self.cfg, !self.opt_no_upload);
         self.scan_status = "Initializing native static, PE & YARA-X engine...".into();
         self.last_error = None;
+        self.live_local = None;
+        self.live_results.clear();
+        self.live_inspect = None;
         self.live_logs.clear();
         self.chat_history.clear();
         self.push_log(format!(
@@ -516,6 +471,11 @@ impl CyberScannerApp {
                 }
             };
             let local_elapsed_ms = local_start.elapsed().as_millis() as u64;
+            let _ = tx.send(GuiEvent::LiveLocalDone(
+                Box::new(local.clone()),
+                local_enabled,
+                local_elapsed_ms,
+            ));
             log(format!(
                 "PHASE 1 OK :: {} | SHA-256 {}... | Entropy {} | YARA-X hits: {}",
                 local.size_human,
@@ -537,6 +497,7 @@ impl CyberScannerApp {
                     format!("Querying {} in parallel...", cfg.enabled_scanner_summary()),
                 ));
                 let tx_cb = tx.clone();
+                let tx_res = tx.clone();
                 let bundle_res = collect_multi_scan_intelligence(
                     &cfg,
                     &filepath,
@@ -548,6 +509,9 @@ impl CyberScannerApp {
                     Arc::new(move |msg: String| {
                         let _ = tx_cb.send(GuiEvent::Phase(2, msg));
                     }),
+                    Some(Arc::new(move |run: ScannerRunResult| {
+                        let _ = tx_res.send(GuiEvent::LiveScannerDone(Box::new(run)));
+                    })),
                     Some(&control),
                 )
                 .await;
@@ -847,10 +811,24 @@ impl CyberScannerApp {
                     }
                 }
                 GuiEvent::Log(m) => self.push_log(m),
+                GuiEvent::LiveLocalDone(local, enabled, elapsed_ms) => {
+                    self.live_local = Some((*local, enabled, elapsed_ms));
+                }
+                GuiEvent::LiveScannerDone(run) => {
+                    let run = *run;
+                    if let Some(slot) = self.live_results.iter_mut().find(|r| r.provider == run.provider) {
+                        *slot = run;
+                    } else {
+                        self.live_results.push(run);
+                    }
+                }
                 GuiEvent::ScanDone(done) => {
                     self.scanning = false;
                     self.scan_control = None;
                     self.scan_phase = 3;
+                    self.live_local = None;
+                    self.live_results.clear();
+                    self.live_inspect = None;
                     self.current = Some(*done);
                     self.result_tab = ResultTab::Summary;
                     self.history_items = load_scan_history(&self.paths.reports_dir);
@@ -859,6 +837,7 @@ impl CyberScannerApp {
                 GuiEvent::ScanFailed(err) => {
                     self.scanning = false;
                     self.scan_control = None;
+                    self.live_inspect = None;
                     self.last_error = Some(err.clone());
                     self.push_log(format!("ERROR :: {err}"));
                     self.set_toast("SCAN FAILED — CHECK ERROR / API CONFIG", NEON_RED);
@@ -867,6 +846,7 @@ impl CyberScannerApp {
                     self.scanning = false;
                     self.single_scanning = None;
                     self.scan_control = None;
+                    self.live_inspect = None;
                     self.set_toast(message, NEON_AMBER);
                 }
                 GuiEvent::SingleStatus(msg) => {
@@ -1109,6 +1089,7 @@ impl CyberScannerApp {
                         allow_upload,
                         deep,
                         Arc::new(|_: String| {}),
+                        None,
                         Some(&control),
                     )
                     .await;
@@ -1290,10 +1271,12 @@ impl eframe::App for CyberScannerApp {
             }
         }
 
-        let theme_col = theme_accent(&self.cfg.ui.accent_theme);
-        let signal = self.cfg.ui.accent_theme == signal::STYLE_ID;
-        let sidebar_fill = if signal { signal::SIDEBAR } else { BG_SIDEBAR };
-        let sidebar_edge = if signal { signal::EDGE } else { BORDER_DIM };
+        let pal = styles::palette_for(&self.cfg.ui.accent_theme);
+        styles::store_palette(ctx, pal);
+        let theme_col = pal.accent;
+        let signal = pal.style == styles::UiStyle::Signal;
+        let sidebar_fill = pal.sidebar;
+        let sidebar_edge = pal.border;
 
         // ── LEFT SIDEBAR NAVIGATION & QUICK SCANNER TOGGLES (RESIZABLE!) ─────
         let side_resp = egui::SidePanel::left("cyber_sidebar")
@@ -1311,21 +1294,7 @@ impl eframe::App for CyberScannerApp {
                     .id_salt("cyber_sidebar_main_scroll")
                     .auto_shrink([false; 2])
                     .show(ui, |ui| {
-                        if signal {
-                            signal::sidebar_brand(ui);
-                        } else {
-                            ui.label(
-                                RichText::new("◈ CrackOrTrap")
-                                    .font(FontId::new(15.5, FontFamily::Monospace))
-                                    .color(theme_col)
-                                    .strong(),
-                            );
-                            ui.label(
-                                RichText::new(format!("MALWARE vs CRACK HUD v{}", env!("CARGO_PKG_VERSION")))
-                                    .font(FontId::monospace(10.0))
-                                    .color(TEXT_MUTED),
-                            );
-                        }
+                        styles::sidebar_brand(ui, pal);
                         ui.add_space(10.0);
 
                         // Primary Scan File + Scan Folder Buttons
@@ -1334,11 +1303,11 @@ impl eframe::App for CyberScannerApp {
                             let scan_btn = egui::Button::new(
                                 RichText::new(" + FILE ")
                                     .font(FontId::monospace(12.0))
-                                    .color(BG_VOID)
+                                    .color(pal.accent_ink)
                                     .strong(),
                             )
                             .fill(theme_col)
-                            .corner_radius(CornerRadius::same(4));
+                            .corner_radius(CornerRadius::same(pal.control_radius));
                             if ui
                                 .add_enabled(!busy, scan_btn)
                                 .on_hover_text(
@@ -1358,9 +1327,9 @@ impl eframe::App for CyberScannerApp {
                                     .color(theme_col)
                                     .strong(),
                             )
-                            .fill(BG_PANEL_ALT)
+                            .fill(pal.card_alt)
                             .stroke(Stroke::new(1.0_f32, theme_col))
-                            .corner_radius(CornerRadius::same(4));
+                            .corner_radius(CornerRadius::same(pal.control_radius));
                             if ui
                                 .add_enabled(!busy, folder_btn)
                                 .on_hover_text(
@@ -1454,12 +1423,12 @@ impl eframe::App for CyberScannerApp {
                             let q_btn = egui::Button::new(
                                 RichText::new("QUICK")
                                     .font(FontId::monospace(9.5))
-                                    .color(NEON_CYAN)
+                                    .color(pal.info)
                                     .strong(),
                             )
-                            .fill(BG_PANEL_ALT)
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 240, 255, 130)))
-                            .corner_radius(CornerRadius::same(3));
+                            .fill(pal.card_alt)
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(pal.info.r(), pal.info.g(), pal.info.b(), 150)))
+                            .corner_radius(CornerRadius::same(pal.control_radius.min(4)));
                             if ui
                                 .add(q_btn)
                                 .on_hover_text("Quick (~5s): VirusTotal + MalwareBazaar + ThreatFox + Win Defender + Detect It Easy + Local PE/YARA-X")
@@ -1471,12 +1440,12 @@ impl eframe::App for CyberScannerApp {
                             let d_btn = egui::Button::new(
                                 RichText::new("DEEP")
                                     .font(FontId::monospace(9.5))
-                                    .color(NEON_PURPLE)
+                                    .color(pal.purple)
                                     .strong(),
                             )
-                            .fill(BG_PANEL_ALT)
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(184, 77, 255, 140)))
-                            .corner_radius(CornerRadius::same(3));
+                            .fill(pal.card_alt)
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(pal.purple.r(), pal.purple.g(), pal.purple.b(), 150)))
+                            .corner_radius(CornerRadius::same(pal.control_radius.min(4)));
                             if ui
                                 .add(d_btn)
                                 .on_hover_text("Deep (Full): Enables ALL configured cloud sandboxes + ALL offline engines (Defender, DIE, capa, FLOSS, YARA-X)")
@@ -1488,12 +1457,12 @@ impl eframe::App for CyberScannerApp {
                             let o_btn = egui::Button::new(
                                 RichText::new("OFFLINE")
                                     .font(FontId::monospace(9.5))
-                                    .color(NEON_GREEN)
+                                    .color(pal.good)
                                     .strong(),
                             )
-                            .fill(BG_PANEL_ALT)
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(5, 255, 161, 130)))
-                            .corner_radius(CornerRadius::same(3));
+                            .fill(pal.card_alt)
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(pal.good.r(), pal.good.g(), pal.good.b(), 150)))
+                            .corner_radius(CornerRadius::same(pal.control_radius.min(4)));
                             if ui
                                 .add(o_btn)
                                 .on_hover_text("Offline (Zero Upload): ONLY local tools — Win Defender + Detect It Easy + Mandiant capa + FLOSS + Local PE/YARA-X")
@@ -1509,13 +1478,13 @@ impl eframe::App for CyberScannerApp {
                             let prof = self.cfg.scanners.get_mut(p);
                             let needs_key = p.requires_api_key() && prof.api_key.trim().is_empty();
                             let led_col = if !prof.enabled {
-                                BORDER_DIM
+                                pal.border
                             } else if needs_key {
-                                NEON_AMBER
+                                pal.warn
                             } else if p.is_local_only() {
-                                NEON_PURPLE
+                                pal.purple
                             } else {
-                                NEON_GREEN
+                                pal.good
                             };
                             let tip = scanner_tooltip(p);
                             let portal_url = p.api_portal_url();
@@ -1543,7 +1512,7 @@ impl eframe::App for CyberScannerApp {
                                     egui::Label::new(
                                         RichText::new(name_text)
                                             .font(FontId::monospace(11.0))
-                                            .color(if prof.enabled { TEXT_BRIGHT } else { TEXT_MUTED }),
+                                            .color(if prof.enabled { pal.text } else { pal.muted }),
                                     )
                                     .sense(if portal_url.is_some() {
                                         Sense::click()
@@ -1565,7 +1534,7 @@ impl eframe::App for CyberScannerApp {
                                 ui.label(
                                     RichText::new("   ↳ API key needed")
                                         .font(FontId::monospace(9.5))
-                                        .color(NEON_AMBER),
+                                        .color(pal.warn),
                                 );
                             }
                         }
@@ -1584,7 +1553,7 @@ impl eframe::App for CyberScannerApp {
                             ui.label(
                                 RichText::new("●")
                                     .font(FontId::monospace(10.0))
-                                    .color(if local_on { NEON_PURPLE } else { BORDER_DIM }),
+                                    .color(if local_on { pal.purple } else { pal.border }),
                             )
                             .on_hover_text(if local_on {
                                 "Enabled (offline, no API key needed)"
@@ -1594,7 +1563,7 @@ impl eframe::App for CyberScannerApp {
                             ui.label(
                                 RichText::new("Local PE & YARA-X")
                                     .font(FontId::monospace(11.0))
-                                    .color(if local_on { TEXT_BRIGHT } else { TEXT_MUTED }),
+                                    .color(if local_on { pal.text } else { pal.muted }),
                             )
                             .on_hover_text(local_tip);
                         });
@@ -1627,16 +1596,16 @@ impl eframe::App for CyberScannerApp {
 
                         ui.add_space(10.0);
                         Frame::new()
-                            .fill(BG_PANEL)
-                            .stroke(Stroke::new(1.0_f32, BORDER_DIM))
-                            .corner_radius(CornerRadius::same(4))
+                            .fill(pal.card)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(pal.control_radius))
                             .inner_margin(Margin::same(8))
                             .show(ui, |ui| {
                                 ui.set_width((ui.available_width() - 4.0).max(140.0));
                                 ui.label(
                                     RichText::new("AI ENGINE")
                                         .font(FontId::monospace(9.5))
-                                        .color(TEXT_MUTED),
+                                        .color(pal.muted),
                                 );
                                 ui.label(
                                     RichText::new(self.cfg.ai.provider.as_str().to_uppercase())
@@ -1649,7 +1618,7 @@ impl eframe::App for CyberScannerApp {
                                 } else {
                                     self.cfg.ai.model.trim()
                                 };
-                                ui.label(RichText::new(m).font(FontId::monospace(10.0)).color(TEXT_MUTED));
+                                ui.label(RichText::new(m).font(FontId::monospace(10.0)).color(pal.muted));
                             });
                     });
             });
@@ -1664,7 +1633,7 @@ impl eframe::App for CyberScannerApp {
         // Take one snapshot for the skip buttons and the live status in both panels.
         let active_scanners = self.scan_control.as_ref()
             .map(ScanControl::active_scanners).unwrap_or_default();
-        let show_signal_scan = signal && self.scanning && self.page == SidebarPage::Dashboard;
+        let show_signal_scan = self.scanning && self.page == SidebarPage::Dashboard;
         let parallel_status = if self.scan_phase == 2 {
             if active_scanners.is_empty() {
                 "Waiting for scanner results…".into()
@@ -1850,7 +1819,7 @@ impl CyberScannerApp {
                             .color(NEON_CYAN),
                     );
                 });
-            } else if self.cfg.ui.accent_theme == signal::STYLE_ID {
+            } else if styles::UiStyle::from_id(&self.cfg.ui.accent_theme) != styles::UiStyle::CyberHud {
                 self.ui_signal_start(ui);
             } else {
                 self.ui_empty_dropzone(ui);
@@ -1859,10 +1828,11 @@ impl CyberScannerApp {
         };
 
         // ── ORGANIZED TOP RESULT TAB STRIP: [SUMMARY] + [EACH SCANNER] + [LOCAL PE & YARA-X] ──
+        let tab_pal = styles::current(ui);
         Frame::new()
-            .fill(BG_SIDEBAR)
-            .stroke(Stroke::new(1.0_f32, BORDER_DIM))
-            .corner_radius(CornerRadius::same(6))
+            .fill(tab_pal.card)
+            .stroke(Stroke::new(1.0_f32, tab_pal.border))
+            .corner_radius(CornerRadius::same(tab_pal.card_radius.min(8)))
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -2182,7 +2152,7 @@ impl CyberScannerApp {
                     ui.label(
                         RichText::new(&cur.local.file_name)
                             .font(FontId::new(18.0, FontFamily::Monospace))
-                            .color(Color32::WHITE)
+                            .color(styles::current(ui).text_strong)
                             .strong(),
                     );
                     ui.label(
@@ -2258,12 +2228,13 @@ impl CyberScannerApp {
 
         // 2. Simple Summary (Plain English) — full-width
         cyber_card(ui, NEON_GREEN, |ui| {
-            section_heading(ui, "SIMPLE SUMMARY (PLAIN ENGLISH)", NEON_GREEN);
-            ui.label(RichText::new(simple_text).size(13.0).color(Color32::WHITE));
+            let pal = styles::current(ui);
+            section_heading(ui, "SIMPLE SUMMARY (PLAIN ENGLISH)", pal.good);
+            ui.label(RichText::new(simple_text).size(13.0).color(pal.text_strong));
             if !cur.analysis.plain_english_bullets.is_empty() {
                 ui.add_space(5.0);
                 for bullet in &cur.analysis.plain_english_bullets {
-                    ui.label(RichText::new(format!("  •  {bullet}")).size(12.5).color(TEXT_BRIGHT));
+                    ui.label(RichText::new(format!("  •  {bullet}")).size(12.5).color(pal.text));
                 }
             }
         });
@@ -2301,7 +2272,7 @@ impl CyberScannerApp {
                                         egui::Label::new(
                                             RichText::new(format!("{}  →", sr.short_label.to_uppercase()))
                                                 .font(FontId::monospace(12.0))
-                                                .color(Color32::WHITE)
+                                                .color(styles::current(ui).text_strong)
                                                 .strong(),
                                         )
                                         .sense(Sense::click()),
@@ -2365,7 +2336,7 @@ impl CyberScannerApp {
                                     ui.label(
                                         RichText::new(if lbl.len() > 34 { format!("{short_lbl}...") } else { short_lbl })
                                             .font(FontId::monospace(10.0))
-                                            .color(TEXT_BRIGHT),
+                                            .color(styles::current(ui).text),
                                     )
                                     .on_hover_text(lbl);
                                 }
@@ -2395,7 +2366,7 @@ impl CyberScannerApp {
                                         egui::Label::new(
                                             RichText::new("LOCAL PE & YARA-X  →")
                                                 .font(FontId::monospace(12.0))
-                                                .color(Color32::WHITE)
+                                                .color(styles::current(ui).text_strong)
                                                 .strong(),
                                         )
                                         .sense(Sense::click()),
@@ -2447,7 +2418,7 @@ impl CyberScannerApp {
                 ui.label(
                     RichText::new("No specific non-crack malicious behaviors were detected across the scanners and local analysis.")
                         .size(12.8)
-                        .color(TEXT_BRIGHT),
+                        .color(styles::current(ui).text),
                 );
             });
         } else {
@@ -2476,7 +2447,7 @@ impl CyberScannerApp {
                                 ui.label(
                                     RichText::new(format!("[{}] {}", rf.category, rf.title))
                                         .font(FontId::monospace(12.0))
-                                        .color(Color32::WHITE)
+                                        .color(styles::current(ui).text_strong)
                                         .strong(),
                                 );
                             });
@@ -2647,7 +2618,7 @@ impl CyberScannerApp {
         cyber_card(ui, theme_col, |ui| {
             section_heading(ui, "SANDBOX BEHAVIOUR & NETWORK FINDINGS", theme_col);
             if !cur.analysis.behavioral_and_network_findings.trim().is_empty() {
-                ui.label(RichText::new(&cur.analysis.behavioral_and_network_findings).size(12.5).color(TEXT_BRIGHT));
+                ui.label(RichText::new(&cur.analysis.behavioral_and_network_findings).size(12.5).color(styles::current(ui).text));
                 ui.add_space(4.0);
             }
             let mut any_beh = false;
@@ -2678,7 +2649,7 @@ impl CyberScannerApp {
                             .show(ui, |ui| {
                                 for item in arr.iter().take(25) {
                                     let s = match item { Value::String(s) => s.clone(), other => other.to_string() };
-                                    ui.label(RichText::new(format!("  • {s}")).font(FontId::monospace(10.8)).color(TEXT_BRIGHT));
+                                    ui.label(RichText::new(format!("  • {s}")).font(FontId::monospace(10.8)).color(styles::current(ui).text));
                                 }
                             });
                         }
@@ -2706,7 +2677,7 @@ impl CyberScannerApp {
                     ui.label(
                         RichText::new(format!("[{}] {tactic}:", sr.short_label))
                             .font(FontId::monospace(11.5))
-                            .color(Color32::WHITE)
+                            .color(styles::current(ui).text_strong)
                             .strong(),
                     );
                     ui.horizontal_wrapped(|ui| {
@@ -2739,7 +2710,7 @@ impl CyberScannerApp {
                     let txt = cm.get("text").and_then(|v| v.as_str()).unwrap_or("");
                     let inner_w = (ui.available_width() - 20.0).max(120.0);
                     Frame::new()
-                        .fill(BG_PANEL_ALT)
+                        .fill(styles::current(ui).card_alt)
                         .stroke(Stroke::new(1.0_f32, BORDER_DIM))
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::symmetric(8, 6))
@@ -2749,7 +2720,7 @@ impl CyberScannerApp {
                                 neon_badge(ui, &sr.short_label, NEON_AMBER);
                                 ui.label(RichText::new(dt).font(FontId::monospace(10.0)).color(TEXT_MUTED));
                             });
-                            ui.label(RichText::new(txt).size(12.2).color(TEXT_BRIGHT));
+                            ui.label(RichText::new(txt).size(12.2).color(styles::current(ui).text));
                         });
                     ui.add_space(4.0);
                 }
@@ -2862,15 +2833,17 @@ impl CyberScannerApp {
     }
 
     /// Dedicated Tab for one individual Scanner — clean uniform full-width report.html-style panels
-    /// showing ALL detailed data from that site + Scan-Only-With-This-Scanner button!
-    fn ui_individual_scanner_tab(&mut self, ui: &mut egui::Ui, idx: usize, sr: &ScannerRunResult) {
-        let theme_col = theme_accent(&self.cfg.ui.accent_theme);
-        let (_, accent) = scanner_tab_badge(sr);
+    /// showing ALL detailed data from that site + Scan-Only-With-This-Scanner split button!
+    pub(super) fn ui_individual_scanner_tab(&mut self, ui: &mut egui::Ui, idx: usize, sr: &ScannerRunResult) {
+        let pal = styles::current(ui);
+        let theme_col = pal.accent;
+        let (_, raw_accent) = scanner_tab_badge(sr);
+        let accent = styles::adapt_semantic_color(raw_accent, pal);
         let (mode_badge, has_sandbox, _) = sr.provider.scan_mode_info();
         let is_this_scanning = matches!(self.single_scanning, Some((i, _)) if i == idx);
         let any_busy = self.scan_control.is_some();
 
-        // 1. Header Card + Local/Web Launcher + Single-Scanner Scan + Ask AI + Universal Top Search Bar
+        // 1. Header Card + Local/Web Launcher + Single-Scanner Split Button + Ask AI + Universal Top Search Bar
         cyber_card(ui, accent, |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
@@ -2878,59 +2851,16 @@ impl CyberScannerApp {
                         ui.label(
                             RichText::new(sr.provider_name.to_uppercase())
                                 .font(FontId::new(15.5, FontFamily::Monospace))
-                                .color(Color32::WHITE)
+                                .color(pal.text_strong)
                                 .strong(),
                         );
-                        neon_badge(ui, mode_badge, if has_sandbox { NEON_PURPLE } else { theme_col });
+                        neon_badge(ui, mode_badge, if has_sandbox { pal.purple } else { theme_col });
                     });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(format!("Query time: {:.2}s", sr.elapsed_ms as f32 / 1000.0))
-                                .font(FontId::monospace(10.5))
-                                .color(TEXT_MUTED),
-                        );
-                        ui.label(RichText::new("•").font(FontId::monospace(10.5)).color(BORDER_DIM));
-                        ui.label(
-                            RichText::new("Single-scan limit:")
-                                .font(FontId::monospace(10.5))
-                                .color(TEXT_MUTED),
-                        );
-                        ui.add_enabled_ui(!any_busy, |ui| {
-                            egui::ComboBox::from_id_salt(format!("single_limit_cb_{idx}"))
-                                .width(105.0)
-                                .selected_text(self.single_scan_limit.label())
-                                .show_ui(ui, |ui| {
-                                    for choice in [
-                                        SingleScanLimitChoice::Unlimited,
-                                        SingleScanLimitChoice::Minutes(2),
-                                        SingleScanLimitChoice::Minutes(5),
-                                        SingleScanLimitChoice::Minutes(10),
-                                        SingleScanLimitChoice::Minutes(30),
-                                        SingleScanLimitChoice::Minutes(60),
-                                        SingleScanLimitChoice::Custom,
-                                    ] {
-                                        ui.selectable_value(
-                                            &mut self.single_scan_limit,
-                                            choice,
-                                            choice.label(),
-                                        );
-                                    }
-                                })
-                                .response
-                                .on_hover_text(
-                                    "Time limit when clicking SCAN ONLY WITH <SCANNER>.\n\
-                                     Defaults to Unlimited — you can stop anytime with Skip / Cancel in the bottom bar.",
-                                );
-                            if self.single_scan_limit == SingleScanLimitChoice::Custom {
-                                ui.add(
-                                    egui::DragValue::new(&mut self.single_scan_custom_secs)
-                                        .range(10..=86400)
-                                        .suffix("s"),
-                                )
-                                .on_hover_text("Custom timeout in seconds (10s to 24h) for SCAN ONLY WITH <SCANNER>.");
-                            }
-                        });
-                    });
+                    ui.label(
+                        RichText::new(format!("Query time: {:.2}s", sr.elapsed_ms as f32 / 1000.0))
+                            .font(FontId::monospace(10.5))
+                            .color(pal.muted),
+                    );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     // Rightmost button: Local Tool Launcher for offline scanners, or Open on Web / Configure Key for cloud scanners
@@ -2971,55 +2901,151 @@ impl CyberScannerApp {
                         }
                     } else if sr.provider.requires_api_key()
                         && ui
-                            .button(RichText::new("⚙ CONFIGURE KEY").font(FontId::monospace(11.0)).color(NEON_AMBER))
+                            .button(RichText::new("⚙ CONFIGURE KEY").font(FontId::monospace(11.0)).color(pal.warn))
                             .clicked()
                     {
                         self.page = SidebarPage::ApiConfig;
                     }
 
+                    // Split button: [↻ SCAN ONLY WITH <SCANNER> (∞) | ▾]
+                    let timeout_badge = self.single_scan_limit.short_badge(self.single_scan_custom_secs);
+                    let timeout_summary = self.single_scan_limit.summary(self.single_scan_custom_secs);
                     let scan_label = if is_this_scanning {
                         format!("⏳ SCANNING {}...", sr.short_label.to_uppercase())
                     } else {
-                        format!("↻ SCAN ONLY WITH {}", sr.short_label.to_uppercase())
+                        format!("↻ SCAN ONLY WITH {} ({})", sr.short_label.to_uppercase(), timeout_badge)
                     };
-                    let single_btn = egui::Button::new(
-                        RichText::new(scan_label)
-                            .font(FontId::monospace(11.0))
-                            .color(if any_busy { TEXT_MUTED } else { BG_VOID })
-                            .strong(),
-                    )
-                    .fill(if any_busy { BG_PANEL_ALT } else { NEON_GREEN });
-                    let timeout_summary = self.single_scan_limit.summary(self.single_scan_custom_secs);
-                    if ui
-                        .add_enabled(!any_busy, single_btn)
-                        .on_hover_text(format!(
-                            "Scan/re-scan this file using ONLY {} (without re-running the other scanners).\nTime limit: {timeout_summary} (configurable beside Query time).\nUpdates this tab and automatically refreshes the Summary.",
-                            sr.provider_name
-                        ))
-                        .clicked()
-                    {
-                        self.start_single_scanner_scan(idx, sr.provider);
-                    }
+                    let btn_fill = if any_busy { pal.card_alt } else { pal.good };
+                    let btn_ink = if any_busy {
+                        pal.muted
+                    } else if pal.is_light {
+                        Color32::WHITE
+                    } else {
+                        BG_VOID
+                    };
+                    let cr = pal.control_radius;
+                    let popup_id = ui.make_persistent_id(format!("single_limit_popup_{idx}"));
+
+                    let arrow_resp = ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.x = 1.0;
+                        // In RTL layout: add right half (▾) first, then left half (main button)
+                        let arrow_btn = egui::Button::new(
+                            RichText::new("▾")
+                                .font(FontId::monospace(11.5))
+                                .color(btn_ink)
+                                .strong(),
+                        )
+                        .fill(btn_fill)
+                        .corner_radius(CornerRadius {
+                            nw: 0,
+                            sw: 0,
+                            ne: cr,
+                            se: cr,
+                        });
+                        let arrow_r = ui
+                            .add_enabled(!any_busy, arrow_btn)
+                            .on_hover_text(format!(
+                                "Change single-scanner time limit (current: {timeout_summary})."
+                            ));
+                        if arrow_r.clicked() {
+                            ui.memory_mut(|mem| mem.toggle_popup(popup_id));
+                        }
+
+                        let main_btn = egui::Button::new(
+                            RichText::new(scan_label)
+                                .font(FontId::monospace(11.0))
+                                .color(btn_ink)
+                                .strong(),
+                        )
+                        .fill(btn_fill)
+                        .corner_radius(CornerRadius {
+                            nw: cr,
+                            sw: cr,
+                            ne: 0,
+                            se: 0,
+                        });
+                        if ui
+                            .add_enabled(!any_busy, main_btn)
+                            .on_hover_text(format!(
+                                "Scan/re-scan this file using ONLY {} (without re-running the other scanners).\nTime limit: {timeout_summary} (click ▾ to change).\nUpdates this tab and automatically refreshes the Summary.",
+                                sr.provider_name
+                            ))
+                            .clicked()
+                        {
+                            self.start_single_scanner_scan(idx, sr.provider);
+                        }
+                        arrow_r
+                    }).inner;
+
+                    egui::popup::popup_below_widget(
+                        ui,
+                        popup_id,
+                        &arrow_resp,
+                        egui::PopupCloseBehavior::CloseOnClickOutside,
+                        |ui| {
+                            ui.set_min_width(155.0);
+                            ui.label(
+                                RichText::new("SINGLE-SCAN TIME LIMIT")
+                                    .font(FontId::monospace(9.5))
+                                    .color(pal.muted)
+                                    .strong(),
+                            );
+                            ui.separator();
+                            for choice in [
+                                SingleScanLimitChoice::Unlimited,
+                                SingleScanLimitChoice::Minutes(2),
+                                SingleScanLimitChoice::Minutes(5),
+                                SingleScanLimitChoice::Minutes(10),
+                                SingleScanLimitChoice::Minutes(30),
+                                SingleScanLimitChoice::Minutes(60),
+                                SingleScanLimitChoice::Custom,
+                            ] {
+                                let selected = self.single_scan_limit == choice;
+                                if ui.selectable_label(selected, choice.label()).clicked() {
+                                    self.single_scan_limit = choice;
+                                    if choice != SingleScanLimitChoice::Custom {
+                                        ui.memory_mut(|mem| mem.close_popup());
+                                    }
+                                }
+                            }
+                            if self.single_scan_limit == SingleScanLimitChoice::Custom {
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Seconds:").small().color(pal.muted));
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.single_scan_custom_secs)
+                                            .range(10..=86400)
+                                            .suffix("s"),
+                                    );
+                                });
+                            }
+                        },
+                    );
 
                     // Ask AI specifically about THIS scanner's results!
+                    let ai_ready = self.current.is_some() && !self.chat_waiting;
                     let ask_btn = egui::Button::new(
                         RichText::new(format!("◆ ASK AI FOR {}", sr.short_label.to_uppercase()))
                             .font(FontId::monospace(11.0))
-                            .color(if self.chat_waiting { TEXT_MUTED } else { Color32::WHITE })
+                            .color(if !ai_ready { pal.muted } else { Color32::WHITE })
                             .strong(),
                     )
-                    .fill(if self.chat_waiting {
-                        BG_PANEL_ALT
+                    .fill(if !ai_ready {
+                        pal.card_alt
                     } else {
-                        Color32::from_rgba_unmultiplied(NEON_PURPLE.r(), NEON_PURPLE.g(), NEON_PURPLE.b(), 145)
+                        Color32::from_rgba_unmultiplied(pal.purple.r(), pal.purple.g(), pal.purple.b(), if pal.is_light { 220 } else { 145 })
                     })
-                    .stroke(Stroke::new(1.0_f32, NEON_PURPLE));
+                    .stroke(Stroke::new(1.0_f32, pal.purple));
                     if ui
-                        .add_enabled(!self.chat_waiting, ask_btn)
-                        .on_hover_text(format!(
-                            "Open AI Analyst and ask it to explain ONLY what {} found (detections, threat indicators, sandbox/MITRE) and whether it indicates real malware or a benign crack.",
-                            sr.provider_name
-                        ))
+                        .add_enabled(ai_ready, ask_btn)
+                        .on_hover_text(if self.current.is_some() {
+                            format!(
+                                "Open AI Analyst and ask it to explain ONLY what {} found (detections, threat indicators, sandbox/MITRE) and whether it indicates real malware or a benign crack.",
+                                sr.provider_name
+                            )
+                        } else {
+                            "Available once the overall scan finishes.".to_string()
+                        })
                         .clicked()
                     {
                         let q = format!(
@@ -3113,7 +3139,7 @@ impl CyberScannerApp {
                             intel.names_seen.iter().take(10).cloned().collect::<Vec<_>>().join("  •  ")
                         ))
                         .font(FontId::monospace(10.5))
-                        .color(TEXT_BRIGHT),
+                        .color(styles::current(ui).text),
                     );
                 }
                 if !intel.tags.is_empty() {
@@ -3163,7 +3189,7 @@ impl CyberScannerApp {
                         let sig_count = sigs.map(|a| a.len()).unwrap_or(0);
                         let inner_w = (ui.available_width() - 20.0).max(120.0);
                         Frame::new()
-                            .fill(BG_PANEL_ALT)
+                            .fill(styles::current(ui).card_alt)
                             .stroke(Stroke::new(1.0_f32, if verdict == "MALICIOUS" { NEON_RED } else { BORDER_DIM }))
                             .corner_radius(CornerRadius::same(4))
                             .inner_margin(Margin::symmetric(8, 6))
@@ -3223,7 +3249,7 @@ impl CyberScannerApp {
                         let desc = p.get("description").and_then(|v| v.as_str()).unwrap_or("");
                         let inner_w = (ui.available_width() - 20.0).max(120.0);
                         Frame::new()
-                            .fill(BG_PANEL_ALT)
+                            .fill(styles::current(ui).card_alt)
                             .stroke(Stroke::new(1.0_f32, BORDER_DIM))
                             .corner_radius(CornerRadius::same(4))
                             .inner_margin(Margin::symmetric(8, 6))
@@ -3231,11 +3257,11 @@ impl CyberScannerApp {
                                 ui.set_width(inner_w);
                                 ui.horizontal_wrapped(|ui| {
                                     neon_badge(ui, "PULSE", NEON_AMBER);
-                                    ui.label(RichText::new(nm).font(FontId::monospace(11.5)).color(Color32::WHITE).strong());
+                                    ui.label(RichText::new(nm).font(FontId::monospace(11.5)).color(styles::current(ui).text_strong).strong());
                                     ui.label(RichText::new(format!("by {author} • {created}")).font(FontId::monospace(10.0)).color(TEXT_MUTED));
                                 });
                                 if !desc.is_empty() {
-                                    ui.label(RichText::new(desc).size(12.0).color(TEXT_BRIGHT));
+                                    ui.label(RichText::new(desc).size(12.0).color(styles::current(ui).text));
                                 }
                                 if let Some(tarr) = p.get("tags").and_then(|v| v.as_array()) {
                                     if !tarr.is_empty() {
@@ -3268,7 +3294,7 @@ impl CyberScannerApp {
                         let col = if sc >= 7 { NEON_RED } else if sc >= 4 { NEON_AMBER } else { theme_col };
                         ui.horizontal_wrapped(|ui| {
                             neon_badge(ui, &format!("{sc}/10"), col);
-                            ui.label(RichText::new(name).font(FontId::monospace(11.5)).color(Color32::WHITE).strong());
+                            ui.label(RichText::new(name).font(FontId::monospace(11.5)).color(styles::current(ui).text_strong).strong());
                             if !desc.is_empty() {
                                 ui.label(RichText::new(format!("— {desc}")).size(11.8).color(TEXT_MUTED));
                             }
@@ -3433,7 +3459,7 @@ impl CyberScannerApp {
                             ui.label(
                                 RichText::new(format!("{name}  ({matches}x)"))
                                     .font(FontId::monospace(11.5))
-                                    .color(Color32::WHITE)
+                                    .color(styles::current(ui).text_strong)
                                     .strong(),
                             );
                             if !ns.is_empty() {
@@ -3504,7 +3530,7 @@ impl CyberScannerApp {
                             ui.horizontal_wrapped(|ui| {
                                 neon_badge(ui, sev, col);
                                 neon_badge(ui, &src.to_uppercase(), NEON_PURPLE);
-                                ui.label(RichText::new(format!("{cat}: {val}")).font(FontId::monospace(11.0)).color(Color32::WHITE));
+                                ui.label(RichText::new(format!("{cat}: {val}")).font(FontId::monospace(11.0)).color(styles::current(ui).text_strong));
                             });
                         }
                         ui.add_space(6.0);
@@ -3550,7 +3576,7 @@ impl CyberScannerApp {
                                     .max_height(320.0)
                                     .show(ui, |ui| {
                                         for st in matched {
-                                            ui.label(RichText::new(format!("  • {st}")).font(FontId::monospace(10.5)).color(TEXT_BRIGHT));
+                                            ui.label(RichText::new(format!("  • {st}")).font(FontId::monospace(10.5)).color(styles::current(ui).text));
                                         }
                                     });
                             });
@@ -3620,7 +3646,7 @@ impl CyberScannerApp {
                             ui.label(
                                 RichText::new(label_txt)
                                     .font(FontId::monospace(11.5))
-                                    .color(Color32::WHITE)
+                                    .color(styles::current(ui).text_strong)
                                     .strong(),
                             );
                             if !info.is_empty() {
@@ -3859,7 +3885,7 @@ impl CyberScannerApp {
                     let txt = cm.get("text").and_then(|v| v.as_str()).unwrap_or("");
                     let inner_w = (ui.available_width() - 20.0).max(120.0);
                     Frame::new()
-                        .fill(BG_PANEL_ALT)
+                        .fill(styles::current(ui).card_alt)
                         .stroke(Stroke::new(1.0_f32, BORDER_DIM))
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::symmetric(8, 6))
@@ -3890,7 +3916,7 @@ impl CyberScannerApp {
                             .id_salt(format!("tab_rel_{idx}_{rel_name}"))
                             .show(ui, |ui| {
                                 for item in arr.iter().take(30) {
-                                    ui.label(RichText::new(format!("  • {item}")).font(FontId::monospace(10.5)).color(TEXT_BRIGHT));
+                                    ui.label(RichText::new(format!("  • {item}")).font(FontId::monospace(10.5)).color(styles::current(ui).text));
                                 }
                             });
                         }
@@ -3937,7 +3963,7 @@ impl CyberScannerApp {
                         .id_salt(format!("tab_raw_scroll_{idx}"))
                         .max_height(320.0)
                         .show(ui, |ui| {
-                            ui.label(RichText::new(display).font(FontId::monospace(10.2)).color(TEXT_BRIGHT));
+                            ui.label(RichText::new(display).font(FontId::monospace(10.2)).color(styles::current(ui).text));
                         });
                 });
             });
@@ -3946,18 +3972,31 @@ impl CyberScannerApp {
 
     /// Dedicated Offline Static, PE, Authenticode, Local YARA-X & IOC Tab — uniform 2-column layout!
     fn ui_local_static_tab(&mut self, ui: &mut egui::Ui, cur: &CompletedScan) {
-        let theme_col = theme_accent(&self.cfg.ui.accent_theme);
+        self.ui_local_static_view(ui, &cur.local, Some(&cur.report_dir), true);
+    }
 
-        cyber_card(ui, NEON_PURPLE, |ui| {
+    pub(super) fn ui_local_static_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        local: &LocalStaticReport,
+        report_dir: Option<&Path>,
+        allow_ai: bool,
+    ) {
+        let pal = styles::current(ui);
+        let theme_col = pal.accent;
+
+        cyber_card(ui, pal.purple, |ui| {
             ui.horizontal(|ui| {
-                section_heading(ui, "WHAT IS LOCAL PE & YARA-X?", NEON_PURPLE);
+                section_heading(ui, "WHAT IS LOCAL PE & YARA-X?", pal.purple);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .button(RichText::new("↗ REPORT FOLDER").font(FontId::monospace(10.5)).color(theme_col))
-                        .on_hover_text("Open this scan's saved reports/ folder locally in File Explorer.")
-                        .clicked()
-                    {
-                        let _ = open::that(&cur.report_dir);
+                    if let Some(dir) = report_dir {
+                        if ui
+                            .button(RichText::new("↗ REPORT FOLDER").font(FontId::monospace(10.5)).color(theme_col))
+                            .on_hover_text("Open this scan's saved reports/ folder locally in File Explorer.")
+                            .clicked()
+                        {
+                            let _ = open::that(dir);
+                        }
                     }
                     if ui
                         .button(RichText::new("↗ RULES FOLDER").font(FontId::monospace(10.5)).color(theme_col))
@@ -3966,21 +4005,26 @@ impl CyberScannerApp {
                     {
                         let _ = open::that(&self.paths.rules_dir);
                     }
+                    let ai_ready = allow_ai && !self.chat_waiting;
                     let ask_btn = egui::Button::new(
                         RichText::new("◆ ASK AI FOR LOCAL PE & YARA-X")
                             .font(FontId::monospace(11.0))
-                            .color(if self.chat_waiting { TEXT_MUTED } else { Color32::WHITE })
+                            .color(if !ai_ready { pal.muted } else { Color32::WHITE })
                             .strong(),
                     )
-                    .fill(if self.chat_waiting {
-                        BG_PANEL_ALT
+                    .fill(if !ai_ready {
+                        pal.card_alt
                     } else {
-                        Color32::from_rgba_unmultiplied(NEON_PURPLE.r(), NEON_PURPLE.g(), NEON_PURPLE.b(), 145)
+                        Color32::from_rgba_unmultiplied(pal.purple.r(), pal.purple.g(), pal.purple.b(), if pal.is_light { 220 } else { 145 })
                     })
-                    .stroke(Stroke::new(1.0_f32, NEON_PURPLE));
+                    .stroke(Stroke::new(1.0_f32, pal.purple));
                     if ui
-                        .add_enabled(!self.chat_waiting, ask_btn)
-                        .on_hover_text("Ask AI Analyst to explain ONLY the offline PE structure, digital signature, YARA-X rule matches, and extracted IOC strings.")
+                        .add_enabled(ai_ready, ask_btn)
+                        .on_hover_text(if allow_ai {
+                            "Ask AI Analyst to explain ONLY the offline PE structure, digital signature, YARA-X rule matches, and extracted IOC strings."
+                        } else {
+                            "Available once the overall scan finishes."
+                        })
                         .clicked()
                     {
                         let q = "Focus ONLY on the offline Local PE & YARA-X static analysis results (digital signature, PE sections/entropy, suspicious API imports, YARA-X matches, and extracted IOC strings). Explain in plain English what they mean and whether they indicate harmful malware/stealer or expected crack/packer artifacts.".to_string();
@@ -3989,7 +4033,7 @@ impl CyberScannerApp {
                     }
                     if !self.av_filter.is_empty()
                         && ui
-                            .small_button(RichText::new("✖").font(FontId::monospace(10.5)).color(TEXT_MUTED))
+                            .small_button(RichText::new("✖").font(FontId::monospace(10.5)).color(pal.muted))
                             .on_hover_text("Clear search filter")
                             .clicked()
                     {
@@ -4011,7 +4055,7 @@ impl CyberScannerApp {
                      YARA-X checks local rules in rules/ (custom crack/stealer rules + 5,081 YARA-Forge Core rules).",
                 )
                 .size(12.5)
-                .color(TEXT_BRIGHT),
+                .color(pal.text),
             );
         });
         let loc_q = self.av_filter.trim().to_lowercase();
@@ -4021,23 +4065,23 @@ impl CyberScannerApp {
             cyber_card(&mut cols[0], theme_col, |ui| {
                 section_heading(ui, "FILE IDENTITY & AUTHENTICODE", theme_col);
                 ui.horizontal(|ui| {
-                    mono_kv(ui, "SHA-256", &cur.local.sha256);
+                    mono_kv(ui, "SHA-256", &local.sha256);
                     if ui.small_button("Copy").clicked() {
                         if let Ok(mut cb) = arboard::Clipboard::new() {
-                            let _ = cb.set_text(cur.local.sha256.clone());
-                            self.set_toast("Copied SHA-256 hash", NEON_GREEN);
+                            let _ = cb.set_text(local.sha256.clone());
+                            self.set_toast("Copied SHA-256 hash", pal.good);
                         }
                     }
                 });
-                mono_kv(ui, "SHA-1", &cur.local.sha1);
-                mono_kv(ui, "MD5", &cur.local.md5);
-                let auth_st = cur.local.authenticode.get("Status").and_then(|v| v.as_str()).unwrap_or("Unknown");
-                let auth_sg = cur.local.authenticode.get("SignerSubject").and_then(|v| v.as_str()).unwrap_or("");
+                mono_kv(ui, "SHA-1", &local.sha1);
+                mono_kv(ui, "MD5", &local.md5);
+                let auth_st = local.authenticode.get("Status").and_then(|v| v.as_str()).unwrap_or("Unknown");
+                let auth_sg = local.authenticode.get("SignerSubject").and_then(|v| v.as_str()).unwrap_or("");
                 mono_kv(ui, "Authenticode", &format!("{auth_st} {auth_sg}"));
 
                 ui.add_space(10.0);
                 section_heading(ui, "PE EXECUTABLE STRUCTURE", theme_col);
-                if let Some(ref pe) = cur.local.pe_analysis {
+                if let Some(ref pe) = local.pe_analysis {
                     mono_kv(ui, "Arch / Subsys", &format!("{} | {}", pe.architecture, pe.subsystem));
                     mono_kv(ui, "Compiled", &pe.compile_time_utc);
                     mono_kv(ui, "Overlay", &format!("{} ({}%)", pe.overlay_size_human, pe.overlay_ratio_percent));
@@ -4049,12 +4093,12 @@ impl CyberScannerApp {
                         if !loc_q.is_empty() && !s.name.to_lowercase().contains(&loc_q) && !s.permissions.to_lowercase().contains(&loc_q) {
                             continue;
                         }
-                        let ent_col = if s.entropy >= 7.2 { NEON_AMBER } else { NEON_GREEN };
+                        let ent_col = if s.entropy >= 7.2 { pal.warn } else { pal.good };
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(format!("{:<10} {:<4}", s.name, s.permissions)).font(FontId::monospace(11.0)));
                             let frac = (s.entropy as f32 / 8.0).clamp(0.0, 1.0);
                             let (rect, _) = ui.allocate_exact_size(Vec2::new(115.0, 9.0), Sense::hover());
-                            ui.painter().rect_filled(rect, CornerRadius::same(2), BG_VOID);
+                            ui.painter().rect_filled(rect, CornerRadius::same(2), pal.card_alt);
                             ui.painter().rect_filled(
                                 Rect::from_min_size(rect.min, Vec2::new(rect.width() * frac, rect.height())),
                                 CornerRadius::same(2),
@@ -4069,13 +4113,13 @@ impl CyberScannerApp {
                     }
                     if !pe.suspicious_api_imports.is_empty() {
                         ui.add_space(8.0);
-                        ui.label(RichText::new("SUSPICIOUS WINDOWS API IMPORTS").font(FontId::monospace(10.5)).color(NEON_AMBER).strong());
+                        ui.label(RichText::new("SUSPICIOUS WINDOWS API IMPORTS").font(FontId::monospace(10.5)).color(pal.warn).strong());
                         for (grp, apis) in &pe.suspicious_api_imports {
                             let line = format!("  {grp}: {}", apis.join(", "));
                             if !loc_q.is_empty() && !line.to_lowercase().contains(&loc_q) {
                                 continue;
                             }
-                            ui.label(RichText::new(line).font(FontId::monospace(10.2)).color(TEXT_MUTED));
+                            ui.label(RichText::new(line).font(FontId::monospace(10.2)).color(pal.muted));
                         }
                     }
                     if !pe.imported_dlls_sample.is_empty() {
@@ -4099,38 +4143,38 @@ impl CyberScannerApp {
                             let hdr = if !loc_q.is_empty() { hdr.open(Some(true)) } else { hdr };
                             hdr.show(ui, |ui| {
                                 for dll in matched_dlls {
-                                    ui.label(RichText::new(format!("  • {dll}")).font(FontId::monospace(10.0)).color(TEXT_BRIGHT));
+                                    ui.label(RichText::new(format!("  • {dll}")).font(FontId::monospace(10.0)).color(pal.text));
                                 }
                             });
                         }
                     }
                 } else {
-                    ui.label(RichText::new("Not a Windows PE executable/DLL.").color(TEXT_MUTED));
+                    ui.label(RichText::new("Not a Windows PE executable/DLL.").color(pal.muted));
                 }
             });
 
-            cyber_card(&mut cols[1], NEON_PURPLE, |ui| {
-                let yara_hdr = if cur.local.yarax.loaded_rule_count > 0 {
+            cyber_card(&mut cols[1], pal.purple, |ui| {
+                let yara_hdr = if local.yarax.loaded_rule_count > 0 {
                     format!(
                         "LOCAL YARA-X + YARA-FORGE ({} RULES LOADED)",
-                        cur.local.yarax.loaded_rule_count
+                        local.yarax.loaded_rule_count
                     )
                 } else {
                     "LOCAL VIRUSTOTAL YARA-X MATCHES".to_string()
                 };
-                section_heading(ui, &yara_hdr, NEON_PURPLE);
-                if !cur.local.yarax.rule_files.is_empty() {
+                section_heading(ui, &yara_hdr, pal.purple);
+                if !local.yarax.rule_files.is_empty() {
                     ui.label(
-                        RichText::new(format!("Rule packs: {}", cur.local.yarax.rule_files.join("  •  ")))
+                        RichText::new(format!("Rule packs: {}", local.yarax.rule_files.join("  •  ")))
                             .font(FontId::monospace(10.0))
-                            .color(TEXT_MUTED),
+                            .color(pal.muted),
                     );
                     ui.add_space(3.0);
                 }
-                if cur.local.yarax.matches.is_empty() {
-                    ui.label(RichText::new("0 local YARA-X / YARA-Forge rules matched.").color(NEON_GREEN));
+                if local.yarax.matches.is_empty() {
+                    ui.label(RichText::new("0 local YARA-X / YARA-Forge rules matched.").color(pal.good));
                 } else {
-                    for m in &cur.local.yarax.matches {
+                    for m in &local.yarax.matches {
                         if !loc_q.is_empty()
                             && !m.rule.to_lowercase().contains(&loc_q)
                             && !m.description.to_lowercase().contains(&loc_q)
@@ -4138,28 +4182,28 @@ impl CyberScannerApp {
                         {
                             continue;
                         }
-                        let c = if m.severity == "critical" || m.severity == "high" { NEON_RED } else { theme_col };
+                        let c = if m.severity == "critical" || m.severity == "high" { pal.danger } else { theme_col };
                         ui.horizontal_wrapped(|ui| {
                             neon_badge(ui, &m.severity.to_uppercase(), c);
-                            ui.label(RichText::new(&m.rule).font(FontId::monospace(11.5)).color(Color32::WHITE).strong());
+                            ui.label(RichText::new(&m.rule).font(FontId::monospace(11.5)).color(pal.text_strong).strong());
                             if !m.matched_patterns.is_empty() {
                                 ui.label(
                                     RichText::new(format!("[{}]", m.matched_patterns.join(", ")))
                                         .font(FontId::monospace(9.8))
-                                        .color(TEXT_MUTED),
+                                        .color(pal.muted),
                                 );
                             }
                         });
                         if !m.description.is_empty() {
-                            ui.label(RichText::new(&m.description).size(11.5).color(TEXT_MUTED));
+                            ui.label(RichText::new(&m.description).size(11.5).color(pal.muted));
                         }
                         ui.add_space(3.0);
                     }
                 }
 
-                if let Some(ref lnk) = cur.local.lnk_analysis {
+                if let Some(ref lnk) = local.lnk_analysis {
                     ui.add_space(10.0);
-                    let lnk_col = if lnk.suspicious_indicators.is_empty() { theme_col } else { NEON_RED };
+                    let lnk_col = if lnk.suspicious_indicators.is_empty() { theme_col } else { pal.danger };
                     section_heading(ui, "WINDOWS SHORTCUT (.LNK) TRIAGE", lnk_col);
                     mono_kv(ui, "Window Mode", &lnk.show_command);
                     if let Some(ref t) = lnk.target_path {
@@ -4183,25 +4227,25 @@ impl CyberScannerApp {
                             ui.label(
                                 RichText::new(format!("⚠ {ind}"))
                                     .font(FontId::monospace(10.5))
-                                    .color(NEON_RED)
+                                    .color(pal.danger)
                                     .strong(),
                             );
                         }
                     } else {
-                        ui.label(RichText::new("No hidden LOLBin or obfuscated shortcut indicators detected.").color(NEON_GREEN));
+                        ui.label(RichText::new("No hidden LOLBin or obfuscated shortcut indicators detected.").color(pal.good));
                     }
                 }
 
-                if let Some(ref arc) = cur.local.archive_analysis {
+                if let Some(ref arc) = local.archive_analysis {
                     ui.add_space(10.0);
-                    section_heading(ui, "ARCHIVE / INSTALLER TRIAGE (.ZIP/.7Z/.RAR/.ISO/.MSI)", NEON_AMBER);
+                    section_heading(ui, "ARCHIVE / INSTALLER TRIAGE (.ZIP/.7Z/.RAR/.ISO/.MSI)", pal.warn);
                     if !arc.format_note.is_empty() {
                         mono_kv(ui, "Format", &arc.format_note);
                     }
                     mono_kv(ui, "Entries", &arc.total_entries.to_string());
                     mono_kv(ui, "Encrypted", if arc.is_password_protected { "YES (password-protected!)" } else { "No" });
                     if !arc.risky_nested_files.is_empty() {
-                        ui.label(RichText::new(format!("Risky nested: {}", arc.risky_nested_files.join(", "))).font(FontId::monospace(10.5)).color(NEON_AMBER));
+                        ui.label(RichText::new(format!("Risky nested: {}", arc.risky_nested_files.join(", "))).font(FontId::monospace(10.5)).color(pal.warn));
                     }
                     if !arc.sample_entries.is_empty() {
                         egui::CollapsingHeader::new(
@@ -4212,24 +4256,23 @@ impl CyberScannerApp {
                         .id_salt("arc_sample_entries")
                         .show(ui, |ui| {
                             for e in &arc.sample_entries {
-                                ui.label(RichText::new(format!("  • {e}")).font(FontId::monospace(10.0)).color(TEXT_MUTED));
+                                ui.label(RichText::new(format!("  • {e}")).font(FontId::monospace(10.0)).color(pal.muted));
                             }
                         });
                     }
                 }
 
                 ui.add_space(10.0);
-                section_heading(ui, "EXTRACTED IOC STRINGS", NEON_AMBER);
-                for s in &cur.local.ioc_strings.suspicious_string_hits {
+                section_heading(ui, "EXTRACTED IOC STRINGS", pal.warn);
+                for s in &local.ioc_strings.suspicious_string_hits {
                     let line = format!("[{}] {}: {}", s.severity.to_uppercase(), s.indicator, s.evidence);
                     if !loc_q.is_empty() && !line.to_lowercase().contains(&loc_q) {
                         continue;
                     }
-                    ui.label(RichText::new(line).font(FontId::monospace(10.5)).color(NEON_RED));
+                    ui.label(RichText::new(line).font(FontId::monospace(10.5)).color(pal.danger));
                 }
-                if !cur.local.ioc_strings.external_urls.is_empty() {
-                    let matched_urls: Vec<&String> = cur
-                        .local
+                if !local.ioc_strings.external_urls.is_empty() {
+                    let matched_urls: Vec<&String> = local
                         .ioc_strings
                         .external_urls
                         .iter()
@@ -4243,14 +4286,13 @@ impl CyberScannerApp {
                         let hdr = if !loc_q.is_empty() { hdr.open(Some(true)) } else { hdr };
                         hdr.show(ui, |ui| {
                             for u in matched_urls {
-                                ui.label(RichText::new(u).font(FontId::monospace(10.0)).color(TEXT_MUTED));
+                                ui.label(RichText::new(u).font(FontId::monospace(10.0)).color(pal.muted));
                             }
                         });
                     }
                 }
-                if !cur.local.ioc_strings.external_ips.is_empty() {
-                    let matched_ips: Vec<&String> = cur
-                        .local
+                if !local.ioc_strings.external_ips.is_empty() {
+                    let matched_ips: Vec<&String> = local
                         .ioc_strings
                         .external_ips
                         .iter()
@@ -4264,16 +4306,16 @@ impl CyberScannerApp {
                         let hdr = if !loc_q.is_empty() { hdr.open(Some(true)) } else { hdr };
                         hdr.show(ui, |ui| {
                             for ip in matched_ips {
-                                ui.label(RichText::new(ip).font(FontId::monospace(10.0)).color(TEXT_MUTED));
+                                ui.label(RichText::new(ip).font(FontId::monospace(10.0)).color(pal.muted));
                             }
                         });
                     }
                 }
-                if cur.local.ioc_strings.suspicious_string_hits.is_empty()
-                    && cur.local.ioc_strings.external_urls.is_empty()
-                    && cur.local.ioc_strings.external_ips.is_empty()
+                if local.ioc_strings.suspicious_string_hits.is_empty()
+                    && local.ioc_strings.external_urls.is_empty()
+                    && local.ioc_strings.external_ips.is_empty()
                 {
-                    ui.label(RichText::new("No suspicious URLs, IPs, or command strings found.").color(TEXT_MUTED));
+                    ui.label(RichText::new("No suspicious URLs, IPs, or command strings found.").color(pal.muted));
                 }
             });
         });
@@ -4298,7 +4340,7 @@ impl CyberScannerApp {
                         ui.label(
                             RichText::new("DRAG & DROP ANY FILE OR FOLDER HERE TO RUN ALL SELECTED SCANNERS")
                                 .font(FontId::monospace(12.0))
-                                .color(TEXT_BRIGHT),
+                                .color(styles::current(ui).text),
                         );
                         ui.add_space(6.0);
                         ui.label(
@@ -4328,7 +4370,7 @@ impl CyberScannerApp {
                                     .color(NEON_CYAN)
                                     .strong(),
                             )
-                            .fill(BG_PANEL_ALT)
+                            .fill(styles::current(ui).card_alt)
                             .stroke(Stroke::new(1.2_f32, NEON_CYAN));
                             if ui.add_sized([165.0, 38.0], fld_btn).clicked() {
                                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
@@ -4342,7 +4384,7 @@ impl CyberScannerApp {
                                     .color(NEON_PURPLE)
                                     .strong(),
                             )
-                            .fill(BG_PANEL_ALT)
+                            .fill(styles::current(ui).card_alt)
                             .stroke(Stroke::new(1.2_f32, NEON_PURPLE));
                             if ui.add_sized([160.0, 38.0], cfg_btn).clicked() {
                                 self.page = SidebarPage::ApiConfig;
@@ -4381,7 +4423,7 @@ impl CyberScannerApp {
                         let c = rect.center();
                         let r = 28.0_f32;
                         p.circle_stroke(c, r, Stroke::new(2.0_f32, BORDER_DIM));
-                        p.circle_stroke(c, r * 0.58, Stroke::new(1.0_f32, GRID_LINE));
+                        p.circle_stroke(c, r * 0.58, Stroke::new(1.0_f32, styles::current(ui).border));
                         let angle = elapsed * 3.2;
                         draw_arc(p, c, r, angle, 1.8, Stroke::new(3.5_f32, NEON_CYAN));
                         draw_arc(p, c, r * 0.65, -angle * 1.4, 1.3, Stroke::new(2.0_f32, NEON_PURPLE));
@@ -4534,22 +4576,22 @@ impl CyberScannerApp {
                         }
                         for (q, a) in &self.chat_history {
                             Frame::new()
-                                .fill(Color32::from_rgb(16, 30, 52))
-                                .stroke(Stroke::new(1.0_f32, NEON_CYAN))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::same(10))
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new("YOU").font(FontId::monospace(10.5)).color(NEON_CYAN).strong());
-                                    ui.label(RichText::new(q).size(13.0));
-                                });
+                                        .fill(styles::current(ui).card_alt)
+                                        .stroke(Stroke::new(1.0_f32, styles::current(ui).accent))
+                                        .corner_radius(CornerRadius::same(styles::current(ui).control_radius))
+                                        .inner_margin(Margin::same(10))
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new("YOU").font(FontId::monospace(10.5)).color(styles::current(ui).accent).strong());
+                                            ui.label(RichText::new(q).size(13.0));
+                                        });
                             ui.add_space(4.0);
                             Frame::new()
-                                .fill(BG_PANEL)
-                                .stroke(Stroke::new(1.0_f32, NEON_PURPLE))
-                                .corner_radius(CornerRadius::same(6))
+                                .fill(styles::current(ui).card)
+                                .stroke(Stroke::new(1.0_f32, styles::current(ui).purple))
+                                .corner_radius(CornerRadius::same(styles::current(ui).control_radius))
                                 .inner_margin(Margin::same(10))
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new("AI ANALYST").font(FontId::monospace(10.5)).color(NEON_PURPLE).strong());
+                                    ui.label(RichText::new("AI ANALYST").font(FontId::monospace(10.5)).color(styles::current(ui).purple).strong());
                                     ui.label(RichText::new(a).size(13.0));
                                 });
                             ui.add_space(10.0);
@@ -4714,14 +4756,15 @@ impl CyberScannerApp {
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     neon_badge(ui, "● ENCRYPTED (config.enc)", NEON_GREEN);
-                    let theme_col = theme_accent(&self.cfg.ui.accent_theme);
+                    let pal = styles::current(ui);
+                    let theme_col = pal.accent;
                     let exp_btn = egui::Button::new(
                         RichText::new("  ⬆ EXPORT SETTINGS  ")
                             .font(FontId::monospace(11.5))
                             .color(theme_col)
                             .strong(),
                     )
-                    .fill(BG_PANEL_ALT)
+                    .fill(pal.card_alt)
                     .stroke(Stroke::new(1.0_f32, theme_col));
                     if ui
                         .add(exp_btn)
@@ -4734,11 +4777,11 @@ impl CyberScannerApp {
                     let imp_btn = egui::Button::new(
                         RichText::new("  ⬇ IMPORT SETTINGS  ")
                             .font(FontId::monospace(11.5))
-                            .color(NEON_PURPLE)
+                            .color(pal.purple)
                             .strong(),
                     )
-                    .fill(BG_PANEL_ALT)
-                    .stroke(Stroke::new(1.0_f32, NEON_PURPLE));
+                    .fill(pal.card_alt)
+                    .stroke(Stroke::new(1.0_f32, pal.purple));
                     if ui
                         .add(imp_btn)
                         .on_hover_text("Import settings & API keys from an encrypted .cotbackup (or legacy .vtbackup / .toml) file.")
@@ -4751,10 +4794,10 @@ impl CyberScannerApp {
                         let save_btn = egui::Button::new(
                             RichText::new("  ✔ SAVE ALL SETTINGS  ")
                                 .font(FontId::monospace(12.0))
-                                .color(BG_VOID)
+                                .color(if pal.is_light { Color32::WHITE } else { BG_VOID })
                                 .strong(),
                         )
-                        .fill(NEON_GREEN);
+                        .fill(pal.good);
                         if ui
                             .add_sized([210.0, 32.0], save_btn)
                             .on_hover_text("Encrypt & save all Scanner API keys, AI provider settings, and preferences to config.enc.")
@@ -4805,16 +4848,17 @@ impl CyberScannerApp {
                 } else {
                     provider.display_name().to_string()
                 };
+                let pal = styles::current(ui);
                 let mut name_resp = ui.add(
                     egui::Label::new(
                         RichText::new(title_str)
                             .font(FontId::monospace(12.0))
                             .color(if portal_url.is_some() {
-                                if prof.enabled { theme_col } else { TEXT_BRIGHT }
+                                if prof.enabled { theme_col } else { pal.text }
                             } else if prof.enabled {
-                                Color32::WHITE
+                                pal.text_strong
                             } else {
-                                TEXT_MUTED
+                                pal.muted
                             })
                             .strong(),
                     )
@@ -4912,21 +4956,47 @@ impl CyberScannerApp {
     fn ui_display_settings(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let mut live_changed = false;
         let mut pref_changed = false;
-        let active_accent = theme_accent(&self.cfg.ui.accent_theme);
+        let pal = styles::current(ui);
+        let active_accent = pal.accent;
+        let active_style = styles::UiStyle::from_id(&self.cfg.ui.accent_theme);
 
         ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-            section_heading(ui, "UI DISPLAY, DPI SCALING, THEME & APP SETTINGS", active_accent);
+            section_heading(ui, "UI DISPLAY, DPI SCALING, STYLES & APP SETTINGS", active_accent);
             ui.add_space(4.0);
 
+            // Full-width visual UI Style Gallery (4 Dark + 1 Light)
+            cyber_card(ui, active_accent, |ui| {
+                section_heading(ui, "UI STYLES (4 DARK + 1 LIGHT)", active_accent);
+                ui.label(
+                    RichText::new("Each style changes the entire layout chrome, card architecture, typography, background pattern, and palette.")
+                        .small()
+                        .color(pal.muted),
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    for style in styles::UiStyle::ALL {
+                        let is_sel = active_style == style;
+                        let resp = styles::style_picker_card(ui, style, is_sel)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(style.description());
+                        if resp.clicked() {
+                            self.cfg.ui.accent_theme = style.id().to_string();
+                            live_changed = true;
+                        }
+                    }
+                });
+            });
+            ui.add_space(10.0);
+
             ui.columns(2, |cols| {
-                // LEFT CARD: Display, DPI, Font Size, Cyber Accent Theme
+                // LEFT CARD: Display, DPI, Font Size
                 cyber_card(&mut cols[0], active_accent, |ui| {
                     section_heading(ui, "DISPLAY, DPI & FONT SCALING", active_accent);
 
                     ui.label(
                         RichText::new(format!("DPI / UI Zoom Scale:  {:.0}%", self.cfg.ui.ui_scale * 100.0))
                             .font(FontId::monospace(12.0))
-                            .color(Color32::WHITE)
+                            .color(pal.text_strong)
                             .strong(),
                     );
                     if ui
@@ -4940,7 +5010,7 @@ impl CyberScannerApp {
                         live_changed = true;
                     }
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Presets:").font(FontId::monospace(10.5)).color(TEXT_MUTED));
+                        ui.label(RichText::new("Presets:").font(FontId::monospace(10.5)).color(pal.muted));
                         for (lbl, val) in [("85%", 0.85_f32), ("100%", 1.0), ("115%", 1.15), ("125%", 1.25), ("150%", 1.50)] {
                             let sel = (self.cfg.ui.ui_scale - val).abs() < 0.01;
                             if ui.selectable_label(sel, RichText::new(lbl).font(FontId::monospace(11.0))).clicked() {
@@ -4957,7 +5027,7 @@ impl CyberScannerApp {
                     ui.label(
                         RichText::new(format!("Base Font Size:  {:.1} px", self.cfg.ui.font_size))
                             .font(FontId::monospace(12.0))
-                            .color(Color32::WHITE)
+                            .color(pal.text_strong)
                             .strong(),
                     );
                     if ui
@@ -4967,7 +5037,7 @@ impl CyberScannerApp {
                         live_changed = true;
                     }
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Presets:").font(FontId::monospace(10.5)).color(TEXT_MUTED));
+                        ui.label(RichText::new("Presets:").font(FontId::monospace(10.5)).color(pal.muted));
                         for (lbl, val) in [("Small (11)", 11.0_f32), ("Normal (13)", 13.0), ("Large (15)", 15.0), ("XL (17)", 17.0)] {
                             let sel = (self.cfg.ui.font_size - val).abs() < 0.1;
                             if ui.selectable_label(sel, RichText::new(lbl).font(FontId::monospace(11.0))).clicked() {
@@ -4976,50 +5046,13 @@ impl CyberScannerApp {
                             }
                         }
                     });
-
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(8.0);
-
-                    ui.label(RichText::new("UI Style").font(FontId::monospace(12.0)).color(Color32::WHITE).strong());
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for (id, label, swatch) in [
-                            (signal::STYLE_ID, "Signal", signal::ACCENT),
-                            ("cyber_cyan", "Cyber Cyan", NEON_CYAN),
-                            ("matrix_green", "Matrix Green", NEON_GREEN),
-                            ("synthwave_purple", "Synthwave Purple", NEON_PURPLE),
-                            ("crimson_redline", "Crimson Redline", NEON_RED),
-                            ("amber_terminal", "Amber Terminal", NEON_AMBER),
-                        ] {
-                            let is_sel = theme_accent(&self.cfg.ui.accent_theme) == swatch;
-                            let btn = egui::Button::new(
-                                RichText::new(format!("● {label}"))
-                                    .font(FontId::monospace(11.0))
-                                    .color(if is_sel { BG_VOID } else { swatch })
-                                    .strong(),
-                            )
-                            .fill(if is_sel { swatch } else { BG_PANEL_ALT })
-                            .stroke(Stroke::new(1.0_f32, swatch));
-                            let response = ui.add(btn);
-                            let response = if id == signal::STYLE_ID {
-                                response.on_hover_text("Slate and mint with a live scan workspace and per-scanner progress.")
-                            } else {
-                                response
-                            };
-                            if response.clicked() {
-                                self.cfg.ui.accent_theme = id.to_string();
-                                live_changed = true;
-                            }
-                        }
-                    });
                 });
 
                 // RIGHT CARD: Layout, Sidebar Width & App Behavior
-                cyber_card(&mut cols[1], NEON_PURPLE, |ui| {
-                    section_heading(ui, "LAYOUT & APP BEHAVIOR", NEON_PURPLE);
+                cyber_card(&mut cols[1], pal.purple, |ui| {
+                    section_heading(ui, "LAYOUT & APP BEHAVIOR", pal.purple);
 
-                    if ui.checkbox(&mut self.cfg.ui.show_cyber_grid, "Show holographic background grid").changed() {
+                    if ui.checkbox(&mut self.cfg.ui.show_cyber_grid, "Show background texture / grid").changed() {
                         live_changed = true;
                     }
                     ui.add_space(3.0);
@@ -5032,7 +5065,7 @@ impl CyberScannerApp {
                     }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Left Sidebar Width:").font(FontId::monospace(11.0)).color(TEXT_BRIGHT));
+                        ui.label(RichText::new("Left Sidebar Width:").font(FontId::monospace(11.0)).color(styles::current(ui).text));
                         if ui
                             .add(egui::Slider::new(&mut self.cfg.ui.sidebar_width, 190.0..=420.0).step_by(5.0).suffix(" px"))
                             .on_hover_text("You can also drag the right edge of the left sidebar directly!")
@@ -5065,7 +5098,7 @@ impl CyberScannerApp {
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("AI Request Timeout:").font(FontId::monospace(11.0)).color(TEXT_BRIGHT));
+                        ui.label(RichText::new("AI Request Timeout:").font(FontId::monospace(11.0)).color(styles::current(ui).text));
                         if ui.add(egui::DragValue::new(&mut self.cfg.ai.timeout_secs).range(20..=180).suffix(" sec")).changed() {
                             pref_changed = true;
                         }
@@ -5104,7 +5137,7 @@ impl CyberScannerApp {
                             .color(theme_col)
                             .strong(),
                     )
-                    .fill(BG_PANEL_ALT)
+                    .fill(styles::current(ui).card_alt)
                     .stroke(Stroke::new(1.0_f32, theme_col));
                     if ui
                         .add(exp_btn)
@@ -5119,7 +5152,7 @@ impl CyberScannerApp {
                             .color(NEON_PURPLE)
                             .strong(),
                     )
-                    .fill(BG_PANEL_ALT)
+                    .fill(styles::current(ui).card_alt)
                     .stroke(Stroke::new(1.0_f32, NEON_PURPLE));
                     if ui
                         .add(imp_btn)
@@ -5212,7 +5245,7 @@ impl CyberScannerApp {
             .max_width(430.0)
             .frame(
                 Frame::new()
-                    .fill(BG_PANEL)
+                    .fill(styles::palette_for(&self.cfg.ui.accent_theme).card)
                     .stroke(Stroke::new(1.5_f32, theme_col))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::same(16)),
@@ -5225,14 +5258,14 @@ impl CyberScannerApp {
                              You can safely move this .cotbackup file to another PC.",
                         )
                         .size(12.0)
-                        .color(TEXT_BRIGHT),
+                        .color(styles::current(ui).text),
                     );
                 } else if let BackupModalMode::Import(ref p) = mode {
                     let fname = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                     ui.label(
                         RichText::new(format!("Enter the passphrase to decrypt '{fname}':"))
                             .size(12.0)
-                            .color(TEXT_BRIGHT),
+                            .color(styles::current(ui).text),
                     );
                 }
 
@@ -5378,8 +5411,8 @@ impl CyberScannerApp {
                 cyber_card(ui, col, |ui| {
                     ui.horizontal(|ui| {
                         neon_badge(ui, &item.verdict, col);
-                        ui.label(RichText::new(format!("{}/100", item.risk_score)).font(FontId::monospace(11.5)).color(col).strong());
-                        ui.label(RichText::new(&item.file_name).font(FontId::monospace(12.5)).color(Color32::WHITE).strong());
+                        ui.label(RichText::new(format!("{}/100", item.risk_score)).font(FontId::monospace(11.5)).color(styles::adapt_semantic_color(col, styles::current(ui))).strong());
+                        ui.label(RichText::new(&item.file_name).font(FontId::monospace(12.5)).color(styles::current(ui).text_strong).strong());
                         ui.label(RichText::new(&item.scanners_label).font(FontId::monospace(10.5)).color(theme_col));
                         ui.label(RichText::new(&item.generated_at).font(FontId::monospace(10.5)).color(TEXT_MUTED));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -5535,51 +5568,69 @@ fn sidebar_nav_btn(
     accent: Color32,
     tooltip: &str,
 ) {
+    let pal = styles::current(ui);
     let is_active = *active == page;
-    let signal_style = ui.visuals().panel_fill == signal::BACKGROUND;
     let w = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
     let hovered = resp.hovered();
 
     let bg = if is_active {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), if signal_style { 36 } else { 26 })
+        Color32::from_rgba_unmultiplied(
+            accent.r(),
+            accent.g(),
+            accent.b(),
+            if pal.is_light { 34 } else { 32 },
+        )
     } else if hovered {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+        if pal.is_light {
+            Color32::from_rgba_unmultiplied(15, 25, 45, 12)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+        }
     } else {
         Color32::TRANSPARENT
     };
-    let border = if signal_style {
-        Stroke::NONE
-    } else if is_active {
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 170))
-    } else if hovered {
-        Stroke::new(1.0_f32, BORDER_DIM)
-    } else {
-        Stroke::NONE
+    let border = match pal.style {
+        styles::UiStyle::Signal | styles::UiStyle::Daylight => {
+            if is_active && pal.is_light {
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110))
+            } else {
+                Stroke::NONE
+            }
+        }
+        _ => {
+            if is_active {
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 170))
+            } else if hovered {
+                Stroke::new(1.0_f32, pal.border)
+            } else {
+                Stroke::NONE
+            }
+        }
     };
 
+    let cr = CornerRadius::same(pal.control_radius);
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(5), bg);
+    p.rect_filled(rect, cr, bg);
     if border != Stroke::NONE {
-        p.rect_stroke(rect, CornerRadius::same(5), border, StrokeKind::Inside);
+        p.rect_stroke(rect, cr, border, StrokeKind::Inside);
     }
-    if is_active && !signal_style {
+    if is_active && matches!(pal.style, styles::UiStyle::CyberHud | styles::UiStyle::Obsidian | styles::UiStyle::Terminal) {
         let bar = Rect::from_min_size(
             Pos2::new(rect.min.x + 2.0, rect.min.y + 6.0),
             Vec2::new(3.0, rect.height() - 12.0),
         );
-        p.rect_filled(bar, CornerRadius::same(2), accent);
+        p.rect_filled(bar, CornerRadius::same(pal.control_radius.min(2)), accent);
     }
 
     let fg = if is_active {
         accent
     } else if hovered {
-        Color32::WHITE
+        pal.text_strong
     } else {
-        TEXT_BRIGHT
+        pal.text
     };
 
-    // Fixed-column left-aligned icon + crisp left-aligned label
     p.text(
         Pos2::new(rect.min.x + 18.0, rect.center().y),
         egui::Align2::CENTER_CENTER,
@@ -5591,14 +5642,13 @@ fn sidebar_nav_btn(
         Pos2::new(rect.min.x + 34.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
-        if signal_style { FontId::proportional(13.0) } else { FontId::monospace(12.0) },
+        if pal.mono_ui { FontId::monospace(12.0) } else { FontId::proportional(13.0) },
         fg,
     );
 
-    // Sleek right-aligned count pill for AI Analyst & History
     if let Some(n) = count {
         let txt = n.to_string();
-        let pill_col = if is_active { accent } else { TEXT_MUTED };
+        let pill_col = if is_active { accent } else { pal.muted };
         let galley = p.layout_no_wrap(txt, FontId::monospace(10.0), pill_col);
         let pill_w = (galley.size().x + 12.0).max(22.0);
         let pill_h = 17.0_f32;
@@ -5608,12 +5658,12 @@ fn sidebar_nav_btn(
         );
         p.rect_filled(
             pill_rect,
-            CornerRadius::same(4),
+            CornerRadius::same(pal.control_radius.min(4)),
             Color32::from_rgba_unmultiplied(pill_col.r(), pill_col.g(), pill_col.b(), 28),
         );
         p.rect_stroke(
             pill_rect,
-            CornerRadius::same(4),
+            CornerRadius::same(pal.control_radius.min(4)),
             Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(pill_col.r(), pill_col.g(), pill_col.b(), 120)),
             StrokeKind::Inside,
         );
@@ -5646,45 +5696,53 @@ fn result_tab_btn(
     active: &mut ResultTab,
     target: ResultTab,
 ) {
+    let pal = styles::current(ui);
+    let eff = styles::adapt_semantic_color(accent, pal);
+    let active_ink = if pal.is_light { Color32::WHITE } else { BG_VOID };
     let btn = egui::Button::new(
         RichText::new(format!(" {label} "))
             .font(FontId::monospace(11.5))
-            .color(if is_active { BG_VOID } else { accent })
+            .color(if is_active { active_ink } else { eff })
             .strong(),
     )
-    .fill(if is_active { accent } else { BG_PANEL_ALT })
-    .stroke(Stroke::new(1.0_f32, if is_active { accent } else { BORDER_DIM }))
-    .corner_radius(CornerRadius::same(4));
+    .fill(if is_active { eff } else { pal.card_alt })
+    .stroke(Stroke::new(1.0_f32, if is_active { eff } else { pal.border }))
+    .corner_radius(CornerRadius::same(pal.control_radius));
     if ui.add(btn).on_hover_text(tooltip).clicked() {
         *active = target;
     }
 }
 
 fn scan_controls(ui: &mut egui::Ui, control: &ScanControl, active: &ActiveScanners, signal: bool) {
+    let pal = styles::current(ui);
+    let is_term = pal.style == styles::UiStyle::Terminal;
     ui.horizontal_wrapped(|ui| {
         let state = control.state();
         if state == ScanState::Cancelled {
             if !signal {
-                ui.label(RichText::new("Cancelling…").color(NEON_AMBER));
+                ui.label(RichText::new("Cancelling…").color(pal.warn));
             }
             return;
         }
         let paused = state == ScanState::Paused;
-        let pause_label = if paused { "Resume scan" } else { "Pause scan" };
-        let pause = if signal {
-            egui::Button::new(RichText::new(pause_label).strong().color(signal::ACCENT_INK))
-                .fill(signal::ACCENT)
-        } else {
-            egui::Button::new(pause_label)
+        let pause_label = match (paused, is_term) {
+            (true, true) => "[RESUME]",
+            (false, true) => "[PAUSE]",
+            (true, false) => "Resume scan",
+            (false, false) => "Pause scan",
         };
-        if ui.add(pause)
+        let pause = egui::Button::new(RichText::new(pause_label).strong().color(pal.accent_ink))
+            .fill(pal.accent);
+        if ui
+            .add(pause)
             .on_hover_text("Pause progress in CrackOrTrap. Work already started by a scanner may keep running.")
             .clicked()
         {
             control.toggle_pause();
         }
-        let danger = if signal { signal::DANGER } else { NEON_RED };
-        if ui.button(RichText::new("Cancel scan").color(danger))
+        let cancel_label = if is_term { "[CANCEL]" } else { "Cancel scan" };
+        if ui
+            .button(RichText::new(cancel_label).color(pal.danger))
             .on_hover_text("Stop this scan and any queued files. Submitted cloud scans may continue remotely.")
             .clicked()
         {
@@ -5692,19 +5750,16 @@ fn scan_controls(ui: &mut egui::Ui, control: &ScanControl, active: &ActiveScanne
             return;
         }
         if paused && !signal {
-            ui.label(RichText::new("Paused").color(NEON_AMBER));
+            ui.label(RichText::new("Paused").color(pal.warn));
         }
         for (target, skip) in active {
-            let label = if signal {
-                match target {
-                    ScanTarget::Provider(ScannerProvider::Capa) => "capa",
-                    ScanTarget::Provider(ScannerProvider::Floss) => "FLOSS",
-                    _ => target.label(),
-                }
-            } else {
-                target.label()
+            let label = match target {
+                ScanTarget::Provider(ScannerProvider::Capa) => "capa",
+                ScanTarget::Provider(ScannerProvider::Floss) => "FLOSS",
+                _ => target.label(),
             };
-            if ui.button(format!("Skip {label}"))
+            if ui
+                .button(format!("Skip {label}"))
                 .on_hover_text("Skip this scanner for the current file.")
                 .clicked()
             {
@@ -5714,20 +5769,8 @@ fn scan_controls(ui: &mut egui::Ui, control: &ScanControl, active: &ActiveScanne
     });
 }
 
-fn paint_cyber_grid(ui: &egui::Ui, signal: bool) {
-    let rect = ui.max_rect();
-    let p = ui.painter();
-    let (step, color) = if signal { (23.0, signal::GRID) } else { (40.0, GRID_LINE) };
-    let mut x = rect.min.x;
-    while x <= rect.max.x {
-        p.line_segment([Pos2::new(x, rect.min.y), Pos2::new(x, rect.max.y)], Stroke::new(0.6_f32, color));
-        x += step;
-    }
-    let mut y = rect.min.y;
-    while y <= rect.max.y {
-        p.line_segment([Pos2::new(rect.min.x, y), Pos2::new(rect.max.x, y)], Stroke::new(0.6_f32, color));
-        y += step;
-    }
+fn paint_cyber_grid(ui: &egui::Ui, _signal: bool) {
+    styles::paint_background(ui, styles::current(ui));
 }
 
 fn cyber_card(ui: &mut egui::Ui, accent: Color32, add_contents: impl FnOnce(&mut egui::Ui)) {
@@ -5740,109 +5783,110 @@ fn cyber_card_sized(
     min_height: Option<f32>,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) -> f32 {
-    // Subtract inner margins + stroke + small right gutter so cards NEVER overflow past the window edge!
-    let target_w = (ui.available_width() - 32.0).max(120.0);
-    let signal_style = ui.visuals().panel_fill == signal::BACKGROUND;
-    let border_col = if signal_style { signal::EDGE } else {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 165)
-    };
-    let mut natural_h = 0.0_f32;
-    Frame::new()
-        .fill(ui.visuals().faint_bg_color)
-        .stroke(Stroke::new(1.25_f32, border_col))
-        .corner_radius(CornerRadius::same(if signal_style { 10 } else { 6 }))
-        .inner_margin(Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.set_width(target_w);
-            ui.set_max_width(target_w);
-            // Set exact min_height BEFORE rendering content (zero extra item_spacing overshoot!)
-            if let Some(h) = min_height {
-                ui.set_min_height(h);
-            }
-            // Measure true natural content height inside an isolated scope so synced height stays exact
-            let scoped = ui.scope(|ui| {
-                ui.set_width(target_w);
-                ui.set_max_width(target_w);
-                add_contents(ui);
-            });
-            natural_h = scoped.response.rect.height();
-        });
-    natural_h
+    styles::render_card_sized(ui, accent, min_height, add_contents)
 }
 
 fn neon_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
+    let pal = styles::current(ui);
+    let col = styles::adapt_semantic_color(color, pal);
     let font_id = FontId::monospace(10.5);
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_string(), font_id, color);
+        .layout_no_wrap(text.to_string(), font_id, col);
     let pad = Vec2::new(14.0, 5.0);
     let desired = galley.size() + pad;
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let cr = CornerRadius::same(pal.control_radius.min(5));
     let p = ui.painter();
     p.rect_filled(
         rect,
-        CornerRadius::same(4),
-        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26),
+        cr,
+        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), if pal.is_light { 24 } else { 28 }),
     );
     p.rect_stroke(
         rect,
-        CornerRadius::same(4),
-        Stroke::new(1.0_f32, color),
+        cr,
+        Stroke::new(1.0_f32, col),
         StrokeKind::Inside,
     );
     let text_pos = Pos2::new(
         rect.min.x + pad.x * 0.5,
         rect.center().y - galley.size().y * 0.5,
     );
-    p.galley(text_pos, galley, color);
+    p.galley(text_pos, galley, col);
 }
 
 fn phase_pill(ui: &mut egui::Ui, text: &str, active: bool, done: bool) {
+    let pal = styles::current(ui);
     let col = if done {
-        NEON_GREEN
+        pal.good
     } else if active {
-        NEON_CYAN
+        pal.accent
     } else {
-        TEXT_MUTED
+        pal.muted
     };
     let prefix = if done { "✔ " } else if active { "▸ " } else { "○ " };
     neon_badge(ui, &format!("{prefix}{text}"), col);
 }
 
 fn section_heading(ui: &mut egui::Ui, title: &str, color: Color32) {
-    ui.label(RichText::new(format!("// {title}")).font(FontId::monospace(12.0)).color(color).strong());
+    let pal = styles::current(ui);
+    let col = styles::adapt_semantic_color(color, pal);
+    let formatted = match pal.style {
+        styles::UiStyle::Terminal => format!("[ {title} ]"),
+        styles::UiStyle::CyberHud => format!("// {title}"),
+        _ => title.to_string(),
+    };
+    let font = if pal.mono_ui {
+        FontId::monospace(12.0)
+    } else {
+        FontId::proportional(12.5)
+    };
+    ui.label(RichText::new(formatted).font(font).color(col).strong());
     ui.add_space(4.0);
 }
 
 fn kv_block(ui: &mut egui::Ui, title: &str, body: &str) {
-    ui.label(RichText::new(title.to_uppercase()).font(FontId::monospace(11.0)).color(NEON_CYAN).strong());
-    ui.label(RichText::new(body).size(12.8));
+    let pal = styles::current(ui);
+    ui.label(
+        RichText::new(title.to_uppercase())
+            .font(FontId::monospace(11.0))
+            .color(pal.accent)
+            .strong(),
+    );
+    ui.label(RichText::new(body).size(12.8).color(pal.text));
     ui.add_space(6.0);
 }
 
 fn mono_kv(ui: &mut egui::Ui, k: &str, v: &str) {
+    let pal = styles::current(ui);
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(format!("{k:<14}:")).font(FontId::monospace(11.0)).color(TEXT_MUTED));
-        ui.label(RichText::new(v).font(FontId::monospace(11.0)));
+        ui.label(
+            RichText::new(format!("{k:<14}:"))
+                .font(FontId::monospace(11.0))
+                .color(pal.muted),
+        );
+        ui.label(RichText::new(v).font(FontId::monospace(11.0)).color(pal.text_strong));
     });
 }
 
 fn av_row(ui: &mut egui::Ui, d: &DetectionEntry) {
+    let pal = styles::current(ui);
     let col = match d.bucket.as_str() {
-        "high_severity_malware" => NEON_RED,
-        "crack_hacktool_pua" => NEON_CYAN,
-        "packer_obfuscator" => NEON_PURPLE,
-        _ => NEON_AMBER,
+        "high_severity_malware" => pal.danger,
+        "crack_hacktool_pua" => pal.info,
+        "packer_obfuscator" => pal.purple,
+        _ => pal.warn,
     };
     ui.horizontal_wrapped(|ui| {
         ui.label(
             RichText::new(format!("{}{:<18}", if d.tier1 { "★ " } else { "  " }, d.engine))
                 .font(FontId::monospace(11.5))
-                .color(if d.tier1 { Color32::WHITE } else { TEXT_BRIGHT })
+                .color(if d.tier1 { pal.text_strong } else { pal.text })
                 .strong(),
         );
         neon_badge(ui, &d.bucket, col);
-        ui.label(RichText::new(&d.result).font(FontId::monospace(11.5)).color(TEXT_MUTED));
+        ui.label(RichText::new(&d.result).font(FontId::monospace(11.5)).color(pal.muted));
     });
 }
 
@@ -5855,30 +5899,37 @@ fn draw_cyber_gauge(
     size: f32,
     tooltip: &str,
 ) {
+    let pal = styles::current(ui);
+    let eff_accent = styles::adapt_semantic_color(accent, pal);
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     resp.on_hover_text(tooltip);
     let p = ui.painter();
     let c = rect.center();
     let r = size * 0.42;
 
-    p.circle_stroke(c, r, Stroke::new(7.0_f32, Color32::from_rgb(20, 34, 58)));
+    let track_col = if pal.is_light {
+        Color32::from_rgb(220, 227, 238)
+    } else {
+        Color32::from_rgb(20, 34, 58)
+    };
+    p.circle_stroke(c, r, Stroke::new(7.0_f32, track_col));
     let sweep = fraction.clamp(0.0, 1.0) * TAU;
     if sweep > 0.02 {
-        draw_arc(p, c, r, -TAU / 4.0, sweep, Stroke::new(7.0_f32, accent));
+        draw_arc(p, c, r, -TAU / 4.0, sweep, Stroke::new(7.0_f32, eff_accent));
     }
     p.text(
         Pos2::new(c.x, c.y - 6.0),
         egui::Align2::CENTER_CENTER,
         center_val,
         FontId::new(16.5, FontFamily::Monospace),
-        Color32::WHITE,
+        pal.text_strong,
     );
     p.text(
         Pos2::new(c.x, c.y + 13.0),
         egui::Align2::CENTER_CENTER,
         sub_label,
         FontId::new(8.5, FontFamily::Monospace),
-        TEXT_MUTED,
+        pal.muted,
     );
 }
 
@@ -5903,16 +5954,22 @@ fn draw_arc(
 }
 
 fn draw_intent_bar(ui: &mut egui::Ui, hi: usize, cr: usize, pk: usize, gn: usize) {
+    let pal = styles::current(ui);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 12.0), Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(18, 30, 50));
+    let track = if pal.is_light { pal.card_alt } else { Color32::from_rgb(18, 30, 50) };
+    p.rect_filled(rect, CornerRadius::same(pal.control_radius.min(4)), track);
     let total = hi + cr + pk + gn;
     if total == 0 {
-        p.rect_filled(rect, CornerRadius::same(4), Color32::from_rgba_unmultiplied(5, 255, 161, 80));
+        p.rect_filled(
+            rect,
+            CornerRadius::same(pal.control_radius.min(4)),
+            Color32::from_rgba_unmultiplied(pal.good.r(), pal.good.g(), pal.good.b(), 95),
+        );
         return;
     }
     let mut x = rect.min.x;
-    for (count, col) in [(hi, NEON_RED), (cr, NEON_CYAN), (pk, NEON_PURPLE), (gn, NEON_AMBER)] {
+    for (count, col) in [(hi, pal.danger), (cr, pal.info), (pk, pal.purple), (gn, pal.warn)] {
         if count > 0 {
             let w = rect.width() * (count as f32 / total as f32);
             p.rect_filled(
