@@ -5,6 +5,8 @@ A fast, standalone, native **Windows Rust** desktop security triage & multi-scan
 Designed to separate **real non-crack malware** (infostealers, RATs, C2, persistence, Defender tampering, crypto clippers) from **expected crack/patcher/packer false positives** by combining **12 parallel cloud & offline security engines**, **5,091 native Rust YARA-X rules**, and a switchable **AI Forensic Analyst**.
 
 > **100% Read-Only:** Scanned files are **never executed** locally. All child processes run silently with `CREATE_NO_WINDOW`.
+>
+> **Note on False Positives & Self-Scanning:** Real antivirus engines (VirusTotal `0/64`, Windows Defender) report `CrackOrTrap.exe` as clean, but static heuristic scanners (such as FileScan.io) or scanning `CrackOrTrap.exe` *inside itself* can trigger false positives due to normal Rust GUI/crypto libraries and CrackOrTrap's own embedded detection strings. CrackOrTrap intentionally does **not** whitelist itself. [Read the full explanation →](#false-positive--self-scan-disclaimer)
 
 ---
 
@@ -115,6 +117,51 @@ cargo test --release
 - **Local Config Encryption:** Stored in `config.enc` via Windows DPAPI (`CryptProtectData` with `CRYPTPROTECT_UI_FORBIDDEN`), tied to your Windows user account.
 - **Portable Backup Encryption:** `.cotbackup` files use random 128-bit salts & nonces (`BCryptGenRandom`), `200,000`-iteration PBKDF2-HMAC-SHA256 key derivation, and Encrypt-then-MAC (`HMAC-SHA256`) with constant-time verification.
 - **Offline / Hash-Only Modes:** Use the **`OFFLINE`** sidebar preset or check **`Hash-Only (No Upload)`** whenever scanning private or sensitive files.
+
+---
+
+## False-Positive & Self-Scan Disclaimer
+
+### Quick Summary
+If you scan `CrackOrTrap.exe` with an online heuristic sandbox or drop `CrackOrTrap.exe` into CrackOrTrap itself, you may see alarming warnings — even though standard antivirus engines (such as VirusTotal and Windows Defender) report it clean (`0` detections). This happens for two benign reasons:
+
+1. **Standard Rust libraries look suspicious to static heuristics:** The GUI (`eframe`/`winit`), clipboard (`arboard`), TLS/DPAPI (`reqwest`/`rustls`/Windows DPAPI), and YARA-X (`wasmtime`) crates import normal Windows APIs (like keyboard state, clipboard, crypto, and memory protection) that automated heuristic scanners such as **FileScan.io** routinely misclassify as `keylogger`, `crypto`, or `anti-debug` on unsigned binaries.
+2. **Scanning a malware scanner matches its own detection rules:** `CrackOrTrap.exe` contains the exact malware keywords, regexes, and AI analysis instructions it searches for in other files. When scanned against itself, its own static string scanner and YARA rules match those passive strings and confuse the AI analyst.
+3. **No self-whitelisting by design:** CrackOrTrap deliberately does **not** whitelist its own executable or hash — every binary is analyzed under the exact same rules. You are encouraged to audit the source code and compile your own binary with `build.cmd`.
+
+<details>
+<summary><strong>Detailed Technical Breakdown (Click to Expand)</strong></summary>
+
+#### 1. Why external heuristic scanners (e.g., FileScan.io) may flag `CrackOrTrap.exe`
+Traditional signature-based AV engines (VirusTotal, Microsoft Defender, MalwareBazaar, ThreatFox, AlienVault OTX) do not flag `CrackOrTrap.exe`. However, static PE-import scorers like FileScan.io evaluate Windows API imports without executing the app and can flag standard libraries used by CrackOrTrap:
+
+| Imported Windows API(s) | Library / Component | Why CrackOrTrap uses it | Common Heuristic False Positive |
+|---|---|---|---|
+| `GetAsyncKeyState`, `GetKeyState`, `GetKeyboardState`, `GetForegroundWindow`, `GetDC` | `eframe` / `egui` / `winit` | Standard desktop GUI keyboard input, focus handling, and rendering | Tagged as `keylogger` / surveillance |
+| `OpenClipboard`, `GetClipboardData`, `SetClipboardData` | `egui` / `arboard` | Copy/paste in text fields and "Copy Report / Hash" buttons | Tagged as clipboard hijacking |
+| `CryptProtectData`, `CryptUnprotectData` (`crypt32.dll`), `bcrypt.dll` | `src/config.rs`, `reqwest` / `rustls` | Encrypting/decrypting your own local `config.enc` API keys via Windows DPAPI and HTTPS/TLS connections | Tagged as credential/vault theft |
+| `VirtualProtect` | `yara-x` (`wasmtime` runtime) | Executing compiled YARA-X rules safely in memory | Tagged as evasion / code injection |
+| `WSAStartup`, `connect`, `send`, `recv` (`ws2_32.dll`) | `reqwest` / `tokio` | Querying configured cloud scanner and AI APIs | Tagged as C2 / network activity |
+
+Because indie open-source builds are not signed with a commercial Authenticode code-signing certificate, newly built executables also lack publisher reputation, which amplifies static heuristic scores.
+
+#### 2. Why scanning `CrackOrTrap.exe` inside CrackOrTrap produces a high-risk AI verdict
+When you scan `CrackOrTrap.exe` with CrackOrTrap itself, the binary triggers its own detectors:
+
+- **Embedded detection strings & regexes:** `src/static_analyzer.rs` and `src/ai_analyst.rs` store indicator patterns and prompt descriptions (such as `Add-MpPreference`, `Login Data`, `Local State`, `powershell -enc`, `-w hidden`, `downloadstring`, `SteamEmu`, and packer/stealer names) as read-only data so CrackOrTrap knows what to detect in *other* files.
+- **YARA-X self-matching:** Scanning the compiled `.exe` against `rules/threat_and_crack.yar` matches those exact passive strings inside the binary's `.rdata` section.
+- **AI synthesis without self-awareness:** The AI analyst receives those matched strings alongside the library imports above (`CryptUnprotectData`, `GetAsyncKeyState`), sees `0` AV detections on a freshly compiled unsigned file, and concludes it is looking at a newly compiled "FUD" infostealer — even mistaking CrackOrTrap's own OpenAI/Anthropic/Gemini API URLs for decoys.
+
+#### 3. Why we don't hide or whitelist `CrackOrTrap.exe`
+- **No self-whitelist:** Hardcoding an exception like *"if target == CrackOrTrap.exe, report CLEAN"* would undermine trust and transparency in a security tool.
+- **No string obfuscation:** Encrypting or packing the app's strings to dodge static matches would look *more* suspicious and legitimately trigger real antivirus engines.
+
+#### 4. How to verify `CrackOrTrap.exe` yourself
+1. **Audit the source:** All local static analysis, API calls, and encryption logic live in plain Rust under `src/` (`src/static_analyzer.rs`, `src/scanner.rs`, `src/config.rs`, `src/ai_analyst.rs`).
+2. **Build from source:** Run `build.cmd` (or `cargo build --release`) locally to produce a binary directly from the audited source code.
+3. **Check with multiple engines:** Verify the binary's SHA-256 on VirusTotal and scan locally with Windows Defender (`MpCmdRun.exe`).
+
+</details>
 
 ---
 

@@ -484,7 +484,7 @@ pub struct UiSettings {
     /// Base body font size in points (10.0 to 18.0; 13.0 = default)
     #[serde(default = "default_font_size")]
     pub font_size: f32,
-    /// Primary Cyber HUD accent theme: "cyan", "matrix", "purple", "crimson", "amber"
+    /// Selected visual style, including the Signal layout and classic HUD accent variants.
     #[serde(default = "default_accent_theme")]
     pub accent_theme: String,
     /// Show holographic background grid lines

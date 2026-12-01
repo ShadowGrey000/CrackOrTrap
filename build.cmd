@@ -30,7 +30,7 @@ if errorlevel 1 (
 )
 
 if /i "%~1"=="--with-tools" (
-    powershell.exe -NoProfile -File "%CD%\scripts\download_tools.ps1"
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%CD%\scripts\download_tools.ps1"
     if errorlevel 1 (
         echo ERROR: CrackOrTrap.exe was built, but offline tool setup failed. 1>&2
         goto :failed

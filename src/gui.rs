@@ -6,10 +6,10 @@ use crate::config::{
     AiProvider, AppConfig, AppPaths, ScannerProvider,
 };
 use crate::reporter::{generate_markdown_report, save_reports};
-use crate::scan_control::{ScanControl, ScanState, ScanTarget};
+use crate::scan_control::{ScanControl, ScanOutcome, ScanState, ScanTarget};
 use crate::scanner::{
     collect_multi_scan_intelligence, find_bundled_tool, run_one_scanner, DetectionEntry,
-    MultiScanBundle, ScannerRunResult,
+    MultiScanBundle, ScannerRunResult, SingleScanTimeout,
 };
 use crate::static_analyzer::{run_local_static_analysis_controlled, LocalStaticReport};
 use chrono::Local;
@@ -24,6 +24,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+mod signal;
+
+type ActiveScanners = [(ScanTarget, tokio::sync::watch::Sender<bool>)];
 
 // ── Cyber-SOC Neon Palette ────────────────────────────────────────────────────
 const BG_VOID: Color32 = Color32::from_rgb(5, 8, 15);
@@ -48,6 +52,39 @@ pub enum SidebarPage {
     ApiConfig,
     UiSettings,
     History,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SingleScanLimitChoice {
+    Unlimited,
+    Minutes(u64),
+    Custom,
+}
+
+impl SingleScanLimitChoice {
+    fn label(self) -> String {
+        match self {
+            Self::Unlimited => "∞ Unlimited".to_string(),
+            Self::Minutes(m) => format!("{m} min"),
+            Self::Custom => "Custom".to_string(),
+        }
+    }
+
+    fn resolve(self, custom_secs: u64) -> SingleScanTimeout {
+        match self {
+            Self::Unlimited => SingleScanTimeout::Unlimited,
+            Self::Minutes(m) => SingleScanTimeout::Seconds(m * 60),
+            Self::Custom => SingleScanTimeout::Seconds(custom_secs.max(10)),
+        }
+    }
+
+    fn summary(self, custom_secs: u64) -> String {
+        match self {
+            Self::Unlimited => "Unlimited".to_string(),
+            Self::Minutes(m) => format!("{m} min"),
+            Self::Custom => format!("{}s", custom_secs.max(10)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,7 +118,7 @@ async fn scan_local(
     tokio::task::spawn_blocking(move || {
         let scanner = enabled.then(|| control.register(ScanTarget::LocalStatic));
         let runtime = tokio::runtime::Handle::current();
-        run_local_static_analysis_controlled(&filepath, &rules_dir, enabled, || {
+        let result = run_local_static_analysis_controlled(&filepath, &rules_dir, enabled, || {
             let running = match control.state() {
                 ScanState::Running => true,
                 ScanState::Paused => runtime.block_on(control.ready()),
@@ -89,7 +126,16 @@ async fn scan_local(
             };
             anyhow::ensure!(running, "Scan cancelled");
             Ok(scanner.as_ref().is_some_and(|scanner| !scanner.skip_requested()))
-        })
+        });
+        if enabled && control.state() != ScanState::Cancelled {
+            let outcome = match &result {
+                Ok((_, true)) => ScanOutcome::Complete,
+                Ok((_, false)) => ScanOutcome::Skipped,
+                Err(_) => ScanOutcome::Failed,
+            };
+            control.record_outcome(ScanTarget::LocalStatic, outcome);
+        }
+        result
     })
     .await?
 }
@@ -169,10 +215,13 @@ pub struct CyberScannerApp {
 
     scanning: bool,
     single_scanning: Option<(usize, String)>,
+    single_scan_limit: SingleScanLimitChoice,
+    single_scan_custom_secs: u64,
     scan_phase: u8,
     scan_status: String,
     scan_started_at: Option<Instant>,
     target_path_label: String,
+    signal_scan: signal::ScanDetails,
     live_logs: Vec<String>,
     last_error: Option<String>,
     toast: Option<(String, Color32, Instant)>,
@@ -246,6 +295,7 @@ pub fn launch_gui(
 
 fn theme_accent(name: &str) -> Color32 {
     match name {
+        signal::STYLE_ID => signal::ACCENT,
         "matrix_green" | "matrix" => NEON_GREEN,
         "synthwave_purple" | "purple" => NEON_PURPLE,
         "crimson_redline" | "crimson" => NEON_RED,
@@ -256,6 +306,7 @@ fn theme_accent(name: &str) -> Color32 {
 
 fn apply_cyber_theme(ctx: &egui::Context, ui_cfg: &crate::config::UiSettings) {
     let accent = theme_accent(&ui_cfg.accent_theme);
+    let signal = ui_cfg.accent_theme == signal::STYLE_ID;
     ctx.set_zoom_factor(ui_cfg.ui_scale.clamp(0.75, 1.75));
 
     let mut visuals = egui::Visuals::dark();
@@ -287,15 +338,19 @@ fn apply_cyber_theme(ctx: &egui::Context, ui_cfg: &crate::config::UiSettings) {
     visuals.widgets.active.corner_radius = CornerRadius::same(4);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
 
+    if signal {
+        signal::style_visuals(&mut visuals);
+    }
     ctx.set_visuals(visuals);
 
     let base_fs = ui_cfg.font_size.clamp(10.0, 18.0);
     let mut style = (*ctx.style()).clone();
     style.text_styles.insert(egui::TextStyle::Body, FontId::proportional(base_fs));
-    style.text_styles.insert(egui::TextStyle::Button, FontId::monospace((base_fs - 1.0).max(9.5)));
+    let ui_font = if signal { FontFamily::Proportional } else { FontFamily::Monospace };
+    style.text_styles.insert(egui::TextStyle::Button, FontId::new((base_fs - 1.0).max(9.5), ui_font.clone()));
     style.text_styles.insert(egui::TextStyle::Monospace, FontId::monospace((base_fs - 1.0).max(9.5)));
     style.text_styles.insert(egui::TextStyle::Small, FontId::proportional((base_fs - 2.0).max(9.0)));
-    style.text_styles.insert(egui::TextStyle::Heading, FontId::monospace(base_fs + 4.0));
+    style.text_styles.insert(egui::TextStyle::Heading, FontId::new(base_fs + 4.0, ui_font));
     style.spacing.item_spacing = if ui_cfg.compact_mode {
         Vec2::new(6.0, 5.0)
     } else {
@@ -340,10 +395,13 @@ impl CyberScannerApp {
             opt_deep: deep,
             scanning: false,
             single_scanning: None,
+            single_scan_limit: SingleScanLimitChoice::Unlimited,
+            single_scan_custom_secs: 600,
             scan_phase: 0,
             scan_status: String::new(),
             scan_started_at: None,
             target_path_label: String::new(),
+            signal_scan: signal::ScanDetails::default(),
             live_logs: Vec::new(),
             last_error: None,
             toast: None,
@@ -399,6 +457,7 @@ impl CyberScannerApp {
         self.scan_phase = 1;
         self.scan_started_at = Some(Instant::now());
         self.target_path_label = filepath.display().to_string();
+        self.signal_scan = signal::ScanDetails::new(&filepath, &self.cfg, !self.opt_no_upload);
         self.scan_status = "Initializing native static, PE & YARA-X engine...".into();
         self.last_error = None;
         self.live_logs.clear();
@@ -617,8 +676,10 @@ impl CyberScannerApp {
         };
 
         let short = provider.short_label().to_string();
-        self.single_scanning = Some((idx, format!("Scanning with {short} only...")));
-        self.set_toast(format!("Scanning ONLY with {short}..."), NEON_CYAN);
+        let timeout_choice = self.single_scan_limit.resolve(self.single_scan_custom_secs);
+        let timeout_summary = self.single_scan_limit.summary(self.single_scan_custom_secs);
+        self.single_scanning = Some((idx, format!("Scanning with {short} only ({timeout_summary})...")));
+        self.set_toast(format!("Scanning ONLY with {short} ({timeout_summary})..."), NEON_CYAN);
 
         let tx = self.tx.clone();
         let cfg = self.cfg.clone();
@@ -640,6 +701,7 @@ impl CyberScannerApp {
                 true,
                 allow_upload,
                 deep,
+                Some(timeout_choice),
                 Arc::new(move |msg: String| {
                     let _ = tx_cb.send(GuiEvent::SingleStatus(msg));
                 }),
@@ -1229,6 +1291,9 @@ impl eframe::App for CyberScannerApp {
         }
 
         let theme_col = theme_accent(&self.cfg.ui.accent_theme);
+        let signal = self.cfg.ui.accent_theme == signal::STYLE_ID;
+        let sidebar_fill = if signal { signal::SIDEBAR } else { BG_SIDEBAR };
+        let sidebar_edge = if signal { signal::EDGE } else { BORDER_DIM };
 
         // ── LEFT SIDEBAR NAVIGATION & QUICK SCANNER TOGGLES (RESIZABLE!) ─────
         let side_resp = egui::SidePanel::left("cyber_sidebar")
@@ -1237,27 +1302,30 @@ impl eframe::App for CyberScannerApp {
             .width_range(190.0..=420.0)
             .frame(
                 Frame::new()
-                    .fill(BG_SIDEBAR)
+                    .fill(sidebar_fill)
                     .inner_margin(Margin::same(12))
-                    .stroke(Stroke::new(1.0_f32, BORDER_DIM)),
+                    .stroke(Stroke::new(1.0_f32, sidebar_edge)),
             )
             .show(ctx, |ui| {
                 ScrollArea::vertical()
                     .id_salt("cyber_sidebar_main_scroll")
                     .auto_shrink([false; 2])
                     .show(ui, |ui| {
-                        // Brand block
-                        ui.label(
-                            RichText::new("◈ CrackOrTrap")
-                                .font(FontId::new(15.5, FontFamily::Monospace))
-                                .color(theme_col)
-                                .strong(),
-                        );
-                        ui.label(
-                            RichText::new(format!("MALWARE vs CRACK HUD v{}", env!("CARGO_PKG_VERSION")))
-                                .font(FontId::monospace(10.0))
-                                .color(TEXT_MUTED),
-                        );
+                        if signal {
+                            signal::sidebar_brand(ui);
+                        } else {
+                            ui.label(
+                                RichText::new("◈ CrackOrTrap")
+                                    .font(FontId::new(15.5, FontFamily::Monospace))
+                                    .color(theme_col)
+                                    .strong(),
+                            );
+                            ui.label(
+                                RichText::new(format!("MALWARE vs CRACK HUD v{}", env!("CARGO_PKG_VERSION")))
+                                    .font(FontId::monospace(10.0))
+                                    .color(TEXT_MUTED),
+                            );
+                        }
                         ui.add_space(10.0);
 
                         // Primary Scan File + Scan Folder Buttons
@@ -1596,6 +1664,7 @@ impl eframe::App for CyberScannerApp {
         // Take one snapshot for the skip buttons and the live status in both panels.
         let active_scanners = self.scan_control.as_ref()
             .map(ScanControl::active_scanners).unwrap_or_default();
+        let show_signal_scan = signal && self.scanning && self.page == SidebarPage::Dashboard;
         let parallel_status = if self.scan_phase == 2 {
             if active_scanners.is_empty() {
                 "Waiting for scanner results…".into()
@@ -1611,42 +1680,13 @@ impl eframe::App for CyberScannerApp {
         egui::TopBottomPanel::bottom("cyber_status")
             .frame(
                 Frame::new()
-                    .fill(BG_SIDEBAR)
+                    .fill(sidebar_fill)
                     .inner_margin(Margin::symmetric(14, 6))
-                    .stroke(Stroke::new(1.0_f32, BORDER_DIM)),
+                    .stroke(Stroke::new(1.0_f32, sidebar_edge)),
             )
             .show(ctx, |ui| {
-                if let Some(control) = &self.scan_control {
-                    ui.horizontal_wrapped(|ui| {
-                        let state = control.state();
-                        if state == ScanState::Cancelled {
-                            ui.label(RichText::new("Cancelling…").color(NEON_AMBER));
-                            return;
-                        }
-                        let paused = state == ScanState::Paused;
-                        if ui.button(if paused { "Resume scan" } else { "Pause scan" })
-                            .on_hover_text("Pause progress in CrackOrTrap. Work already started by a scanner may keep running.")
-                            .clicked()
-                        {
-                            control.toggle_pause();
-                        }
-                        if ui.button(RichText::new("Cancel scan").color(NEON_RED))
-                            .on_hover_text("Stop this scan and any queued files. Submitted cloud scans may continue remotely.")
-                            .clicked()
-                        {
-                            control.cancel();
-                            return;
-                        }
-                        if paused {
-                            ui.label(RichText::new("Paused").color(NEON_AMBER));
-                        }
-                        for (target, skip) in &active_scanners {
-                            let label = format!("Skip {}", target.label());
-                            if ui.button(label).on_hover_text("Skip this scanner for the current file.").clicked() {
-                                skip.send_replace(true);
-                            }
-                        }
-                    });
+                if let Some(control) = self.scan_control.as_ref().filter(|_| !show_signal_scan) {
+                    scan_controls(ui, control, &active_scanners, signal);
                 }
                 ui.horizontal(|ui| {
                     if let Some((ref msg, col, _)) = self.toast {
@@ -1657,11 +1697,13 @@ impl eframe::App for CyberScannerApp {
                                 .strong(),
                         );
                     } else if self.scanning {
-                        ui.label(
-                            RichText::new(format!("▸ SCANNING :: {parallel_status}"))
-                                .font(FontId::monospace(11.5))
-                                .color(NEON_CYAN),
-                        );
+                        if !show_signal_scan {
+                            ui.label(
+                                RichText::new(format!("▸ SCANNING :: {parallel_status}"))
+                                    .font(FontId::monospace(11.5))
+                                    .color(NEON_CYAN),
+                            );
+                        }
                     } else if self.batch_running {
                         ui.label(
                             RichText::new(format!("▸ FOLDER AUDIT :: {}", self.batch_status))
@@ -1691,15 +1733,18 @@ impl eframe::App for CyberScannerApp {
 
         // ── MAIN CENTRAL WORKSPACE ────────────────────────────────────────────
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG_VOID).inner_margin(Margin::same(
+            .frame(Frame::new().fill(ctx.style().visuals.panel_fill).inner_margin(Margin::same(
                 if self.cfg.ui.compact_mode { 10 } else { 18 },
             )))
             .show(ctx, |ui| {
                 if self.cfg.ui.show_cyber_grid {
-                    paint_cyber_grid(ui);
+                    paint_cyber_grid(ui, signal);
                 }
 
                 match self.page {
+                    SidebarPage::Dashboard if show_signal_scan => {
+                        self.ui_signal_scan(ui, &active_scanners);
+                    }
                     SidebarPage::Dashboard => self.ui_dashboard(ui, &parallel_status),
                     SidebarPage::AiChat => self.ui_ai_chat(ui),
                     SidebarPage::ApiConfig => self.ui_api_config(ui),
@@ -1741,6 +1786,20 @@ impl eframe::App for CyberScannerApp {
                 FontId::new(20.0, FontFamily::Monospace),
                 NEON_CYAN,
             );
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(ref control) = self.scan_control {
+            control.cancel();
+        }
+    }
+}
+
+impl Drop for CyberScannerApp {
+    fn drop(&mut self) {
+        if let Some(ref control) = self.scan_control {
+            control.cancel();
         }
     }
 }
@@ -1791,6 +1850,8 @@ impl CyberScannerApp {
                             .color(NEON_CYAN),
                     );
                 });
+            } else if self.cfg.ui.accent_theme == signal::STYLE_ID {
+                self.ui_signal_start(ui);
             } else {
                 self.ui_empty_dropzone(ui);
             }
@@ -2822,11 +2883,54 @@ impl CyberScannerApp {
                         );
                         neon_badge(ui, mode_badge, if has_sandbox { NEON_PURPLE } else { theme_col });
                     });
-                    ui.label(
-                        RichText::new(format!("Query time: {:.2}s", sr.elapsed_ms as f32 / 1000.0))
-                            .font(FontId::monospace(10.5))
-                            .color(TEXT_MUTED),
-                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("Query time: {:.2}s", sr.elapsed_ms as f32 / 1000.0))
+                                .font(FontId::monospace(10.5))
+                                .color(TEXT_MUTED),
+                        );
+                        ui.label(RichText::new("•").font(FontId::monospace(10.5)).color(BORDER_DIM));
+                        ui.label(
+                            RichText::new("Single-scan limit:")
+                                .font(FontId::monospace(10.5))
+                                .color(TEXT_MUTED),
+                        );
+                        ui.add_enabled_ui(!any_busy, |ui| {
+                            egui::ComboBox::from_id_salt(format!("single_limit_cb_{idx}"))
+                                .width(105.0)
+                                .selected_text(self.single_scan_limit.label())
+                                .show_ui(ui, |ui| {
+                                    for choice in [
+                                        SingleScanLimitChoice::Unlimited,
+                                        SingleScanLimitChoice::Minutes(2),
+                                        SingleScanLimitChoice::Minutes(5),
+                                        SingleScanLimitChoice::Minutes(10),
+                                        SingleScanLimitChoice::Minutes(30),
+                                        SingleScanLimitChoice::Minutes(60),
+                                        SingleScanLimitChoice::Custom,
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut self.single_scan_limit,
+                                            choice,
+                                            choice.label(),
+                                        );
+                                    }
+                                })
+                                .response
+                                .on_hover_text(
+                                    "Time limit when clicking SCAN ONLY WITH <SCANNER>.\n\
+                                     Defaults to Unlimited — you can stop anytime with Skip / Cancel in the bottom bar.",
+                                );
+                            if self.single_scan_limit == SingleScanLimitChoice::Custom {
+                                ui.add(
+                                    egui::DragValue::new(&mut self.single_scan_custom_secs)
+                                        .range(10..=86400)
+                                        .suffix("s"),
+                                )
+                                .on_hover_text("Custom timeout in seconds (10s to 24h) for SCAN ONLY WITH <SCANNER>.");
+                            }
+                        });
+                    });
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     // Rightmost button: Local Tool Launcher for offline scanners, or Open on Web / Configure Key for cloud scanners
@@ -2885,10 +2989,11 @@ impl CyberScannerApp {
                             .strong(),
                     )
                     .fill(if any_busy { BG_PANEL_ALT } else { NEON_GREEN });
+                    let timeout_summary = self.single_scan_limit.summary(self.single_scan_custom_secs);
                     if ui
                         .add_enabled(!any_busy, single_btn)
                         .on_hover_text(format!(
-                            "Scan/re-scan this file using ONLY {} (without re-running the other scanners).\nUpdates this tab and automatically refreshes the Summary.",
+                            "Scan/re-scan this file using ONLY {} (without re-running the other scanners).\nTime limit: {timeout_summary} (configurable beside Query time).\nUpdates this tab and automatically refreshes the Summary.",
                             sr.provider_name
                         ))
                         .clicked()
@@ -4876,10 +4981,11 @@ impl CyberScannerApp {
                     ui.separator();
                     ui.add_space(8.0);
 
-                    ui.label(RichText::new("Cyber Accent Theme").font(FontId::monospace(12.0)).color(Color32::WHITE).strong());
+                    ui.label(RichText::new("UI Style").font(FontId::monospace(12.0)).color(Color32::WHITE).strong());
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         for (id, label, swatch) in [
+                            (signal::STYLE_ID, "Signal", signal::ACCENT),
                             ("cyber_cyan", "Cyber Cyan", NEON_CYAN),
                             ("matrix_green", "Matrix Green", NEON_GREEN),
                             ("synthwave_purple", "Synthwave Purple", NEON_PURPLE),
@@ -4895,7 +5001,13 @@ impl CyberScannerApp {
                             )
                             .fill(if is_sel { swatch } else { BG_PANEL_ALT })
                             .stroke(Stroke::new(1.0_f32, swatch));
-                            if ui.add(btn).clicked() {
+                            let response = ui.add(btn);
+                            let response = if id == signal::STYLE_ID {
+                                response.on_hover_text("Slate and mint with a live scan workspace and per-scanner progress.")
+                            } else {
+                                response
+                            };
+                            if response.clicked() {
                                 self.cfg.ui.accent_theme = id.to_string();
                                 live_changed = true;
                             }
@@ -4963,7 +5075,9 @@ impl CyberScannerApp {
 
             if live_changed {
                 apply_cyber_theme(ctx, &self.cfg.ui);
-                let _ = save_config(&self.paths.config_path, &self.cfg);
+                if let Err(error) = save_config(&self.paths.config_path, &self.cfg) {
+                    self.set_toast(format!("Save failed: {error}"), NEON_RED);
+                }
             } else if pref_changed {
                 let _ = save_config(&self.paths.config_path, &self.cfg);
             }
@@ -5422,18 +5536,21 @@ fn sidebar_nav_btn(
     tooltip: &str,
 ) {
     let is_active = *active == page;
+    let signal_style = ui.visuals().panel_fill == signal::BACKGROUND;
     let w = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
     let hovered = resp.hovered();
 
     let bg = if is_active {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26)
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), if signal_style { 36 } else { 26 })
     } else if hovered {
         Color32::from_rgba_unmultiplied(255, 255, 255, 10)
     } else {
         Color32::TRANSPARENT
     };
-    let border = if is_active {
+    let border = if signal_style {
+        Stroke::NONE
+    } else if is_active {
         Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 170))
     } else if hovered {
         Stroke::new(1.0_f32, BORDER_DIM)
@@ -5446,7 +5563,7 @@ fn sidebar_nav_btn(
     if border != Stroke::NONE {
         p.rect_stroke(rect, CornerRadius::same(5), border, StrokeKind::Inside);
     }
-    if is_active {
+    if is_active && !signal_style {
         let bar = Rect::from_min_size(
             Pos2::new(rect.min.x + 2.0, rect.min.y + 6.0),
             Vec2::new(3.0, rect.height() - 12.0),
@@ -5474,7 +5591,7 @@ fn sidebar_nav_btn(
         Pos2::new(rect.min.x + 34.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
-        FontId::monospace(12.0),
+        if signal_style { FontId::proportional(13.0) } else { FontId::monospace(12.0) },
         fg,
     );
 
@@ -5543,18 +5660,72 @@ fn result_tab_btn(
     }
 }
 
-fn paint_cyber_grid(ui: &egui::Ui) {
+fn scan_controls(ui: &mut egui::Ui, control: &ScanControl, active: &ActiveScanners, signal: bool) {
+    ui.horizontal_wrapped(|ui| {
+        let state = control.state();
+        if state == ScanState::Cancelled {
+            if !signal {
+                ui.label(RichText::new("Cancelling…").color(NEON_AMBER));
+            }
+            return;
+        }
+        let paused = state == ScanState::Paused;
+        let pause_label = if paused { "Resume scan" } else { "Pause scan" };
+        let pause = if signal {
+            egui::Button::new(RichText::new(pause_label).strong().color(signal::ACCENT_INK))
+                .fill(signal::ACCENT)
+        } else {
+            egui::Button::new(pause_label)
+        };
+        if ui.add(pause)
+            .on_hover_text("Pause progress in CrackOrTrap. Work already started by a scanner may keep running.")
+            .clicked()
+        {
+            control.toggle_pause();
+        }
+        let danger = if signal { signal::DANGER } else { NEON_RED };
+        if ui.button(RichText::new("Cancel scan").color(danger))
+            .on_hover_text("Stop this scan and any queued files. Submitted cloud scans may continue remotely.")
+            .clicked()
+        {
+            control.cancel();
+            return;
+        }
+        if paused && !signal {
+            ui.label(RichText::new("Paused").color(NEON_AMBER));
+        }
+        for (target, skip) in active {
+            let label = if signal {
+                match target {
+                    ScanTarget::Provider(ScannerProvider::Capa) => "capa",
+                    ScanTarget::Provider(ScannerProvider::Floss) => "FLOSS",
+                    _ => target.label(),
+                }
+            } else {
+                target.label()
+            };
+            if ui.button(format!("Skip {label}"))
+                .on_hover_text("Skip this scanner for the current file.")
+                .clicked()
+            {
+                skip.send_replace(true);
+            }
+        }
+    });
+}
+
+fn paint_cyber_grid(ui: &egui::Ui, signal: bool) {
     let rect = ui.max_rect();
     let p = ui.painter();
-    let step = 40.0_f32;
+    let (step, color) = if signal { (23.0, signal::GRID) } else { (40.0, GRID_LINE) };
     let mut x = rect.min.x;
     while x <= rect.max.x {
-        p.line_segment([Pos2::new(x, rect.min.y), Pos2::new(x, rect.max.y)], Stroke::new(0.6_f32, GRID_LINE));
+        p.line_segment([Pos2::new(x, rect.min.y), Pos2::new(x, rect.max.y)], Stroke::new(0.6_f32, color));
         x += step;
     }
     let mut y = rect.min.y;
     while y <= rect.max.y {
-        p.line_segment([Pos2::new(rect.min.x, y), Pos2::new(rect.max.x, y)], Stroke::new(0.6_f32, GRID_LINE));
+        p.line_segment([Pos2::new(rect.min.x, y), Pos2::new(rect.max.x, y)], Stroke::new(0.6_f32, color));
         y += step;
     }
 }
@@ -5571,12 +5742,15 @@ fn cyber_card_sized(
 ) -> f32 {
     // Subtract inner margins + stroke + small right gutter so cards NEVER overflow past the window edge!
     let target_w = (ui.available_width() - 32.0).max(120.0);
-    let border_col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 165);
+    let signal_style = ui.visuals().panel_fill == signal::BACKGROUND;
+    let border_col = if signal_style { signal::EDGE } else {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 165)
+    };
     let mut natural_h = 0.0_f32;
     Frame::new()
-        .fill(BG_PANEL)
+        .fill(ui.visuals().faint_bg_color)
         .stroke(Stroke::new(1.25_f32, border_col))
-        .corner_radius(CornerRadius::same(6))
+        .corner_radius(CornerRadius::same(if signal_style { 10 } else { 6 }))
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(target_w);
