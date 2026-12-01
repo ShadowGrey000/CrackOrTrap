@@ -3,6 +3,7 @@ setlocal EnableExtensions DisableDelayedExpansion
 
 set "WITH_TOOLS=0"
 set "DO_SIGN=0"
+set "DO_ZIP=0"
 
 :parse_args
 if "%~1"=="" goto :args_done
@@ -15,6 +16,11 @@ if /i "%~1"=="--with-tools" (
 )
 if /i "%~1"=="--sign" (
     set "DO_SIGN=1"
+    shift
+    goto :parse_args
+)
+if /i "%~1"=="--zip" (
+    set "DO_ZIP=1"
     shift
     goto :parse_args
 )
@@ -74,6 +80,14 @@ if "%DO_SIGN%"=="1" (
     )
 )
 
+if "%DO_ZIP%"=="1" (
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%CD%\scripts\package_release.ps1"
+    if errorlevel 1 (
+        echo ERROR: Release ZIP packaging failed. 1>&2
+        goto :failed
+    )
+)
+
 echo Built "%CD%\CrackOrTrap.exe" and "%CD%\tools\crackortrap-static.exe"
 popd
 exit /b 0
@@ -83,12 +97,13 @@ popd
 exit /b 1
 
 :invalid_args
-echo Usage: build.cmd [--with-tools] [--sign] 1>&2
+echo Usage: build.cmd [--with-tools] [--sign] [--zip] 1>&2
 exit /b 2
 
 :usage
-echo Usage: build.cmd [--with-tools] [--sign]
+echo Usage: build.cmd [--with-tools] [--sign] [--zip]
 echo   --with-tools  Also download local scanner tools and YARA-Forge Core.
 echo   --sign        Authenticode-sign CrackOrTrap.exe and tools\crackortrap-static.exe
 echo                 (requires CRACKORTRAP_SIGN_THUMBPRINT or CRACKORTRAP_SIGN_PFX).
+echo   --zip         Package a clean CrackOrTrap-^<version^>-windows-x64.zip release archive.
 exit /b 0

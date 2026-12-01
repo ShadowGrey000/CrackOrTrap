@@ -1,6 +1,6 @@
 //! Multi-provider Scanner client (VirusTotal v3, MetaDefender v4, Hybrid Analysis v2, MalwareBazaar).
 
-use crate::config::{AppConfig, ScannerProfile, ScannerProvider};
+use crate::config::{AppConfig, OfflineTimeoutMode, ScannerProfile, ScannerProvider};
 use crate::scan_control::{ScanControl, ScanOutcome, ScanTarget};
 use anyhow::{anyhow, Context, Result};
 use chrono::{TimeZone, Utc};
@@ -705,9 +705,9 @@ where
             scan_threatfox(client, profile, fallback_abusech_key, sha256, status_cb).await
         }
         ScannerProvider::WindowsDefender => {
-            scan_windows_defender(filepath, sha256, timeout_override, status_cb).await
+            scan_windows_defender(filepath, sha256, profile, timeout_override, status_cb).await
         }
-        ScannerProvider::Die => scan_die(filepath, sha256, timeout_override, status_cb).await,
+        ScannerProvider::Die => scan_die(filepath, sha256, profile, timeout_override, status_cb).await,
         ScannerProvider::Capa => {
             scan_capa(filepath, sha256, size_bytes, profile, timeout_override, status_cb).await
         }
@@ -2583,6 +2583,7 @@ where
 async fn scan_windows_defender<F>(
     filepath: &Path,
     sha256: &str,
+    profile: &ScannerProfile,
     timeout_override: Option<SingleScanTimeout>,
     status_cb: &mut F,
 ) -> Result<ScanIntelligence>
@@ -2592,7 +2593,7 @@ where
     if !cfg!(windows) {
         return Err(anyhow!("Local Windows Defender is only available on Windows."));
     }
-    let timeout_secs = resolve_timeout_secs(timeout_override, None);
+    let timeout_secs = resolve_offline_timeout_secs(profile, None, timeout_override);
     status_cb(&format!(
         "Running offline Windows Defender (MpCmdRun.exe) scan ({})...",
         format_timeout_label(timeout_secs),
@@ -2970,6 +2971,7 @@ async fn run_silent_tool(
 async fn scan_die<F>(
     filepath: &Path,
     sha256: &str,
+    profile: &ScannerProfile,
     timeout_override: Option<SingleScanTimeout>,
     status_cb: &mut F,
 ) -> Result<ScanIntelligence>
@@ -2982,7 +2984,7 @@ where
             anyhow!("tools/die/diec.exe not found. Extract Detect It Easy Windows release into tools/die/.")
         })?;
 
-    let timeout_secs = resolve_timeout_secs(timeout_override, Some(90));
+    let timeout_secs = resolve_offline_timeout_secs(profile, Some(90), timeout_override);
     status_cb(&format!(
         "Running offline Detect It Easy (diec.exe, {})...",
         format_timeout_label(timeout_secs),
@@ -3187,16 +3189,33 @@ fn executable_magic(filepath: &Path) -> [u8; 4] {
     magic
 }
 
-fn offline_analysis_timeout(size_bytes: u64, configured_secs: u64, large_file_secs: u64) -> u64 {
+fn auto_offline_size_timeout(size_bytes: u64, large_file_secs: u64) -> u64 {
     const MIB: u64 = 1024 * 1024;
-    if configured_secs != 0 {
-        return configured_secs.clamp(30, 7200);
-    }
     match size_bytes {
         size if size >= 48 * MIB => large_file_secs * 2,
         size if size > 16 * MIB => large_file_secs,
+        size if size >= 5 * MIB => 300,
         _ => 120,
     }
+}
+
+fn resolve_offline_timeout_secs(
+    profile: &ScannerProfile,
+    default_secs: Option<u64>,
+    timeout_override: Option<SingleScanTimeout>,
+) -> Option<u64> {
+    let configured = match profile.offline_timeout_mode {
+        OfflineTimeoutMode::Default => default_secs,
+        OfflineTimeoutMode::Unlimited => None,
+        OfflineTimeoutMode::Custom => {
+            if profile.offline_timeout_secs == 0 {
+                None
+            } else {
+                Some(profile.offline_timeout_secs)
+            }
+        }
+    };
+    resolve_timeout_secs(timeout_override, configured)
 }
 
 /// Offline Mandiant FLARE `capa` capability & MITRE ATT&CK analyzer (zero upload, read-only, silent).
@@ -3248,8 +3267,8 @@ where
         anyhow!("tools/capa.exe not found. Download standalone capa.exe from github.com/mandiant/capa/releases into tools/.")
     })?;
 
-    let default_secs = offline_analysis_timeout(size_bytes, profile.offline_timeout_secs, 600);
-    let timeout_secs = resolve_timeout_secs(timeout_override, Some(default_secs));
+    let default_secs = auto_offline_size_timeout(size_bytes, 600);
+    let timeout_secs = resolve_offline_timeout_secs(profile, Some(default_secs), timeout_override);
     status_cb(&format!(
         "Running offline Mandiant capa ({:.2} MiB, {})…",
         size_bytes as f64 / (1024.0 * 1024.0),
@@ -3551,8 +3570,8 @@ where
     })?;
 
     let large_file = size_bytes > 16 * 1024 * 1024;
-    let default_secs = offline_analysis_timeout(size_bytes, profile.offline_timeout_secs, 300);
-    let timeout_secs = resolve_timeout_secs(timeout_override, Some(default_secs));
+    let default_secs = auto_offline_size_timeout(size_bytes, 300);
+    let timeout_secs = resolve_offline_timeout_secs(profile, Some(default_secs), timeout_override);
     status_cb(&format!(
         "Running offline Mandiant FLOSS deobfuscation ({:.2} MiB, {})…",
         size_bytes as f64 / (1024.0 * 1024.0),
@@ -3566,7 +3585,7 @@ where
     let target = filepath.to_string_lossy();
     args.extend(["--only", "static", "stack", "tight", "decoded", "--", &target]);
     let output = run_silent_tool(floss_exe.clone(), args.into_iter().map(str::to_owned), timeout_secs).await?;
-    let analysis_limit = if large_file && output.3 {
+    let analysis_limit = if output.3 {
         Some("Full deobfuscation timed out. FLOSS extracted static strings only.")
     } else if large_file && output.0 != Some(0) {
         Some("Full deobfuscation failed. FLOSS extracted static strings only.")
@@ -3574,7 +3593,7 @@ where
         None
     };
     let static_only = analysis_limit.is_some();
-    let fallback_timeout = resolve_timeout_secs(timeout_override, Some(120));
+    let fallback_timeout = resolve_offline_timeout_secs(profile, Some(120), timeout_override);
     let (exit_code, stdout, stderr, timed_out) = if static_only {
         status_cb("Running FLOSS static string extraction after full deobfuscation could not finish…");
         let args = ["-q", "-j", "--only", "static", "--", &target].map(str::to_owned);
@@ -3774,11 +3793,29 @@ mod tests {
     #[test]
     fn offline_timeout_scales_with_file_size_and_allows_overrides() {
         const MIB: u64 = 1024 * 1024;
-        assert_eq!(offline_analysis_timeout(16 * MIB, 0, 600), 120);
-        assert_eq!(offline_analysis_timeout(36 * MIB, 0, 600), 600);
-        assert_eq!(offline_analysis_timeout(64 * MIB, 0, 600), 1200);
-        assert_eq!(offline_analysis_timeout(64 * MIB, 0, 300), 600);
-        assert_eq!(offline_analysis_timeout(64 * MIB, 1800, 300), 1800);
+        assert_eq!(auto_offline_size_timeout(4 * MIB, 600), 120);
+        assert_eq!(auto_offline_size_timeout(13 * MIB, 600), 300);
+        assert_eq!(auto_offline_size_timeout(16 * MIB, 600), 300);
+        assert_eq!(auto_offline_size_timeout(36 * MIB, 600), 600);
+        assert_eq!(auto_offline_size_timeout(64 * MIB, 600), 1200);
+        assert_eq!(auto_offline_size_timeout(64 * MIB, 300), 600);
+
+        let mut prof = ScannerProfile::new(true, 5);
+        assert_eq!(resolve_offline_timeout_secs(&prof, Some(120), None), Some(120));
+        assert_eq!(resolve_offline_timeout_secs(&prof, None, None), None);
+
+        prof.offline_timeout_mode = OfflineTimeoutMode::Unlimited;
+        assert_eq!(resolve_offline_timeout_secs(&prof, Some(120), None), None);
+
+        prof.offline_timeout_mode = OfflineTimeoutMode::Custom;
+        prof.offline_timeout_secs = 0;
+        assert_eq!(resolve_offline_timeout_secs(&prof, Some(120), None), None);
+        prof.offline_timeout_secs = 9500;
+        assert_eq!(resolve_offline_timeout_secs(&prof, Some(120), None), Some(9500));
+        assert_eq!(
+            resolve_offline_timeout_secs(&prof, Some(120), Some(SingleScanTimeout::Unlimited)),
+            None
+        );
     }
 
     #[test]

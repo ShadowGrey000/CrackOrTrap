@@ -6,6 +6,7 @@ use crate::static_analyzer::format_size;
 use eframe::egui::{self, Align, Color32, CornerRadius, FontId, Layout, RichText};
 use std::path::Path;
 
+#[cfg(test)]
 pub(super) const STYLE_ID: &str = "signal";
 #[cfg(test)]
 pub(super) const BACKGROUND: Color32 = Color32::from_rgb(16, 24, 33);

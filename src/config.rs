@@ -130,6 +130,23 @@ impl ScannerProvider {
         )
     }
 
+    pub fn default_offline_timeout_label(&self) -> &'static str {
+        match self {
+            Self::WindowsDefender => "Default (Unlimited)",
+            Self::Die => "Default (90s)",
+            Self::Capa => "Default (120s–1200s auto)",
+            Self::Floss => "Default (120s–600s auto)",
+            _ => "Default",
+        }
+    }
+
+    pub fn default_custom_timeout_secs(&self) -> u64 {
+        match self {
+            Self::Die => 90,
+            _ => 300,
+        }
+    }
+
     /// Official website page where the user can create or view their free API key.
     pub fn api_portal_url(&self) -> Option<&'static str> {
         match self {
@@ -289,20 +306,62 @@ impl AiProvider {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScannerProfile {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OfflineTimeoutMode {
+    #[default]
+    Default,
+    Unlimited,
+    Custom,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawScannerProfile {
     #[serde(default)]
-    pub enabled: bool,
+    enabled: bool,
     #[serde(default)]
-    pub api_key: String,
+    api_key: String,
     #[serde(default)]
-    pub base_url: String,
+    base_url: String,
     #[serde(default = "default_poll_interval")]
+    poll_interval_secs: u64,
+    #[serde(default)]
+    rate_delay_secs: u64,
+    #[serde(default)]
+    offline_timeout_mode: Option<OfflineTimeoutMode>,
+    #[serde(default)]
+    offline_timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "RawScannerProfile")]
+pub struct ScannerProfile {
+    pub enabled: bool,
+    pub api_key: String,
+    pub base_url: String,
     pub poll_interval_secs: u64,
-    #[serde(default)]
     pub rate_delay_secs: u64,
-    #[serde(default)]
+    pub offline_timeout_mode: OfflineTimeoutMode,
     pub offline_timeout_secs: u64,
+}
+
+impl From<RawScannerProfile> for ScannerProfile {
+    fn from(raw: RawScannerProfile) -> Self {
+        let mode = match raw.offline_timeout_mode {
+            Some(m) => m,
+            None if raw.offline_timeout_secs > 0 => OfflineTimeoutMode::Custom,
+            None => OfflineTimeoutMode::Default,
+        };
+        Self {
+            enabled: raw.enabled,
+            api_key: raw.api_key,
+            base_url: raw.base_url,
+            poll_interval_secs: raw.poll_interval_secs,
+            rate_delay_secs: raw.rate_delay_secs,
+            offline_timeout_mode: mode,
+            offline_timeout_secs: raw.offline_timeout_secs,
+        }
+    }
 }
 
 impl ScannerProfile {
@@ -313,6 +372,7 @@ impl ScannerProfile {
             base_url: String::new(),
             poll_interval_secs: poll,
             rate_delay_secs: 0,
+            offline_timeout_mode: OfflineTimeoutMode::Default,
             offline_timeout_secs: 0,
         }
     }
@@ -464,6 +524,70 @@ pub struct AiSettings {
     pub timeout_secs: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SingleScanLimitChoice {
+    #[default]
+    Unlimited,
+    Min2,
+    Min5,
+    Min10,
+    Min30,
+    Min60,
+    Custom,
+}
+
+impl SingleScanLimitChoice {
+    pub const ALL: [Self; 7] = [
+        Self::Unlimited,
+        Self::Min2,
+        Self::Min5,
+        Self::Min10,
+        Self::Min30,
+        Self::Min60,
+        Self::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unlimited => "∞ Unlimited",
+            Self::Min2 => "2 min",
+            Self::Min5 => "5 min",
+            Self::Min10 => "10 min",
+            Self::Min30 => "30 min",
+            Self::Min60 => "60 min",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn minutes(self) -> Option<u64> {
+        match self {
+            Self::Min2 => Some(2),
+            Self::Min5 => Some(5),
+            Self::Min10 => Some(10),
+            Self::Min30 => Some(30),
+            Self::Min60 => Some(60),
+            Self::Unlimited | Self::Custom => None,
+        }
+    }
+
+    pub fn summary(self, custom_secs: u64) -> String {
+        match self {
+            Self::Unlimited => "Unlimited".to_string(),
+            Self::Custom => format!("{}s", custom_secs.max(10)),
+            other => format!("{} min", other.minutes().unwrap_or(5)),
+        }
+    }
+
+    pub fn short_badge(self, custom_secs: u64) -> String {
+        match self {
+            Self::Unlimited => "∞".to_string(),
+            Self::Custom => format!("{}s", custom_secs.max(10)),
+            other => format!("{}m", other.minutes().unwrap_or(5)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Preferences {
     #[serde(default)]
@@ -472,8 +596,14 @@ pub struct Preferences {
     pub save_to_desktop: bool,
     #[serde(default = "default_true")]
     pub allow_upload_by_default: bool,
+    #[serde(default)]
+    pub deep_vt_relationships: bool,
     #[serde(default = "default_true")]
     pub enable_local_pe_yarax: bool,
+    #[serde(default)]
+    pub single_scan_limit: SingleScanLimitChoice,
+    #[serde(default = "default_single_scan_custom_secs")]
+    pub single_scan_custom_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -499,6 +629,15 @@ pub struct UiSettings {
     /// Resizable left sidebar width in logical pixels (190.0 to 420.0; 240.0 = default)
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
+    /// Saved window width in logical pixels
+    #[serde(default = "default_window_width")]
+    pub window_width: f32,
+    /// Saved window height in logical pixels
+    #[serde(default = "default_window_height")]
+    pub window_height: f32,
+    /// Whether the main window was maximized
+    #[serde(default)]
+    pub window_maximized: bool,
 }
 
 fn default_poll_interval() -> u64 {
@@ -509,6 +648,9 @@ fn default_ai_timeout() -> u64 {
 }
 fn default_true() -> bool {
     true
+}
+fn default_single_scan_custom_secs() -> u64 {
+    600
 }
 fn default_ui_scale() -> f32 {
     1.0
@@ -522,6 +664,12 @@ fn default_accent_theme() -> String {
 fn default_sidebar_width() -> f32 {
     240.0
 }
+fn default_window_width() -> f32 {
+    1300.0
+}
+fn default_window_height() -> f32 {
+    840.0
+}
 
 impl Default for Preferences {
     fn default() -> Self {
@@ -529,7 +677,10 @@ impl Default for Preferences {
             auto_open_html: false,
             save_to_desktop: false,
             allow_upload_by_default: true,
+            deep_vt_relationships: false,
             enable_local_pe_yarax: true,
+            single_scan_limit: SingleScanLimitChoice::Unlimited,
+            single_scan_custom_secs: 600,
         }
     }
 }
@@ -544,6 +695,9 @@ impl Default for UiSettings {
             compact_mode: false,
             expand_technical_by_default: false,
             sidebar_width: 240.0,
+            window_width: 1300.0,
+            window_height: 840.0,
+            window_maximized: false,
         }
     }
 }
@@ -939,6 +1093,9 @@ pub fn import_encrypted_config(src_path: &Path, passphrase: &str) -> Result<AppC
         .context("Decrypted settings data is not valid CrackOrTrap configuration")?;
     cfg.ui.ui_scale = cfg.ui.ui_scale.clamp(0.75, 1.75);
     cfg.ui.font_size = cfg.ui.font_size.clamp(10.0, 18.0);
+    cfg.ui.window_width = cfg.ui.window_width.clamp(960.0, 7680.0);
+    cfg.ui.window_height = cfg.ui.window_height.clamp(620.0, 4320.0);
+    cfg.preferences.single_scan_custom_secs = cfg.preferences.single_scan_custom_secs.clamp(10, 86400);
     Ok(cfg)
 }
 
@@ -1042,6 +1199,9 @@ pub fn load_config(paths: &AppPaths) -> Result<AppConfig> {
     // Clamp UI values safely
     cfg.ui.ui_scale = cfg.ui.ui_scale.clamp(0.75, 1.75);
     cfg.ui.font_size = cfg.ui.font_size.clamp(10.0, 18.0);
+    cfg.ui.window_width = cfg.ui.window_width.clamp(960.0, 7680.0);
+    cfg.ui.window_height = cfg.ui.window_height.clamp(620.0, 4320.0);
+    cfg.preferences.single_scan_custom_secs = cfg.preferences.single_scan_custom_secs.clamp(10, 86400);
 
     if let Ok(k) = env::var("VT_API_KEY") {
         if !k.trim().is_empty() && cfg.scanners.virustotal.api_key.trim().is_empty() {
@@ -1267,5 +1427,43 @@ mod tests {
         assert_eq!(restored.ui.font_size, 15.0);
 
         let _ = fs::remove_file(&backup_path);
+    }
+
+    #[test]
+    fn test_offline_timeout_mode_legacy_migration_and_roundtrip() {
+        let legacy_zero: ScannerProfile = toml::from_str("enabled = true\noffline_timeout_secs = 0\n").unwrap();
+        assert_eq!(legacy_zero.offline_timeout_mode, OfflineTimeoutMode::Default);
+
+        let legacy_custom: ScannerProfile = toml::from_str("enabled = true\noffline_timeout_secs = 480\n").unwrap();
+        assert_eq!(legacy_custom.offline_timeout_mode, OfflineTimeoutMode::Custom);
+        assert_eq!(legacy_custom.offline_timeout_secs, 480);
+
+        let mut unlimited = ScannerProfile::new(true, 5);
+        unlimited.offline_timeout_mode = OfflineTimeoutMode::Unlimited;
+        let encoded = toml::to_string(&unlimited).unwrap();
+        let decoded: ScannerProfile = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.offline_timeout_mode, OfflineTimeoutMode::Unlimited);
+    }
+
+    #[test]
+    fn test_all_preferences_and_window_state_persist() {
+        let mut cfg = AppConfig::default();
+        cfg.preferences.deep_vt_relationships = true;
+        cfg.preferences.allow_upload_by_default = false;
+        cfg.preferences.single_scan_limit = SingleScanLimitChoice::Min10;
+        cfg.preferences.single_scan_custom_secs = 900;
+        cfg.ui.window_width = 1600.0;
+        cfg.ui.window_height = 980.0;
+        cfg.ui.window_maximized = true;
+
+        let encoded = toml::to_string_pretty(&cfg).unwrap();
+        let decoded: AppConfig = toml::from_str(&encoded).unwrap();
+        assert!(decoded.preferences.deep_vt_relationships);
+        assert!(!decoded.preferences.allow_upload_by_default);
+        assert_eq!(decoded.preferences.single_scan_limit, SingleScanLimitChoice::Min10);
+        assert_eq!(decoded.preferences.single_scan_custom_secs, 900);
+        assert_eq!(decoded.ui.window_width, 1600.0);
+        assert_eq!(decoded.ui.window_height, 980.0);
+        assert!(decoded.ui.window_maximized);
     }
 }
