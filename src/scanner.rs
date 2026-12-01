@@ -1,7 +1,7 @@
 //! Multi-provider Scanner client (VirusTotal v3, MetaDefender v4, Hybrid Analysis v2, MalwareBazaar).
 
 use crate::config::{AppConfig, ScannerProfile, ScannerProvider};
-use crate::scan_control::ScanControl;
+use crate::scan_control::{ScanControl, ScanOutcome, ScanTarget};
 use anyhow::{anyhow, Context, Result};
 use chrono::{TimeZone, Utc};
 use reqwest::{multipart, Client, StatusCode};
@@ -450,6 +450,33 @@ impl MultiScanBundle {
     }
 }
 
+/// Optional per-run time limit override (used by `SCAN ONLY WITH <SCANNER>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SingleScanTimeout {
+    /// No time limit — run until finished or until the user clicks Skip / Cancel.
+    Unlimited,
+    /// Stop after the specified number of seconds.
+    Seconds(u64),
+}
+
+fn resolve_timeout_secs(
+    timeout_override: Option<SingleScanTimeout>,
+    default_secs: Option<u64>,
+) -> Option<u64> {
+    match timeout_override {
+        Some(SingleScanTimeout::Unlimited) => None,
+        Some(SingleScanTimeout::Seconds(secs)) => Some(secs.max(10)),
+        None => default_secs,
+    }
+}
+
+fn format_timeout_label(timeout_secs: Option<u64>) -> String {
+    match timeout_secs {
+        Some(secs) => format!("up to {secs}s"),
+        None => "unlimited time".to_string(),
+    }
+}
+
 /// Run ALL enabled scanners concurrently and return every scanner's individual result in a deterministic bundle.
 pub async fn collect_multi_scan_intelligence(
     cfg: &AppConfig,
@@ -503,9 +530,10 @@ pub async fn collect_multi_scan_intelligence(
                 force_rescan,
                 allow_upload,
                 deep_relationships,
+                None,
                 &mut local_cb,
             );
-            let res = match control {
+            let res = match &control {
                 Some(control) => control.run_scanner(provider, scan).await,
                 None => Some(scan.await),
             };
@@ -516,14 +544,27 @@ pub async fn collect_multi_scan_intelligence(
                 Some(Err(e)) => (None, Some(format!("{e:#}"))),
                 None => (None, Some(SCANNER_SKIPPED.into())),
             };
-            (order_idx, ScannerRunResult {
+            let run = ScannerRunResult {
                 provider,
                 provider_name: provider.display_name().to_string(),
                 short_label: short,
                 intel,
                 error,
                 elapsed_ms,
-            })
+            };
+            if let Some(control) = control {
+                let outcome = if run.was_skipped() {
+                    ScanOutcome::Skipped
+                } else if run.error.is_some() {
+                    ScanOutcome::Failed
+                } else if run.analysis_limit().is_some() {
+                    ScanOutcome::Limited
+                } else {
+                    ScanOutcome::Complete
+                };
+                control.record_outcome(ScanTarget::Provider(provider), outcome);
+            }
+            (order_idx, run)
         });
     }
 
@@ -552,6 +593,7 @@ pub async fn run_one_scanner(
     force_rescan: bool,
     allow_upload: bool,
     deep_relationships: bool,
+    timeout_override: Option<SingleScanTimeout>,
     status_cb: Arc<dyn Fn(String) + Send + Sync>,
 ) -> Result<ScannerRunResult> {
     let client = Client::builder()
@@ -579,6 +621,7 @@ pub async fn run_one_scanner(
         force_rescan,
         allow_upload,
         deep_relationships,
+        timeout_override,
         &mut local_cb,
     )
     .await;
@@ -614,6 +657,7 @@ async fn run_single_provider<F>(
     force_rescan: bool,
     allow_upload: bool,
     deep_relationships: bool,
+    timeout_override: Option<SingleScanTimeout>,
     status_cb: &mut F,
 ) -> Result<ScanIntelligence>
 where
@@ -630,36 +674,80 @@ where
                 force_rescan,
                 allow_upload,
                 deep_relationships,
+                timeout_override,
                 status_cb,
             )
             .await
         }
         ScannerProvider::Metadefender => {
-            scan_metadefender(client, profile, filepath, sha256, size_bytes, allow_upload, status_cb)
-                .await
+            scan_metadefender(
+                client,
+                profile,
+                filepath,
+                sha256,
+                size_bytes,
+                allow_upload,
+                timeout_override,
+                status_cb,
+            )
+            .await
         }
         ScannerProvider::HybridAnalysis => {
-            scan_hybrid_analysis(client, profile, filepath, sha256, size_bytes, allow_upload, status_cb).await
+            scan_hybrid_analysis(
+                client,
+                profile,
+                filepath,
+                sha256,
+                size_bytes,
+                allow_upload,
+                timeout_override,
+                status_cb,
+            )
+            .await
         }
         ScannerProvider::Malwarebazaar => {
             scan_malwarebazaar(client, profile, sha256, status_cb).await
         }
         ScannerProvider::Triage => {
-            scan_triage(client, profile, filepath, sha256, size_bytes, allow_upload, status_cb).await
+            scan_triage(
+                client,
+                profile,
+                filepath,
+                sha256,
+                size_bytes,
+                allow_upload,
+                timeout_override,
+                status_cb,
+            )
+            .await
         }
         ScannerProvider::Filescan => {
-            scan_filescan(client, profile, filepath, sha256, size_bytes, allow_upload, status_cb).await
+            scan_filescan(
+                client,
+                profile,
+                filepath,
+                sha256,
+                size_bytes,
+                allow_upload,
+                timeout_override,
+                status_cb,
+            )
+            .await
         }
         ScannerProvider::Otx => scan_otx(client, profile, sha256, status_cb).await,
         ScannerProvider::Threatfox => {
             scan_threatfox(client, profile, fallback_abusech_key, sha256, status_cb).await
         }
         ScannerProvider::WindowsDefender => {
-            scan_windows_defender(filepath, sha256, status_cb).await
+            scan_windows_defender(filepath, sha256, timeout_override, status_cb).await
         }
-        ScannerProvider::Die => scan_die(filepath, sha256, status_cb).await,
-        ScannerProvider::Capa => scan_capa(filepath, sha256, size_bytes, profile, status_cb).await,
-        ScannerProvider::Floss => scan_floss(filepath, sha256, size_bytes, profile, status_cb).await,
+        ScannerProvider::Die => scan_die(filepath, sha256, timeout_override, status_cb).await,
+        ScannerProvider::Capa => {
+            scan_capa(filepath, sha256, size_bytes, profile, timeout_override, status_cb).await
+        }
+        ScannerProvider::Floss => {
+            scan_floss(filepath, sha256, size_bytes, profile, timeout_override, status_cb).await
+        }
     }
 }
 
@@ -672,6 +760,7 @@ async fn scan_virustotal<F>(
     force_rescan: bool,
     allow_upload: bool,
     deep_relationships: bool,
+    timeout_override: Option<SingleScanTimeout>,
     status_cb: &mut F,
 ) -> Result<ScanIntelligence>
 where
@@ -751,6 +840,8 @@ where
         }
     };
 
+    let vt_poll_limit = resolve_timeout_secs(timeout_override, Some(600));
+
     // Optional force rescan
     if file_attrs.is_some() && force_rescan {
         status_cb("Requesting fresh VirusTotal re-analysis...");
@@ -769,6 +860,7 @@ where
                     api_key,
                     aid,
                     profile.poll_interval_secs.max(10),
+                    vt_poll_limit,
                     status_cb,
                 )
                 .await;
@@ -871,6 +963,7 @@ where
             api_key,
             &analysis_id,
             profile.poll_interval_secs.max(10),
+            vt_poll_limit,
             status_cb,
         )
         .await;
@@ -1073,6 +1166,7 @@ async fn poll_vt_analysis<F>(
     api_key: &str,
     analysis_id: &str,
     poll_interval_secs: u64,
+    max_wait_secs: Option<u64>,
     status_cb: &mut F,
 ) -> Option<Value>
 where
@@ -1083,7 +1177,7 @@ where
     loop {
         tokio::time::sleep(Duration::from_secs(delay)).await;
         let elapsed = start.elapsed().as_secs();
-        if elapsed > 600 {
+        if max_wait_secs.is_some_and(|limit| elapsed > limit) {
             status_cb("Timed out waiting for VirusTotal analysis completion.");
             return None;
         }
@@ -1194,6 +1288,7 @@ async fn scan_metadefender<F>(
     sha256: &str,
     size_bytes: u64,
     allow_upload: bool,
+    timeout_override: Option<SingleScanTimeout>,
     status_cb: &mut F,
 ) -> Result<ScanIntelligence>
 where
@@ -1240,8 +1335,9 @@ where
             .to_string();
 
         let start = Instant::now();
+        let poll_limit = resolve_timeout_secs(timeout_override, Some(300));
         let mut done = None;
-        while start.elapsed().as_secs() < 300 {
+        while poll_limit.map_or(true, |limit| start.elapsed().as_secs() < limit) {
             tokio::time::sleep(Duration::from_secs(6)).await;
             status_cb(&format!(
                 "Polling MetaDefender scan ({}s elapsed)...",
@@ -1353,6 +1449,7 @@ async fn scan_hybrid_analysis<F>(
     sha256: &str,
     size_bytes: u64,
     allow_upload: bool,
+    timeout_override: Option<SingleScanTimeout>,
     status_cb: &mut F,
 ) -> Result<ScanIntelligence>
 where
@@ -1434,7 +1531,8 @@ where
                 let mut finished = qj.get("finished").and_then(|v| v.as_bool()).unwrap_or(false);
 
                 let start = Instant::now();
-                while !finished && !scan_id.is_empty() && start.elapsed().as_secs() < 180 {
+                let poll_limit = resolve_timeout_secs(timeout_override, Some(180));
+                while !finished && !scan_id.is_empty() && poll_limit.map_or(true, |limit| start.elapsed().as_secs() < limit) {
                     tokio::time::sleep(Duration::from_secs(8)).await;
                     status_cb(&format!(
                         "Polling Hybrid Analysis Quick Scan ({}s elapsed)...",
@@ -1691,6 +1789,7 @@ async fn scan_triage<F>(
     sha256: &str,
     size_bytes: u64,
     allow_upload: bool,
+    timeout_override: Option<SingleScanTimeout>,
     status_cb: &mut F,
 ) -> Result<ScanIntelligence>
 where
@@ -1751,7 +1850,8 @@ where
             if let Some(sid) = uj.get("id").and_then(|v| v.as_str()) {
                 sample_id = Some(sid.to_string());
                 let start = Instant::now();
-                while start.elapsed().as_secs() < 180 {
+                let poll_limit = resolve_timeout_secs(timeout_override, Some(180));
+                while poll_limit.map_or(true, |limit| start.elapsed().as_secs() < limit) {
                     tokio::time::sleep(Duration::from_secs(10)).await;
                     status_cb(&format!(
                         "Tria.ge sandbox analyzing ({}s elapsed)...",
@@ -1900,6 +2000,7 @@ async fn scan_filescan<F>(
     sha256: &str,
     size_bytes: u64,
     allow_upload: bool,
+    timeout_override: Option<SingleScanTimeout>,
     status_cb: &mut F,
 ) -> Result<ScanIntelligence>
 where
@@ -1987,8 +2088,9 @@ where
             if let Some(fid) = uj.get("flow_id").and_then(|v| v.as_str()) {
                 flow_id = Some(fid.to_string());
                 let start = Instant::now();
+                let poll_limit = resolve_timeout_secs(timeout_override, Some(240));
                 // Large PE files (50–100 MB) can take 2–3.5 minutes on FileScan.io's free tier
-                while start.elapsed().as_secs() < 240 {
+                while poll_limit.map_or(true, |limit| start.elapsed().as_secs() < limit) {
                     tokio::time::sleep(Duration::from_secs(7)).await;
                     status_cb(&format!(
                         "Polling FileScan.io adaptive scan ({}s elapsed)...",
@@ -2515,6 +2617,7 @@ where
 async fn scan_windows_defender<F>(
     filepath: &Path,
     sha256: &str,
+    timeout_override: Option<SingleScanTimeout>,
     status_cb: &mut F,
 ) -> Result<ScanIntelligence>
 where
@@ -2523,7 +2626,11 @@ where
     if !cfg!(windows) {
         return Err(anyhow!("Local Windows Defender is only available on Windows."));
     }
-    status_cb("Running offline Windows Defender (MpCmdRun.exe) scan...");
+    let timeout_secs = resolve_timeout_secs(timeout_override, None);
+    status_cb(&format!(
+        "Running offline Windows Defender (MpCmdRun.exe) scan ({})...",
+        format_timeout_label(timeout_secs),
+    ));
 
     let mp_exe = {
         // Locate latest Defender platform MpCmdRun.exe, fallback to Program Files
@@ -2555,7 +2662,13 @@ where
     let args = [
         "-Scan", "-ScanType", "3", "-File", &filepath.to_string_lossy(), "-DisableRemediation",
     ].map(str::to_owned);
-    let (exit_code, stdout, stderr, _) = run_silent_tool(mp_exe, args, None).await?;
+    let (exit_code, stdout, stderr, timed_out) = run_silent_tool(mp_exe, args, timeout_secs).await?;
+    if timed_out {
+        return Err(anyhow!(
+            "Local Windows Defender timed out after {}s.",
+            timeout_secs.unwrap_or(0)
+        ));
+    }
     let exit_code = exit_code.unwrap_or(-1);
 
     // MpCmdRun exit code: 0 = no threat found, 2 = threat found!
@@ -2662,20 +2775,186 @@ pub fn find_bundled_tool(tool_name: &str) -> Option<PathBuf> {
     None
 }
 
-struct ScannerChild(Child);
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, Command, Stdio};
+    use std::ptr;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    pub(super) struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    pub(super) struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        fn TerminateJobObject(h_job: *mut c_void, u_exit_code: u32) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    /// Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+    /// Assigning a spawned scanner (including PyInstaller `--onefile` tools like
+    /// `capa.exe` and `floss.exe`) ensures every child and grandchild process in
+    /// the tree is terminated when the job drops or if CrackOrTrap exits.
+    pub(super) struct ProcessJob(*mut c_void);
+
+    unsafe impl Send for ProcessJob {}
+
+    impl ProcessJob {
+        pub(super) fn new() -> Option<Self> {
+            unsafe {
+                let job = CreateJobObjectW(ptr::null(), ptr::null());
+                if job.is_null() {
+                    return None;
+                }
+                let mut info: JobObjectExtendedLimitInformation = zeroed();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok_info = SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if ok_info == 0 {
+                    CloseHandle(job);
+                    return None;
+                }
+                Some(Self(job))
+            }
+        }
+
+        pub(super) fn assign(&self, child: &Child) -> bool {
+            if self.0.is_null() {
+                return false;
+            }
+            unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle()) != 0 }
+        }
+
+        pub(super) fn terminate(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = TerminateJobObject(self.0, 1);
+                    let _ = CloseHandle(self.0);
+                }
+                self.0 = ptr::null_mut();
+            }
+        }
+    }
+
+    impl Drop for ProcessJob {
+        fn drop(&mut self) {
+            self.terminate();
+        }
+    }
+
+    /// Fallback tree killer if Job Object assignment was unavailable.
+    pub(super) fn taskkill_tree(pid: u32) {
+        let mut cmd = Command::new("taskkill.exe");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.status();
+    }
+}
+
+struct ScannerChild {
+    child: Child,
+    #[cfg(windows)]
+    job: Option<win_job::ProcessJob>,
+}
+
+impl ScannerChild {
+    fn spawn(mut cmd: Command, exe: &Path) -> Result<Self> {
+        #[cfg(windows)]
+        let job = win_job::ProcessJob::new();
+
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("Failed launching {}", exe.display()))?;
+
+        #[cfg(windows)]
+        let job = job.filter(|j| j.assign(&child));
+
+        Ok(Self {
+            child,
+            #[cfg(windows)]
+            job,
+        })
+    }
+}
 
 impl Drop for ScannerChild {
     fn drop(&mut self) {
-        if matches!(self.0.try_wait(), Ok(Some(_))) {
-            return;
-        }
-        if self.0.kill().is_ok() {
-            let _ = self.0.wait();
+        #[cfg(windows)]
+        let had_job = if let Some(mut job) = self.job.take() {
+            // Always terminate the entire job tree (kills PyInstaller child/grandchild processes too).
+            job.terminate();
+            true
+        } else {
+            false
+        };
+
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            #[cfg(windows)]
+            if !had_job {
+                win_job::taskkill_tree(self.child.id());
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
     }
 }
 
-/// Keep the child owned by the scanner future so skipping or cancelling stops it.
+/// Keep the child (and its entire Windows process tree) owned by the scanner future
+/// so finishing, timing out, skipping, cancelling, or closing the app stops every process cleanly.
 async fn run_silent_tool(
     exe: PathBuf,
     args: impl IntoIterator<Item = String>,
@@ -2688,9 +2967,7 @@ async fn run_silent_tool(
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let mut child = ScannerChild(
-        cmd.spawn().with_context(|| format!("Failed launching {}", exe.display()))?,
-    );
+    let mut child = ScannerChild::spawn(cmd, &exe)?;
 
     fn read_pipe(mut pipe: impl Read + Send + 'static) -> tokio::task::JoinHandle<Vec<u8>> {
         tokio::task::spawn_blocking(move || {
@@ -2699,20 +2976,22 @@ async fn run_silent_tool(
             buf
         })
     }
-    let stdout = read_pipe(child.0.stdout.take().context("Missing scanner stdout")?);
-    let stderr = read_pipe(child.0.stderr.take().context("Missing scanner stderr")?);
+    let stdout = read_pipe(child.child.stdout.take().context("Missing scanner stdout")?);
+    let stderr = read_pipe(child.child.stderr.take().context("Missing scanner stderr")?);
 
     let started = Instant::now();
     let exit_code = loop {
-        if let Some(status) = child.0.try_wait()? {
+        if let Some(status) = child.child.try_wait()? {
             break status.code();
         }
         if timeout_secs.is_some_and(|secs| started.elapsed() >= Duration::from_secs(secs)) {
+            drop(child);
             return Ok((None, String::new(), String::new(), true));
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     };
     let (out_bytes, err_bytes) = tokio::try_join!(stdout, stderr)?;
+    drop(child);
     Ok((
         exit_code,
         String::from_utf8_lossy(&out_bytes).to_string(),
@@ -2725,6 +3004,7 @@ async fn run_silent_tool(
 async fn scan_die<F>(
     filepath: &Path,
     sha256: &str,
+    timeout_override: Option<SingleScanTimeout>,
     status_cb: &mut F,
 ) -> Result<ScanIntelligence>
 where
@@ -2736,15 +3016,22 @@ where
             anyhow!("tools/die/diec.exe not found. Extract Detect It Easy Windows release into tools/die/.")
         })?;
 
-    status_cb("Running offline Detect It Easy (diec.exe)...");
+    let timeout_secs = resolve_timeout_secs(timeout_override, Some(90));
+    status_cb(&format!(
+        "Running offline Detect It Easy (diec.exe, {})...",
+        format_timeout_label(timeout_secs),
+    ));
 
     let args = vec![
         "--json".to_string(),
         filepath.to_string_lossy().to_string(),
     ];
-    let (exit_code, stdout, stderr, timed_out) = run_silent_tool(diec_exe, args, Some(90)).await?;
+    let (exit_code, stdout, stderr, timed_out) = run_silent_tool(diec_exe, args, timeout_secs).await?;
     if timed_out {
-        return Err(anyhow!("Detect It Easy timed out after 90s."));
+        return Err(anyhow!(
+            "Detect It Easy timed out after {}s.",
+            timeout_secs.unwrap_or(90)
+        ));
     }
 
     let json_start = stdout.find('{');
@@ -2952,6 +3239,7 @@ async fn scan_capa<F>(
     sha256: &str,
     size_bytes: u64,
     profile: &ScannerProfile,
+    timeout_override: Option<SingleScanTimeout>,
     status_cb: &mut F,
 ) -> Result<ScanIntelligence>
 where
@@ -2994,18 +3282,21 @@ where
         anyhow!("tools/capa.exe not found. Download standalone capa.exe from github.com/mandiant/capa/releases into tools/.")
     })?;
 
-    let timeout_secs = offline_analysis_timeout(size_bytes, profile.offline_timeout_secs, 600);
+    let default_secs = offline_analysis_timeout(size_bytes, profile.offline_timeout_secs, 600);
+    let timeout_secs = resolve_timeout_secs(timeout_override, Some(default_secs));
     status_cb(&format!(
-        "Running offline Mandiant capa ({:.2} MiB, up to {timeout_secs}s)…",
-        size_bytes as f64 / (1024.0 * 1024.0)
+        "Running offline Mandiant capa ({:.2} MiB, {})…",
+        size_bytes as f64 / (1024.0 * 1024.0),
+        format_timeout_label(timeout_secs),
     ));
 
     let target = filepath.to_string_lossy();
     let args = ["-q", "-j", "--", &target].map(str::to_owned);
-    let (exit_code, stdout, stderr, timed_out) = run_silent_tool(capa_exe, args, Some(timeout_secs)).await?;
+    let (exit_code, stdout, stderr, timed_out) = run_silent_tool(capa_exe, args, timeout_secs).await?;
     if timed_out {
         return Err(anyhow!(
-            "Mandiant capa did not finish within {timeout_secs}s on this {:.1} MiB binary. No capa findings are available.",
+            "Mandiant capa did not finish within {}s on this {:.1} MiB binary. No capa findings are available.",
+            timeout_secs.unwrap_or(default_secs),
             size_bytes as f64 / (1024.0 * 1024.0)
         ));
     }
@@ -3250,6 +3541,7 @@ async fn scan_floss<F>(
     sha256: &str,
     size_bytes: u64,
     profile: &ScannerProfile,
+    timeout_override: Option<SingleScanTimeout>,
     status_cb: &mut F,
 ) -> Result<ScanIntelligence>
 where
@@ -3293,10 +3585,12 @@ where
     })?;
 
     let large_file = size_bytes > 16 * 1024 * 1024;
-    let timeout_secs = offline_analysis_timeout(size_bytes, profile.offline_timeout_secs, 300);
+    let default_secs = offline_analysis_timeout(size_bytes, profile.offline_timeout_secs, 300);
+    let timeout_secs = resolve_timeout_secs(timeout_override, Some(default_secs));
     status_cb(&format!(
-        "Running offline Mandiant FLOSS deobfuscation ({:.2} MiB, up to {timeout_secs}s)…",
-        size_bytes as f64 / (1024.0 * 1024.0)
+        "Running offline Mandiant FLOSS deobfuscation ({:.2} MiB, {})…",
+        size_bytes as f64 / (1024.0 * 1024.0),
+        format_timeout_label(timeout_secs),
     ));
 
     let mut args = vec!["-q", "-j"];
@@ -3305,7 +3599,7 @@ where
     }
     let target = filepath.to_string_lossy();
     args.extend(["--only", "static", "stack", "tight", "decoded", "--", &target]);
-    let output = run_silent_tool(floss_exe.clone(), args.into_iter().map(str::to_owned), Some(timeout_secs)).await?;
+    let output = run_silent_tool(floss_exe.clone(), args.into_iter().map(str::to_owned), timeout_secs).await?;
     let analysis_limit = if large_file && output.3 {
         Some("Full deobfuscation timed out. FLOSS extracted static strings only.")
     } else if large_file && output.0 != Some(0) {
@@ -3314,19 +3608,24 @@ where
         None
     };
     let static_only = analysis_limit.is_some();
+    let fallback_timeout = resolve_timeout_secs(timeout_override, Some(120));
     let (exit_code, stdout, stderr, timed_out) = if static_only {
         status_cb("Running FLOSS static string extraction after full deobfuscation could not finish…");
         let args = ["-q", "-j", "--only", "static", "--", &target].map(str::to_owned);
-        run_silent_tool(floss_exe, args, Some(120)).await?
+        run_silent_tool(floss_exe, args, fallback_timeout).await?
     } else {
         output
     };
     if timed_out {
         if static_only {
-            return Err(anyhow!("Mandiant FLOSS could not complete deobfuscation and the static string fallback timed out after 120s."));
+            return Err(anyhow!(
+                "Mandiant FLOSS could not complete deobfuscation and the static string fallback timed out after {}s.",
+                fallback_timeout.unwrap_or(120)
+            ));
         }
         return Err(anyhow!(
-            "Mandiant FLOSS timed out after {timeout_secs}s on this {:.1} MiB binary.",
+            "Mandiant FLOSS timed out after {}s on this {:.1} MiB binary.",
+            timeout_secs.unwrap_or(default_secs),
             size_bytes as f64 / (1024.0 * 1024.0)
         ));
     }
@@ -3532,6 +3831,28 @@ mod tests {
         assert_eq!(offline_analysis_timeout(64 * MIB, 0, 600), 1200);
         assert_eq!(offline_analysis_timeout(64 * MIB, 0, 300), 600);
         assert_eq!(offline_analysis_timeout(64 * MIB, 1800, 300), 1800);
+    }
+
+    #[test]
+    fn single_scan_timeout_overrides_defaults() {
+        assert_eq!(resolve_timeout_secs(None, Some(600)), Some(600));
+        assert_eq!(resolve_timeout_secs(None, None), None);
+        assert_eq!(resolve_timeout_secs(Some(SingleScanTimeout::Unlimited), Some(600)), None);
+        assert_eq!(resolve_timeout_secs(Some(SingleScanTimeout::Seconds(900)), Some(600)), Some(900));
+        assert_eq!(resolve_timeout_secs(Some(SingleScanTimeout::Seconds(3)), Some(600)), Some(10));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_object_struct_sizes_match_win32_abi() {
+        use std::mem::size_of;
+        if cfg!(target_pointer_width = "64") {
+            assert_eq!(size_of::<win_job::JobObjectBasicLimitInformation>(), 64);
+            assert_eq!(size_of::<win_job::JobObjectExtendedLimitInformation>(), 144);
+        } else {
+            assert_eq!(size_of::<win_job::JobObjectBasicLimitInformation>(), 48);
+            assert_eq!(size_of::<win_job::JobObjectExtendedLimitInformation>(), 112);
+        }
     }
 
     #[test]

@@ -17,6 +17,14 @@ pub enum ScanTarget {
     Provider(ScannerProvider),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanOutcome {
+    Complete,
+    Limited,
+    Skipped,
+    Failed,
+}
+
 impl ScanTarget {
     pub fn label(self) -> &'static str {
         match self {
@@ -30,6 +38,7 @@ impl ScanTarget {
 pub struct ScanControl {
     state: watch::Sender<ScanState>,
     active: Arc<Mutex<HashMap<ScanTarget, watch::Sender<bool>>>>,
+    outcomes: Arc<Mutex<HashMap<ScanTarget, ScanOutcome>>>,
 }
 
 impl ScanControl {
@@ -37,6 +46,7 @@ impl ScanControl {
         Self {
             state: watch::channel(ScanState::Running).0,
             active: Arc::default(),
+            outcomes: Arc::default(),
         }
     }
 
@@ -67,6 +77,14 @@ impl ScanControl {
             .collect();
         scanners.sort_unstable_by_key(|(target, _)| target.label());
         scanners
+    }
+
+    pub fn record_outcome(&self, target: ScanTarget, outcome: ScanOutcome) {
+        self.outcomes.lock().unwrap().insert(target, outcome);
+    }
+
+    pub fn outcomes(&self) -> HashMap<ScanTarget, ScanOutcome> {
+        self.outcomes.lock().unwrap().clone()
     }
 
     pub async fn ready(&self) -> bool {
@@ -107,6 +125,7 @@ impl ScanControl {
 
     pub fn register(&self, target: ScanTarget) -> ActiveScanner<'_> {
         let (skip, skipped) = watch::channel(false);
+        self.outcomes.lock().unwrap().remove(&target);
         self.active.lock().unwrap().insert(target, skip);
         ActiveScanner { control: self, target, skipped }
     }

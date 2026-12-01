@@ -3,6 +3,9 @@
 *.exe
 *.pdb
 
+# Release archives in repo root (e.g. CrackOrTrap-3.3.0-windows-x64.zip)
+/*.zip
+
 # Personal data, secrets, encrypted configs & backups (NEVER commit!)
 /personal/
 config.enc
