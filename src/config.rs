@@ -301,6 +301,8 @@ pub struct ScannerProfile {
     pub poll_interval_secs: u64,
     #[serde(default)]
     pub rate_delay_secs: u64,
+    #[serde(default)]
+    pub offline_timeout_secs: u64,
 }
 
 impl ScannerProfile {
@@ -311,6 +313,7 @@ impl ScannerProfile {
             base_url: String::new(),
             poll_interval_secs: poll,
             rate_delay_secs: 0,
+            offline_timeout_secs: 0,
         }
     }
 

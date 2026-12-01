@@ -46,13 +46,17 @@ Designed to separate **real non-crack malware** (infostealers, RATs, C2, persist
 
 ### 1. Prerequisites
 - [Rust toolchain](https://rustup.rs/) (`stable-x86_64-pc-windows-msvc`)
-- PowerShell 5.1+ (built into Windows 10/11)
+- [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio) with **Desktop development with C++** and a Windows SDK
+- PowerShell 5.1+ (built into Windows 10/11) for optional tool setup
 
 ### 2. Build the Release Binary
-```powershell
-cargo build --release
-Copy-Item .\target\release\crackortrap.exe .\CrackOrTrap.exe
+Run this from Command Prompt in the project folder, or double-click `build.cmd`.
+
+```cmd
+build.cmd
 ```
+
+Cargo downloads the Rust libraries specified in `Cargo.lock` as needed. The script places `CrackOrTrap.exe` in the project folder. Use `build.cmd --with-tools` to build and download the optional offline tools and rules in one command.
 
 ### 3. Download Offline Engines & YARA-Forge Core *(Optional, Recommended)*
 ```powershell

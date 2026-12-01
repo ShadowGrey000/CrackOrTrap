@@ -6,11 +6,12 @@ use crate::config::{
     AiProvider, AppConfig, AppPaths, ScannerProvider,
 };
 use crate::reporter::{generate_markdown_report, save_reports};
+use crate::scan_control::{ScanControl, ScanState, ScanTarget};
 use crate::scanner::{
     collect_multi_scan_intelligence, find_bundled_tool, run_one_scanner, DetectionEntry,
     MultiScanBundle, ScannerRunResult,
 };
-use crate::static_analyzer::{run_local_static_analysis_opts, LocalStaticReport};
+use crate::static_analyzer::{run_local_static_analysis_controlled, LocalStaticReport};
 use chrono::Local;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect,
@@ -20,7 +21,6 @@ use serde_json::Value;
 use std::f32::consts::TAU;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -72,6 +72,28 @@ struct CompletedScan {
     html_path: PathBuf,
 }
 
+async fn scan_local(
+    filepath: PathBuf,
+    rules_dir: PathBuf,
+    enabled: bool,
+    control: ScanControl,
+) -> anyhow::Result<(LocalStaticReport, bool)> {
+    tokio::task::spawn_blocking(move || {
+        let scanner = enabled.then(|| control.register(ScanTarget::LocalStatic));
+        let runtime = tokio::runtime::Handle::current();
+        run_local_static_analysis_controlled(&filepath, &rules_dir, enabled, || {
+            let running = match control.state() {
+                ScanState::Running => true,
+                ScanState::Paused => runtime.block_on(control.ready()),
+                ScanState::Cancelled => false,
+            };
+            anyhow::ensure!(running, "Scan cancelled");
+            Ok(scanner.as_ref().is_some_and(|scanner| !scanner.skip_requested()))
+        })
+    })
+    .await?
+}
+
 #[derive(Clone)]
 struct HistoryEntry {
     folder_name: String,
@@ -95,6 +117,8 @@ enum BackupModalMode {
 enum BatchItemStatus {
     Queued,
     Scanning,
+    Cancelled,
+    Skipped,
     Done(Box<CompletedScan>),
     Failed(String),
 }
@@ -111,6 +135,7 @@ enum GuiEvent {
     Log(String),
     ScanDone(Box<CompletedScan>),
     ScanFailed(String),
+    ScanStopped(String),
     SingleStatus(String),
     SingleScanDone {
         idx: usize,
@@ -125,6 +150,7 @@ enum GuiEvent {
     BatchItemStarted(usize, String),
     BatchItemDone(usize, Box<CompletedScan>),
     BatchItemFailed(usize, String),
+    BatchItemSkipped(usize),
     BatchAllDone,
     ChatReply(String, String),
     ChatFailed(String),
@@ -157,7 +183,7 @@ pub struct CyberScannerApp {
     batch_running: bool,
     batch_active_idx: Option<usize>,
     batch_status: String,
-    batch_cancel: Arc<AtomicBool>,
+    scan_control: Option<ScanControl>,
 
     current: Option<CompletedScan>,
     av_filter: String,
@@ -326,7 +352,7 @@ impl CyberScannerApp {
             batch_running: false,
             batch_active_idx: None,
             batch_status: String::new(),
-            batch_cancel: Arc::new(AtomicBool::new(false)),
+            scan_control: None,
             current: None,
             av_filter: String::new(),
             chat_input: String::new(),
@@ -349,8 +375,14 @@ impl CyberScannerApp {
         self.toast = Some((msg.into(), color, Instant::now()));
     }
 
+    fn begin_scan_control(&mut self) -> ScanControl {
+        let control = ScanControl::new();
+        self.scan_control = Some(control.clone());
+        control
+    }
+
     fn start_scan(&mut self, filepath: PathBuf, force_rescan: bool) {
-        if self.scanning {
+        if self.scan_control.is_some() {
             self.set_toast("A scan is already running...", NEON_AMBER);
             return;
         }
@@ -386,11 +418,19 @@ impl CyberScannerApp {
         let reports_dir = self.paths.reports_dir.clone();
         let allow_upload = !self.opt_no_upload;
         let deep = self.opt_deep;
+        let control = self.begin_scan_control();
 
         self.rt.spawn(async move {
             let log = |m: String| {
                 let _ = tx.send(GuiEvent::Log(m));
             };
+            let stopped = || {
+                let _ = tx.send(GuiEvent::ScanStopped("Scan cancelled".into()));
+            };
+            if !control.ready().await {
+                stopped();
+                return;
+            }
 
             // Phase 1: Local Static + PE + Authenticode + YARA-X (or fast hash-only if disabled)
             let local_enabled = cfg.preferences.enable_local_pe_yarax;
@@ -403,16 +443,13 @@ impl CyberScannerApp {
                 },
             ));
             let local_start = Instant::now();
-            let fp_c = filepath.clone();
-            let rd_c = rules_dir.clone();
-            let local_res = tokio::task::spawn_blocking(move || {
-                run_local_static_analysis_opts(&fp_c, &rd_c, local_enabled)
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!(e))
-            .and_then(|r| r);
+            let local_res = scan_local(filepath.clone(), rules_dir, local_enabled, control.clone()).await;
 
-            let local = match local_res {
+            if !control.ready().await {
+                stopped();
+                return;
+            }
+            let (local, local_enabled) = match local_res {
                 Ok(l) => l,
                 Err(e) => {
                     let _ = tx.send(GuiEvent::ScanFailed(format!("Local triage failed: {e:#}")));
@@ -452,9 +489,14 @@ impl CyberScannerApp {
                     Arc::new(move |msg: String| {
                         let _ = tx_cb.send(GuiEvent::Phase(2, msg));
                     }),
+                    Some(&control),
                 )
                 .await;
 
+                if !control.ready().await {
+                    stopped();
+                    return;
+                }
                 match bundle_res {
                     Ok(b) => b,
                     Err(e) => {
@@ -463,6 +505,10 @@ impl CyberScannerApp {
                     }
                 }
             };
+            if !local_enabled && bundle.results.iter().all(ScannerRunResult::was_skipped) {
+                let _ = tx.send(GuiEvent::ScanStopped("All enabled scanners were skipped".into()));
+                return;
+            }
             let comb = bundle.combined_stats();
             log(format!(
                 "PHASE 2 OK :: {}/{} scanners succeeded | Combined detections: {}/{}",
@@ -487,11 +533,15 @@ impl CyberScannerApp {
                     return;
                 }
             };
-            let ai_res = analyst
-                .analyze(&cfg, &local, &bundle, |msg| {
+            let ai_res = control
+                .run(analyst.analyze(&cfg, &local, &bundle, |msg| {
                     let _ = tx.send(GuiEvent::Phase(3, msg.to_string()));
-                })
+                }))
                 .await;
+            let Some(ai_res) = ai_res else {
+                stopped();
+                return;
+            };
 
             let (analysis, model_used, compact_telemetry) = match ai_res {
                 Ok(r) => r,
@@ -508,6 +558,10 @@ impl CyberScannerApp {
                 model_used
             ));
 
+            if !control.ready().await {
+                stopped();
+                return;
+            }
             let ai_provider = cfg.ai.provider.as_str().to_string();
             let saved = match save_reports(
                 &reports_dir,
@@ -547,7 +601,7 @@ impl CyberScannerApp {
 
     /// Re-scan the current file using ONLY one specific scanner tab (updates that tab + refreshes Summary).
     fn start_single_scanner_scan(&mut self, idx: usize, provider: ScannerProvider) {
-        if self.scanning || self.single_scanning.is_some() {
+        if self.scan_control.is_some() {
             self.set_toast("A scan is already running...", NEON_AMBER);
             return;
         }
@@ -573,10 +627,11 @@ impl CyberScannerApp {
         let deep = self.opt_deep;
         let sha256 = cur.local.sha256.clone();
         let size_bytes = cur.local.size_bytes;
+        let control = self.begin_scan_control();
 
         self.rt.spawn(async move {
             let tx_cb = tx.clone();
-            let res = run_one_scanner(
+            let scan = run_one_scanner(
                 &cfg,
                 provider,
                 &filepath,
@@ -588,8 +643,16 @@ impl CyberScannerApp {
                 Arc::new(move |msg: String| {
                     let _ = tx_cb.send(GuiEvent::SingleStatus(msg));
                 }),
-            )
-            .await;
+            );
+            let Some(res) = control.run_scanner(provider, scan).await else {
+                let message = if control.state() == ScanState::Cancelled {
+                    "Scan cancelled".into()
+                } else {
+                    format!("Skipped {short}")
+                };
+                let _ = tx.send(GuiEvent::ScanStopped(message));
+                return;
+            };
 
             let sr = match res {
                 Ok(r) => r,
@@ -618,12 +681,20 @@ impl CyberScannerApp {
             let mut new_html = None;
 
             if let Ok(mut analyst) = AiAnalyst::new(cfg.ai.timeout_secs) {
-                if let Ok((an, mdl, _)) = analyst
-                    .analyze(&cfg, &cur.local, &updated_bundle, |msg| {
+                let analysis = control
+                    .run(analyst.analyze(&cfg, &cur.local, &updated_bundle, |msg| {
                         let _ = tx.send(GuiEvent::SingleStatus(format!("AI: {msg}")));
-                    })
-                    .await
-                {
+                    }))
+                    .await;
+                let Some(analysis) = analysis else {
+                    let _ = tx.send(GuiEvent::ScanStopped("Scan cancelled".into()));
+                    return;
+                };
+                if let Ok((an, mdl, _)) = analysis {
+                    if !control.ready().await {
+                        let _ = tx.send(GuiEvent::ScanStopped("Scan cancelled".into()));
+                        return;
+                    }
                     let ai_provider = cfg.ai.provider.as_str().to_string();
                     if let Ok(saved) = save_reports(
                         &reports_dir,
@@ -716,17 +787,25 @@ impl CyberScannerApp {
                 GuiEvent::Log(m) => self.push_log(m),
                 GuiEvent::ScanDone(done) => {
                     self.scanning = false;
+                    self.scan_control = None;
                     self.scan_phase = 3;
                     self.current = Some(*done);
                     self.result_tab = ResultTab::Summary;
                     self.history_items = load_scan_history(&self.paths.reports_dir);
-                    self.set_toast("ALL SCANNERS COMPLETE — SUMMARY READY", NEON_GREEN);
+                    self.set_toast("SCAN COMPLETE — SUMMARY READY", NEON_GREEN);
                 }
                 GuiEvent::ScanFailed(err) => {
                     self.scanning = false;
+                    self.scan_control = None;
                     self.last_error = Some(err.clone());
                     self.push_log(format!("ERROR :: {err}"));
                     self.set_toast("SCAN FAILED — CHECK ERROR / API CONFIG", NEON_RED);
+                }
+                GuiEvent::ScanStopped(message) => {
+                    self.scanning = false;
+                    self.single_scanning = None;
+                    self.scan_control = None;
+                    self.set_toast(message, NEON_AMBER);
                 }
                 GuiEvent::SingleStatus(msg) => {
                     if let Some((idx, _)) = self.single_scanning {
@@ -744,6 +823,7 @@ impl CyberScannerApp {
                 } => {
                     let label = result.short_label.clone();
                     self.single_scanning = None;
+                    self.scan_control = None;
                     if let Some(ref mut cur) = self.current {
                         if idx < cur.bundle.results.len() {
                             cur.bundle.results[idx] = result;
@@ -767,6 +847,7 @@ impl CyberScannerApp {
                 }
                 GuiEvent::SingleScanFailed(err) => {
                     self.single_scanning = None;
+                    self.scan_control = None;
                     self.set_toast(format!("Single scanner error: {err}"), NEON_RED);
                 }
                 GuiEvent::BatchItemStarted(idx, label) => {
@@ -796,15 +877,31 @@ impl CyberScannerApp {
                         item.status = BatchItemStatus::Failed(err);
                     }
                 }
+                GuiEvent::BatchItemSkipped(idx) => {
+                    if let Some(item) = self.batch_items.get_mut(idx) {
+                        item.status = BatchItemStatus::Skipped;
+                    }
+                }
                 GuiEvent::BatchAllDone => {
                     self.batch_running = false;
+                    let cancelled = self.scan_control.take().is_some_and(|control| {
+                        control.state() == ScanState::Cancelled
+                    });
                     let done_n = self
                         .batch_items
                         .iter()
                         .filter(|i| matches!(i.status, BatchItemStatus::Done(_)))
                         .count();
-                    self.batch_status = format!("Folder audit complete ({done_n}/{} scanned)", self.batch_items.len());
-                    self.set_toast(self.batch_status.clone(), NEON_GREEN);
+                    if cancelled {
+                        for item in &mut self.batch_items {
+                            if matches!(item.status, BatchItemStatus::Queued | BatchItemStatus::Scanning) {
+                                item.status = BatchItemStatus::Cancelled;
+                            }
+                        }
+                    }
+                    let outcome = if cancelled { "cancelled" } else { "complete" };
+                    self.batch_status = format!("Folder audit {outcome} ({done_n}/{} scanned)", self.batch_items.len());
+                    self.set_toast(self.batch_status.clone(), if cancelled { NEON_AMBER } else { NEON_GREEN });
                 }
                 GuiEvent::ChatReply(q, a) => {
                     self.chat_waiting = false;
@@ -862,7 +959,7 @@ impl CyberScannerApp {
     }
 
     fn start_folder_scan(&mut self, folder: PathBuf) {
-        if self.scanning || self.batch_running {
+        if self.scan_control.is_some() {
             self.set_toast("A scan or folder audit is already running...", NEON_AMBER);
             return;
         }
@@ -899,7 +996,6 @@ impl CyberScannerApp {
         self.batch_running = true;
         self.batch_active_idx = None;
         self.batch_status = format!("Queued {} files from {folder_name}...", self.batch_items.len());
-        self.batch_cancel = Arc::new(AtomicBool::new(false));
         self.current = None;
         self.last_error = None;
         self.page = SidebarPage::Dashboard;
@@ -911,33 +1007,26 @@ impl CyberScannerApp {
         let allow_upload = !self.opt_no_upload;
         let deep = self.opt_deep;
         let tx = self.tx.clone();
-        let cancel = self.batch_cancel.clone();
+        let control = self.begin_scan_control();
 
         self.rt.spawn(async move {
             let local_enabled = cfg.preferences.enable_local_pe_yarax;
             for (idx, (filepath, rel_label)) in targets.into_iter().enumerate() {
-                if cancel.load(Ordering::Relaxed) {
-                    let _ = tx.send(GuiEvent::BatchItemFailed(idx, "Cancelled".into()));
-                    continue;
+                if !control.ready().await {
+                    break;
                 }
                 let _ = tx.send(GuiEvent::BatchItemStarted(idx, rel_label.clone()));
 
-                let fp_c = filepath.clone();
-                let rd_c = rules_dir.clone();
                 let local_started = Instant::now();
-                let local_res = tokio::task::spawn_blocking(move || {
-                    run_local_static_analysis_opts(&fp_c, &rd_c, local_enabled)
-                })
-                .await;
+                let local_res = scan_local(filepath.clone(), rules_dir.clone(), local_enabled, control.clone()).await;
 
-                let local = match local_res {
-                    Ok(Ok(r)) => r,
-                    Ok(Err(e)) => {
-                        let _ = tx.send(GuiEvent::BatchItemFailed(idx, format!("Static error: {e:#}")));
-                        continue;
-                    }
+                if !control.ready().await {
+                    break;
+                }
+                let (local, local_enabled) = match local_res {
+                    Ok(r) => r,
                     Err(e) => {
-                        let _ = tx.send(GuiEvent::BatchItemFailed(idx, format!("Task error: {e}")));
+                        let _ = tx.send(GuiEvent::BatchItemFailed(idx, format!("Static error: {e:#}")));
                         continue;
                     }
                 };
@@ -949,7 +1038,7 @@ impl CyberScannerApp {
                         results: vec![],
                     }
                 } else {
-                    match collect_multi_scan_intelligence(
+                    let result = collect_multi_scan_intelligence(
                         &cfg,
                         &filepath,
                         &local.sha256,
@@ -958,9 +1047,13 @@ impl CyberScannerApp {
                         allow_upload,
                         deep,
                         Arc::new(|_: String| {}),
+                        Some(&control),
                     )
-                    .await
-                    {
+                    .await;
+                    if !control.ready().await {
+                        break;
+                    }
+                    match result {
                         Ok(b) => b,
                         Err(e) => {
                             let _ = tx.send(GuiEvent::BatchItemFailed(idx, format!("Scanner error: {e:#}")));
@@ -969,6 +1062,10 @@ impl CyberScannerApp {
                     }
                 };
 
+                if !local_enabled && bundle.results.iter().all(ScannerRunResult::was_skipped) {
+                    let _ = tx.send(GuiEvent::BatchItemSkipped(idx));
+                    continue;
+                }
                 let mut analyst = match AiAnalyst::new(cfg.ai.timeout_secs) {
                     Ok(a) => a,
                     Err(e) => {
@@ -976,15 +1073,20 @@ impl CyberScannerApp {
                         continue;
                     }
                 };
+                let outcome = control.run(analyst.analyze(&cfg, &local, &bundle, |_| {})).await;
                 let (analysis, model_used, compact_telemetry) =
-                    match analyst.analyze(&cfg, &local, &bundle, |_| {}).await {
-                        Ok(r) => r,
-                        Err(e) => {
+                    match outcome {
+                        None => break,
+                        Some(Ok(r)) => r,
+                        Some(Err(e)) => {
                             let _ = tx.send(GuiEvent::BatchItemFailed(idx, format!("AI error: {e:#}")));
                             continue;
                         }
                     };
 
+                if !control.ready().await {
+                    break;
+                }
                 let ai_provider = cfg.ai.provider.as_str().to_string();
                 let saved = match save_reports(
                     &reports_dir,
@@ -1024,6 +1126,10 @@ impl CyberScannerApp {
     }
 
     fn load_history_into_hud(&mut self, entry: &HistoryEntry) {
+        if self.single_scanning.is_some() {
+            self.set_toast("Finish or cancel the current scan before opening a saved result", NEON_AMBER);
+            return;
+        }
         match fs::read_to_string(&entry.json_path)
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -1156,7 +1262,7 @@ impl eframe::App for CyberScannerApp {
 
                         // Primary Scan File + Scan Folder Buttons
                         ui.horizontal(|ui| {
-                            let busy = self.scanning || self.batch_running;
+                            let busy = self.scan_control.is_some();
                             let scan_btn = egui::Button::new(
                                 RichText::new(" + FILE ")
                                     .font(FontId::monospace(12.0))
@@ -1487,6 +1593,20 @@ impl eframe::App for CyberScannerApp {
             let _ = save_config(&self.paths.config_path, &self.cfg);
         }
 
+        // Take one snapshot for the skip buttons and the live status in both panels.
+        let active_scanners = self.scan_control.as_ref()
+            .map(ScanControl::active_scanners).unwrap_or_default();
+        let parallel_status = if self.scan_phase == 2 {
+            if active_scanners.is_empty() {
+                "Waiting for scanner results…".into()
+            } else {
+                let labels: Vec<_> = active_scanners.iter().map(|(target, _)| target.label()).collect();
+                format!("Active scanners: {}", labels.join(", "))
+            }
+        } else {
+            self.scan_status.clone()
+        };
+
         // ── BOTTOM STATUS BAR ─────────────────────────────────────────────────
         egui::TopBottomPanel::bottom("cyber_status")
             .frame(
@@ -1496,6 +1616,38 @@ impl eframe::App for CyberScannerApp {
                     .stroke(Stroke::new(1.0_f32, BORDER_DIM)),
             )
             .show(ctx, |ui| {
+                if let Some(control) = &self.scan_control {
+                    ui.horizontal_wrapped(|ui| {
+                        let state = control.state();
+                        if state == ScanState::Cancelled {
+                            ui.label(RichText::new("Cancelling…").color(NEON_AMBER));
+                            return;
+                        }
+                        let paused = state == ScanState::Paused;
+                        if ui.button(if paused { "Resume scan" } else { "Pause scan" })
+                            .on_hover_text("Pause progress in CrackOrTrap. Work already started by a scanner may keep running.")
+                            .clicked()
+                        {
+                            control.toggle_pause();
+                        }
+                        if ui.button(RichText::new("Cancel scan").color(NEON_RED))
+                            .on_hover_text("Stop this scan and any queued files. Submitted cloud scans may continue remotely.")
+                            .clicked()
+                        {
+                            control.cancel();
+                            return;
+                        }
+                        if paused {
+                            ui.label(RichText::new("Paused").color(NEON_AMBER));
+                        }
+                        for (target, skip) in &active_scanners {
+                            let label = format!("Skip {}", target.label());
+                            if ui.button(label).on_hover_text("Skip this scanner for the current file.").clicked() {
+                                skip.send_replace(true);
+                            }
+                        }
+                    });
+                }
                 ui.horizontal(|ui| {
                     if let Some((ref msg, col, _)) = self.toast {
                         ui.label(
@@ -1506,7 +1658,7 @@ impl eframe::App for CyberScannerApp {
                         );
                     } else if self.scanning {
                         ui.label(
-                            RichText::new(format!("▸ SCANNING :: {}", self.scan_status))
+                            RichText::new(format!("▸ SCANNING :: {parallel_status}"))
                                 .font(FontId::monospace(11.5))
                                 .color(NEON_CYAN),
                         );
@@ -1548,7 +1700,7 @@ impl eframe::App for CyberScannerApp {
                 }
 
                 match self.page {
-                    SidebarPage::Dashboard => self.ui_dashboard(ui),
+                    SidebarPage::Dashboard => self.ui_dashboard(ui, &parallel_status),
                     SidebarPage::AiChat => self.ui_ai_chat(ui),
                     SidebarPage::ApiConfig => self.ui_api_config(ui),
                     SidebarPage::UiSettings => self.ui_display_settings(ctx, ui),
@@ -1594,9 +1746,9 @@ impl eframe::App for CyberScannerApp {
 }
 
 impl CyberScannerApp {
-    fn ui_dashboard(&mut self, ui: &mut egui::Ui) {
+    fn ui_dashboard(&mut self, ui: &mut egui::Ui, scan_status: &str) {
         if self.scanning {
-            self.ui_scanning_hud(ui);
+            self.ui_scanning_hud(ui, scan_status);
             return;
         }
 
@@ -1766,15 +1918,7 @@ impl CyberScannerApp {
                     accent,
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if self.batch_running {
-                        if ui
-                            .small_button(RichText::new("✖ STOP QUEUE").font(FontId::monospace(10.5)).color(NEON_RED))
-                            .clicked()
-                        {
-                            self.batch_cancel.store(true, Ordering::Relaxed);
-                            self.set_toast("Stopping folder audit after current file...", NEON_AMBER);
-                        }
-                    } else if ui
+                    if !self.batch_running && ui
                         .small_button(RichText::new("✖ CLEAR QUEUE").font(FontId::monospace(10.5)).color(TEXT_MUTED))
                         .clicked()
                     {
@@ -1833,6 +1977,12 @@ impl CyberScannerApp {
                                             BatchItemStatus::Scanning => {
                                                 neon_badge(ui, "SCANNING...", NEON_CYAN);
                                             }
+                                            BatchItemStatus::Cancelled => {
+                                                neon_badge(ui, "CANCELLED", TEXT_MUTED);
+                                            }
+                                            BatchItemStatus::Skipped => {
+                                                neon_badge(ui, "SKIPPED", TEXT_MUTED);
+                                            }
                                             BatchItemStatus::Failed(err) => {
                                                 neon_badge(ui, "ERR", NEON_AMBER);
                                                 ui.label(
@@ -1844,10 +1994,11 @@ impl CyberScannerApp {
                                             BatchItemStatus::Done(comp) => {
                                                 let btn_lbl = if is_selected { "VIEWING" } else { "OPEN →" };
                                                 if ui
-                                                    .small_button(
-                                                        RichText::new(btn_lbl)
+                                                    .add_enabled(
+                                                        self.single_scanning.is_none(),
+                                                        egui::Button::new(RichText::new(btn_lbl)
                                                             .font(FontId::monospace(10.2))
-                                                            .color(if is_selected { NEON_GREEN } else { theme_col }),
+                                                            .color(if is_selected { NEON_GREEN } else { theme_col })).small(),
                                                     )
                                                     .clicked()
                                                 {
@@ -2060,7 +2211,11 @@ impl CyberScannerApp {
 
         // 3. Per-Scanner Results Overview — uniform 4-column rows, pixel-exact synced card heights, clickable scanner name →!
         let total_cards = cur.bundle.results.len() + if cur.local_enabled { 1 } else { 0 };
-        section_heading(ui, &format!("SCANNER RESULTS OVERVIEW ({total_cards} RUN)"), theme_col);
+        let run_count = total_cards - cur.bundle.results.iter().filter(|result| result.was_skipped()).count();
+        section_heading(ui, &format!("SCANNER RESULTS OVERVIEW ({run_count} RUN)"), theme_col);
+        if auth_st == "Skipped by user" {
+            ui.label(RichText::new("Local PE & YARA-X was skipped.").color(TEXT_MUTED));
+        }
         let ov_h_id = egui::Id::new("scanner_overview_card_h").with(&cur.local.sha256);
         let synced_ov_h = ui.ctx().data(|d| d.get_temp::<f32>(ov_h_id)).unwrap_or(68.0).max(68.0);
         let mut max_ov_nat = 68.0_f32;
@@ -2104,7 +2259,9 @@ impl CyberScannerApp {
                                 });
                             });
                             ui.add_space(5.0);
-                            if let Some(ref err) = sr.error {
+                            if sr.was_skipped() {
+                                neon_badge(ui, "SKIPPED", TEXT_MUTED);
+                            } else if let Some(ref err) = sr.error {
                                 neon_badge(ui, "ERROR", NEON_AMBER);
                                 ui.add_space(3.0);
                                 let short_err: String = err.chars().take(42).collect();
@@ -2131,8 +2288,11 @@ impl CyberScannerApp {
                                             &format!("{} / {} MALICIOUS", intel.stats.malicious, intel.stats.total()),
                                             card_accent,
                                         );
-                                    } else {
+                                    } else if sr.analysis_limit().is_none() {
                                         neon_badge(ui, &format!("0 / {} CLEAN", intel.stats.total()), NEON_GREEN);
+                                    }
+                                    if let Some(limit) = sr.analysis_limit() {
+                                        ui.label(RichText::new("LIMITED").color(NEON_AMBER)).on_hover_text(limit);
                                     }
                                     if intel.uploaded_fresh {
                                         neon_badge(ui, "UPLOADED", theme_col);
@@ -2647,7 +2807,7 @@ impl CyberScannerApp {
         let (_, accent) = scanner_tab_badge(sr);
         let (mode_badge, has_sandbox, _) = sr.provider.scan_mode_info();
         let is_this_scanning = matches!(self.single_scanning, Some((i, _)) if i == idx);
-        let any_busy = self.scanning || self.single_scanning.is_some();
+        let any_busy = self.scan_control.is_some();
 
         // 1. Header Card + Local/Web Launcher + Single-Scanner Scan + Ask AI + Universal Top Search Bar
         cyber_card(ui, accent, |ui| {
@@ -2791,6 +2951,11 @@ impl CyberScannerApp {
                 }
             }
 
+            if sr.was_skipped() {
+                ui.add_space(8.0);
+                ui.label(RichText::new("Skipped during this scan.").color(TEXT_MUTED));
+                return;
+            }
             if let Some(ref err) = sr.error {
                 ui.add_space(8.0);
                 ui.label(RichText::new(format!("✖ {err}")).font(FontId::monospace(12.0)).color(NEON_RED));
@@ -2799,6 +2964,9 @@ impl CyberScannerApp {
 
             if let Some(ref intel) = sr.intel {
                 ui.add_space(6.0);
+                if let Some(limit) = sr.analysis_limit() {
+                    ui.label(RichText::new(limit).color(NEON_AMBER));
+                }
                 ui.horizontal_wrapped(|ui| {
                     let det_text = format!(
                         "{} MALICIOUS / {} SUSPICIOUS / {} TOTAL",
@@ -2806,7 +2974,9 @@ impl CyberScannerApp {
                         intel.stats.suspicious,
                         intel.stats.total()
                     );
-                    neon_badge(ui, &det_text, accent);
+                    if sr.analysis_limit().is_none() {
+                        neon_badge(ui, &det_text, accent);
+                    }
                     if let Some(ref lbl) = intel.popular_threat_label {
                         neon_badge(ui, &format!("LABEL: {lbl}"), NEON_AMBER);
                     }
@@ -3233,6 +3403,8 @@ impl CyberScannerApp {
                             });
                         }
                         ui.add_space(6.0);
+                    } else if sr.analysis_limit().is_some() {
+                        ui.label(RichText::new("Deobfuscated strings could not be assessed.").color(NEON_AMBER));
                     } else if hits.is_empty() {
                         ui.label(
                             RichText::new("0 hidden stealer/C2/Defender-tampering IOCs found in deobfuscated strings.")
@@ -3397,7 +3569,9 @@ impl CyberScannerApp {
                     }
                 }
             }
-            if shown == 0 {
+            if shown == 0 && sr.analysis_limit().is_some() {
+                ui.label(RichText::new("Detection counts are unavailable for this limited result.").color(NEON_AMBER));
+            } else if shown == 0 {
                 ui.label(
                     RichText::new(if !intel.found_in_db {
                         "Hash not found in this scanner's database."
@@ -4085,7 +4259,7 @@ impl CyberScannerApp {
         });
     }
 
-    fn ui_scanning_hud(&self, ui: &mut egui::Ui) {
+    fn ui_scanning_hud(&self, ui: &mut egui::Ui, scan_status: &str) {
         let elapsed = self
             .scan_started_at
             .map(|t| t.elapsed().as_secs_f32())
@@ -4125,7 +4299,7 @@ impl CyberScannerApp {
                             ui.label(RichText::new(&self.target_path_label).font(FontId::monospace(11.0)).color(TEXT_MUTED));
                             ui.add_space(4.0);
                             ui.label(
-                                RichText::new(format!("{}  ({:.0}s elapsed)", self.scan_status, elapsed))
+                                RichText::new(format!("{scan_status}  ({elapsed:.0}s elapsed)"))
                                     .font(FontId::monospace(12.0))
                                     .color(NEON_GREEN),
                             );
@@ -4582,6 +4756,16 @@ impl CyberScannerApp {
                         .font(FontId::monospace(10.5))
                         .color(NEON_GREEN),
                 );
+                if matches!(provider, ScannerProvider::Capa | ScannerProvider::Floss) {
+                    ui.horizontal(|ui| {
+                        ui.label("Analysis timeout (seconds)");
+                        ui.add(egui::DragValue::new(&mut prof.offline_timeout_secs).range(0..=7200))
+                            .on_hover_text("0 uses the automatic file-size limit. Custom limits range from 30 to 7200 seconds.");
+                        if prof.offline_timeout_secs > 0 && prof.offline_timeout_secs < 30 {
+                            ui.label("Minimum 30 s");
+                        }
+                    });
+                }
                 return;
             }
 
@@ -5106,8 +5290,14 @@ impl CyberScannerApp {
 // ── Reusable Cyber HUD Helpers ────────────────────────────────────────────────
 
 fn scanner_tab_badge(sr: &ScannerRunResult) -> (String, Color32) {
+    if sr.was_skipped() {
+        return (format!("{} · SKIPPED", sr.short_label.to_uppercase()), TEXT_MUTED);
+    }
     if sr.error.is_some() {
         return (format!("{} · ERR", sr.short_label.to_uppercase()), NEON_AMBER);
+    }
+    if sr.analysis_limit().is_some() {
+        return (format!("{} · LIMITED", sr.short_label.to_uppercase()), NEON_AMBER);
     }
     if let Some(ref intel) = sr.intel {
         if sr.provider == ScannerProvider::Die {
