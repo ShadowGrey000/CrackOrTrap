@@ -4,29 +4,59 @@ version = "3.3.0"
 edition = "2021"
 description = "CrackOrTrap - native Rust Windows analyzer that separates real malware (stealers, RATs, C2) from crack/patcher false positives using 12 cloud & offline engines, YARA-X and AI"
 
+[features]
+default = ["gui", "static-engine"]
+gui = [
+    "dep:arboard",
+    "dep:clap",
+    "dep:colored",
+    "dep:eframe",
+    "dep:indicatif",
+    "dep:open",
+    "dep:reqwest",
+    "dep:rfd",
+    "dep:tokio",
+]
+static-engine = [
+    "dep:goblin",
+    "dep:regex",
+    "dep:yara-x",
+    "dep:zip",
+]
+
+[[bin]]
+name = "crackortrap"
+path = "src/main.rs"
+required-features = ["gui"]
+
+[[bin]]
+name = "crackortrap-static"
+path = "src/bin/crackortrap_static.rs"
+required-features = ["static-engine"]
+
 [dependencies]
 anyhow = "1.0"
-arboard = "3.4"
+arboard = { version = "3.4", optional = true }
 chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4.5", features = ["derive"] }
-colored = "3.0"
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
-goblin = "0.9"
+clap = { version = "4.5", features = ["derive"], optional = true }
+colored = { version = "3.0", optional = true }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"], optional = true }
+goblin = { version = "0.9", optional = true }
 hex = "0.4"
-indicatif = "0.17"
+indicatif = { version = "0.17", optional = true }
 md-5 = "0.10"
-open = "5.3"
-regex = "1.11"
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls", "rustls-tls-native-roots"] }
-rfd = "0.15"
+open = { version = "5.3", optional = true }
+regex = { version = "1.11", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls", "rustls-tls-native-roots"], optional = true }
+rfd = { version = "0.15", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha1 = "0.10"
 sha2 = "0.10"
-tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "time", "fs", "sync"] }
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "time", "fs", "sync"], optional = true }
 toml = "0.8"
-yara-x = "1"
-zip = { version = "2.2", default-features = false, features = ["deflate"] }
+yara-x = { version = "1", optional = true }
+zip = { version = "2.2", default-features = false, features = ["deflate"], optional = true }
 
 [profile.release]
 opt-level = 3

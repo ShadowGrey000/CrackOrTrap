@@ -13,7 +13,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
-      - name: Run unit tests
-        run: cargo test --verbose
-      - name: Build release binary
-        run: cargo build --release --verbose
+      - name: Run UI & cloud unit tests
+        run: cargo test --locked --no-default-features --features gui --bin crackortrap --verbose
+      - name: Run static-engine unit tests
+        run: cargo test --locked --no-default-features --features static-engine --bin crackortrap-static --verbose
+      - name: Build lean UI release binary
+        run: cargo build --release --locked --no-default-features --features gui --bin crackortrap --verbose
+      - name: Build standalone static/YARA-X worker binary
+        run: cargo build --release --locked --no-default-features --features static-engine --bin crackortrap-static --verbose

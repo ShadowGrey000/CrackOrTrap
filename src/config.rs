@@ -199,7 +199,7 @@ impl ScannerProvider {
             Self::Die => (
                 "OFFLINE PACKER / COMPILER ID (<1s)",
                 false,
-                "Detect It Easy (diec.exe, 100% offline, <1s): identifies exact packers, protectors, crypters, installers, and compilers (VMProtect, Themida, SteamStub, UPX, ConfuserEx, PyInstaller, AutoIt, Inno Setup).",
+                "Detect It Easy (diec.exe, 100% offline, <1s): identifies packers, protectors, crypters, installers, and compilers.",
             ),
             Self::Capa => (
                 "OFFLINE CAPABILITY ENGINE (NO UPLOAD)",
@@ -209,7 +209,7 @@ impl ScannerProvider {
             Self::Floss => (
                 "OFFLINE DEOBFUSCATION ENGINE (NO UPLOAD)",
                 false,
-                "Mandiant FLARE FLOSS (100% offline, read-only): safely emulates functions to extract hidden stack, tight, and decoded strings (hidden C2 URLs, Discord webhooks, crypto wallets) that normal string scanners miss.",
+                "Mandiant FLARE FLOSS (100% offline, read-only): safely emulates functions to extract hidden stack, tight, and decoded strings (hidden URLs and obfuscated indicators) that normal string scanners miss.",
             ),
         }
     }

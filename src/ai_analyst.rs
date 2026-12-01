@@ -54,53 +54,9 @@ const GEMINI_FALLBACK_CHAIN: &[(&str, &str)] = &[
     ("gemini-3.6-flash", "v1"),
 ];
 
-const SYSTEM_INSTRUCTION: &str = r#"You are a senior malware reverse-engineer, threat intelligence analyst, and Windows security specialist.
-
-Analyze combined local static/PE/YARA-X triage data AND cloud scanner telemetry (AV detections, sandbox behaviour_summary, MITRE ATT&CK techniques, YARA/Sigma/IDS rules, contacted infrastructure, dropped files, digital signatures, and community comments).
-
-The user frequently checks Windows binaries, game cracks, patchers, trainers, DLC unlockers, and activators. You MUST clearly separate:
-
-1. EXPECTED CRACK / PATCHER / HACKTOOL / PACKER ARTIFACTS (often benign false-positives):
-   - AV detections strictly labeled HackTool, Crack, Keygen, Patcher, GameHack, Trainer, RiskWare, PUA/PUP, Not-a-Virus, SteamEmu, Goldberg, OnlineFix, CreamAPI, Koalageddon, Activator, KMS, or generic AI/ML flags caused solely by packing.
-   - Commercial packers/protectors (UPX, VMProtect, Themida, Enigma, SteamStub) WITHOUT stealer/C2/persistence behavior.
-   - Unsigned binaries or broken/modified Authenticode signatures (`HashMismatch`, FileScan.io `PE003` "invalid certificate signature / modified after being signed") on a patched game or application binary — FileScan.io automatically labels any modified signed PE as `CONFIRMED THREAT`, which alone is an EXPECTED crack artifact, NOT proof of malware!
-   - Generic static PE API import heuristics (e.g. FileScan.io flagging `GetAsyncKeyState` as "keylogger", `VirtualAlloc`/`QueueUserAPC`/`ResumeThread` as "code injection", or VM/privilege discovery APIs on normal game engines or launchers) WITHOUT actual stealer, C2, persistence, or real malware AV detections.
-   - Standard Windows OS sandbox noise (CRL/OCSP certificate validation, normal OS/game telemetry).
-
-2. NON-CRACK MALICIOUS BEHAVIORS (TRUE RED FLAGS — trojanized crack / harmful virus / malware / stealer):
-   - Infostealers / Credential Theft: Browser profiles (Login Data, Local State, Cookies, key4.db), Discord tokens/leveldb, Telegram tdata, Steam ssfn theft, DPAPI/Vault, crypto wallets (Exodus, Electrum, MetaMask, Phantom, Atomic), clipboard crypto hijacking.
-   - Suspicious Network / C2 / Exfiltration: Malicious IPs/domains, Discord webhooks, Telegram Bot API, raw IP C2, paste sites, downloading second-stage payloads.
-   - Persistence & System Tampering: Run/RunOnce registry keys, Scheduled Tasks (schtasks), Startup folder drops, WMI persistence, Windows Services, Windows Defender disabling/exclusions (Add-MpPreference), UAC bypass, shadow copy deletion (vssadmin).
-   - Real Malware Families & Post-Exploitation: Tier-1 AV consensus or YARA/Sigma/IDS/sandbox hits identifying real malware families (Lumma, RedLine, Vidar, Stealc, Raccoon, AsyncRAT, Remcos, XWorm, AgentTesla, XMRig, SmokeLoader, Amadey, Cobalt Strike), process injection into system processes, obfuscated PowerShell/LOLBins, malicious dropped executables.
-   - Community Intelligence: Comments confirming a clean scene release OR warning of a trojanized stealer.
-
-RULES OF EVIDENCE:
-- PRIMARY MISSION OF THE SUMMARY: Answer clearly and directly whether this file ACTUALLY ACTS AS HARMFUL MALWARE (virus, infostealer, RAT, cryptominer, persistence/C2) OR ONLY ACTS AS A CRACK / PATCHED BINARY / SAFE TOOL.
-- Base EVERY claim strictly on the supplied JSON telemetry. Never invent hashes, IPs, AV names, or events.
-- Do NOT falsely mark a clean crack or patched game binary as MALICIOUS_NON_CRACK solely because AV engines label it HackTool/Crack/Generic OR solely because FileScan.io gave `CONFIRMED THREAT` due to a broken digital signature (`PE003`) or generic static API imports.
-- NEVER declare a heavily packed, brand-new binary with zero sandbox execution as CLEAN — use SUSPICIOUS_CAUTION and explain blind spots in data_coverage_limitations.
-- If there IS clear evidence of stealer/C2/persistence/Defender tampering/real malware family, set has_non_crack_behavior = true and verdict = "MALICIOUS_NON_CRACK".
-- IMPORTANT FOR NON-ADVANCED USERS: Populate `plain_english_summary` (2-3 short, friendly, everyday sentences with ZERO technical jargon — state clearly whether this file acts like harmful malware/virus/password-stealer OR just a normal crack/safe file) AND `plain_english_bullets` (3-4 short, easy-to-read bullet points answering: Harmful Malware or Crack?, Did antivirus scanners find a virus/stealer?, Any password-stealing or sneaky background behavior?, What should you do?).
-
-Return ONLY a valid JSON object matching this exact schema (no markdown wrapping if possible):
-{
-  "verdict": "CLEAN" | "BENIGN_CRACK_OR_TOOL" | "SUSPICIOUS_CAUTION" | "MALICIOUS_NON_CRACK",
-  "risk_score": 0-100,
-  "confidence": "HIGH" | "MEDIUM" | "LOW",
-  "has_non_crack_behavior": true | false,
-  "plain_english_summary": "Simple everyday explanation for a non-technical user (no jargon)",
-  "plain_english_bullets": ["Simple point 1", "Simple point 2", "Simple point 3"],
-  "executive_summary": "2-4 sentence technical executive verdict",
-  "non_crack_assessment": "Detailed separation of expected crack behavior vs non-crack malicious behavior",
-  "expected_crack_behaviors": ["..."],
-  "non_crack_red_flags": [{"category": "...", "severity": "CRITICAL|HIGH|MEDIUM|LOW", "title": "...", "evidence": "..."}],
-  "av_consensus_analysis": "...",
-  "behavioral_and_network_findings": "...",
-  "static_and_signature_findings": "...",
-  "malware_families_identified": ["..."],
-  "data_coverage_limitations": ["..."],
-  "recommended_actions": ["..."]
-}"#;
+fn system_instruction() -> String {
+    crate::rules_data::load_ai_system_prompt(None)
+}
 
 fn gemini_response_schema() -> Value {
     json!({
@@ -438,7 +394,7 @@ impl AiAnalyst {
             status_cb(&format!("Querying Google Gemini ({model})..."));
             let url = format!("{base}/{api_ver}/models/{model}:generateContent");
             let body = json!({
-                "system_instruction": { "parts": [{ "text": SYSTEM_INSTRUCTION }] },
+                "system_instruction": { "parts": [{ "text": system_instruction() }] },
                 "contents": [{ "role": "user", "parts": [{ "text": user_prompt }] }],
                 "generationConfig": {
                     "temperature": 0.15,
@@ -517,7 +473,7 @@ impl AiAnalyst {
             "temperature": 0.15,
             "response_format": { "type": "json_object" },
             "messages": [
-                { "role": "system", "content": SYSTEM_INSTRUCTION },
+                { "role": "system", "content": system_instruction() },
                 { "role": "user", "content": user_prompt }
             ]
         });
@@ -541,7 +497,7 @@ impl AiAnalyst {
                     "model": model,
                     "temperature": 0.15,
                     "messages": [
-                        { "role": "system", "content": SYSTEM_INSTRUCTION },
+                        { "role": "system", "content": system_instruction() },
                         { "role": "user", "content": user_prompt }
                     ]
                 });
@@ -604,7 +560,7 @@ impl AiAnalyst {
             "model": model,
             "max_tokens": 2048,
             "temperature": 0.15,
-            "system": SYSTEM_INSTRUCTION,
+            "system": system_instruction(),
             "messages": [
                 { "role": "user", "content": user_prompt }
             ]

@@ -5,9 +5,11 @@ mod ai_analyst;
 mod config;
 mod gui;
 mod reporter;
+mod rules_data;
 mod scan_control;
 mod scanner;
 mod static_analyzer;
+mod static_types;
 
 use ai_analyst::AiAnalyst;
 use anyhow::Result;
@@ -244,6 +246,7 @@ async fn scan_single_file_cli(
         Arc::new(move |msg: String| {
             sp2_c.set_message(format!("Phase 2/3: {msg}"));
         }),
+        None,
         None,
     )
     .await?;
