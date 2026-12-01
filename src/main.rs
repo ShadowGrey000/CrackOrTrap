@@ -368,13 +368,14 @@ fn run_cli_mode(cli: Cli, mut cfg: AppConfig, paths: AppPaths) {
     let mut had_err = false;
     for (idx, file) in files.iter().enumerate() {
         let is_last = idx + 1 == files.len();
+        let deep_vt = cli.deep || cfg.preferences.deep_vt_relationships;
         if let Err(e) = rt.block_on(scan_single_file_cli(
             file,
             &mut cfg,
             &paths,
             cli.rescan,
             allow_upload,
-            cli.deep,
+            deep_vt,
             cli.open_html,
             !cli.no_pause && is_last,
         )) {

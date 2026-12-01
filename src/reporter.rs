@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 pub struct SavedReports {
     pub dir: PathBuf,
     pub html: PathBuf,
+    #[allow(dead_code)]
     pub markdown: PathBuf,
+    #[allow(dead_code)]
     pub json: PathBuf,
 }
 

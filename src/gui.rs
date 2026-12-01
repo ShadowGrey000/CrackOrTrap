@@ -3,7 +3,7 @@
 use crate::ai_analyst::{build_compact_telemetry, AiAnalyst, ThreatAnalysisResult};
 use crate::config::{
     export_encrypted_config, import_encrypted_config, is_encrypted_backup_file, save_config,
-    AiProvider, AppConfig, AppPaths, ScannerProvider,
+    AiProvider, AppConfig, AppPaths, OfflineTimeoutMode, ScannerProvider, SingleScanLimitChoice,
 };
 use crate::reporter::{generate_markdown_report, save_reports};
 use crate::scan_control::{ScanControl, ScanOutcome, ScanState, ScanTarget};
@@ -52,44 +52,11 @@ pub enum SidebarPage {
     History,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SingleScanLimitChoice {
-    Unlimited,
-    Minutes(u64),
-    Custom,
-}
-
-impl SingleScanLimitChoice {
-    fn label(self) -> String {
-        match self {
-            Self::Unlimited => "∞ Unlimited".to_string(),
-            Self::Minutes(m) => format!("{m} min"),
-            Self::Custom => "Custom".to_string(),
-        }
-    }
-
-    fn resolve(self, custom_secs: u64) -> SingleScanTimeout {
-        match self {
-            Self::Unlimited => SingleScanTimeout::Unlimited,
-            Self::Minutes(m) => SingleScanTimeout::Seconds(m * 60),
-            Self::Custom => SingleScanTimeout::Seconds(custom_secs.max(10)),
-        }
-    }
-
-    fn summary(self, custom_secs: u64) -> String {
-        match self {
-            Self::Unlimited => "Unlimited".to_string(),
-            Self::Minutes(m) => format!("{m} min"),
-            Self::Custom => format!("{}s", custom_secs.max(10)),
-        }
-    }
-
-    fn short_badge(self, custom_secs: u64) -> String {
-        match self {
-            Self::Unlimited => "∞".to_string(),
-            Self::Minutes(m) => format!("{m}m"),
-            Self::Custom => format!("{}s", custom_secs.max(10)),
-        }
+fn resolve_single_scan_timeout(choice: SingleScanLimitChoice, custom_secs: u64) -> SingleScanTimeout {
+    match choice {
+        SingleScanLimitChoice::Unlimited => SingleScanTimeout::Unlimited,
+        SingleScanLimitChoice::Custom => SingleScanTimeout::Seconds(custom_secs.max(10)),
+        other => SingleScanTimeout::Seconds(other.minutes().unwrap_or(5) * 60),
     }
 }
 
@@ -177,6 +144,7 @@ enum BatchItemStatus {
 
 #[derive(Clone)]
 struct BatchItem {
+    #[allow(dead_code)]
     path: PathBuf,
     rel_label: String,
     status: BatchItemStatus,
@@ -222,9 +190,7 @@ pub struct CyberScannerApp {
     opt_no_upload: bool,
 
     scanning: bool,
-    single_scanning: Option<(usize, String)>,
-    single_scan_limit: SingleScanLimitChoice,
-    single_scan_custom_secs: u64,
+    single_scanning: Option<(usize, String, Instant)>,
     scan_phase: u8,
     scan_status: String,
     scan_started_at: Option<Instant>,
@@ -241,6 +207,7 @@ pub struct CyberScannerApp {
     batch_folder_name: Option<String>,
     batch_items: Vec<BatchItem>,
     batch_running: bool,
+    batch_started_at: Option<Instant>,
     batch_active_idx: Option<usize>,
     batch_status: String,
     scan_control: Option<ScanControl>,
@@ -268,6 +235,8 @@ pub struct CyberScannerApp {
     rx: Receiver<GuiEvent>,
 }
 
+const APP_ICON_64_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
+
 pub fn launch_gui(
     cfg: AppConfig,
     paths: AppPaths,
@@ -276,11 +245,21 @@ pub fn launch_gui(
     deep: bool,
     no_upload: bool,
 ) -> eframe::Result<()> {
+    let app_icon = Arc::new(egui::IconData {
+        rgba: APP_ICON_64_RGBA.to_vec(),
+        width: 64,
+        height: 64,
+    });
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
             .with_title("CrackOrTrap — Malware vs. Crack Analyzer")
-            .with_inner_size([1300.0, 840.0])
+            .with_icon(app_icon)
+            .with_inner_size([
+                cfg.ui.window_width.clamp(960.0, 7680.0),
+                cfg.ui.window_height.clamp(620.0, 4320.0),
+            ])
+            .with_maximized(cfg.ui.window_maximized)
             .with_min_inner_size([960.0, 620.0])
             .with_drag_and_drop(true),
         ..Default::default()
@@ -302,6 +281,18 @@ pub fn launch_gui(
             Ok(Box::new(app))
         }),
     )
+}
+
+fn format_elapsed_timer(elapsed: Duration) -> String {
+    let total_secs = elapsed.as_secs();
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours:02}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
 }
 
 fn theme_accent(name: &str) -> Color32 {
@@ -330,6 +321,8 @@ impl CyberScannerApp {
         let (tx, rx) = mpsc::channel();
         let history_items = load_scan_history(&paths.reports_dir);
 
+        let effective_deep = deep || cfg.preferences.deep_vt_relationships;
+
         Self {
             rt,
             paths,
@@ -341,11 +334,9 @@ impl CyberScannerApp {
                 SidebarPage::Dashboard
             },
             result_tab: ResultTab::Summary,
-            opt_deep: deep,
+            opt_deep: effective_deep,
             scanning: false,
             single_scanning: None,
-            single_scan_limit: SingleScanLimitChoice::Unlimited,
-            single_scan_custom_secs: 600,
             scan_phase: 0,
             scan_status: String::new(),
             scan_started_at: None,
@@ -360,6 +351,7 @@ impl CyberScannerApp {
             batch_folder_name: None,
             batch_items: Vec::new(),
             batch_running: false,
+            batch_started_at: None,
             batch_active_idx: None,
             batch_status: String::new(),
             scan_control: None,
@@ -640,10 +632,21 @@ impl CyberScannerApp {
         };
 
         let short = provider.short_label().to_string();
-        let timeout_choice = self.single_scan_limit.resolve(self.single_scan_custom_secs);
-        let timeout_summary = self.single_scan_limit.summary(self.single_scan_custom_secs);
-        self.single_scanning = Some((idx, format!("Scanning with {short} only ({timeout_summary})...")));
-        self.set_toast(format!("Scanning ONLY with {short} ({timeout_summary})..."), NEON_CYAN);
+        let timeout_choice = resolve_single_scan_timeout(
+            self.cfg.preferences.single_scan_limit,
+            self.cfg.preferences.single_scan_custom_secs,
+        );
+        let timeout_summary = self
+            .cfg
+            .preferences
+            .single_scan_limit
+            .summary(self.cfg.preferences.single_scan_custom_secs);
+        self.single_scanning = Some((
+            idx,
+            format!("Scanning with {short} only ({timeout_summary})..."),
+            Instant::now(),
+        ));
+        self.toast = None;
 
         let tx = self.tx.clone();
         let cfg = self.cfg.clone();
@@ -850,8 +853,8 @@ impl CyberScannerApp {
                     self.set_toast(message, NEON_AMBER);
                 }
                 GuiEvent::SingleStatus(msg) => {
-                    if let Some((idx, _)) = self.single_scanning {
-                        self.single_scanning = Some((idx, msg));
+                    if let Some((idx, _, started_at)) = self.single_scanning {
+                        self.single_scanning = Some((idx, msg, started_at));
                     }
                 }
                 GuiEvent::SingleScanDone {
@@ -993,6 +996,7 @@ impl CyberScannerApp {
                 }
                 self.cfg.preferences.enable_local_pe_yarax = true;
                 self.opt_no_upload = true;
+                self.cfg.preferences.allow_upload_by_default = false;
                 let _ = save_config(&self.paths.config_path, &self.cfg);
                 self.set_toast("Preset OFFLINE (Zero Upload): Defender + DIE + capa + FLOSS + YARA-X", NEON_GREEN);
             }
@@ -1036,6 +1040,7 @@ impl CyberScannerApp {
             })
             .collect();
         self.batch_running = true;
+        self.batch_started_at = Some(Instant::now());
         self.batch_active_idx = None;
         self.batch_status = format!("Queued {} files from {folder_name}...", self.batch_items.len());
         self.current = None;
@@ -1249,6 +1254,31 @@ impl CyberScannerApp {
 impl eframe::App for CyberScannerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
+
+        // Track window size & maximized state so they persist across app restarts
+        let (vp_max, vp_min, vp_rect) = ctx.input(|i| {
+            let vp = i.viewport();
+            (
+                vp.maximized.unwrap_or(false),
+                vp.minimized.unwrap_or(false),
+                vp.inner_rect,
+            )
+        });
+        if !vp_min {
+            self.cfg.ui.window_maximized = vp_max;
+            if !vp_max {
+                if let Some(r) = vp_rect {
+                    let w = r.width().clamp(960.0, 7680.0);
+                    let h = r.height().clamp(620.0, 4320.0);
+                    if (w - self.cfg.ui.window_width).abs() > 1.0 {
+                        self.cfg.ui.window_width = w;
+                    }
+                    if (h - self.cfg.ui.window_height).abs() > 1.0 {
+                        self.cfg.ui.window_height = h;
+                    }
+                }
+            }
+        }
 
         if self.scanning || self.batch_running || self.single_scanning.is_some() || self.chat_waiting {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -1577,22 +1607,38 @@ impl eframe::App for CyberScannerApp {
                         ui.add_space(6.0);
 
                         ui.label(RichText::new("OPTIONS").font(FontId::monospace(10.0)).color(TEXT_MUTED));
-                        ui.checkbox(
-                            &mut self.opt_no_upload,
-                            RichText::new("Hash-Only (No Upload)").font(FontId::monospace(11.0)),
-                        )
-                        .on_hover_text(
-                            "Only sends the file's SHA-256 fingerprint to cloud scanners—never uploads your file.\n\
-                             Best for private files or instant 2-second lookups without waiting in upload queues.",
-                        );
-                        ui.checkbox(
-                            &mut self.opt_deep,
-                            RichText::new("Deep VT Relationships").font(FontId::monospace(11.0)),
-                        )
-                        .on_hover_text(
-                            "Fetches extra VirusTotal intelligence (contacted IPs/domains, dropped files, parent archives).\n\
-                             Adds ~45–60s on VirusTotal's free 4 req/min tier due to polite rate-limit pauses.",
-                        );
+                        let mut opt_changed = false;
+                        if ui
+                            .checkbox(
+                                &mut self.opt_no_upload,
+                                RichText::new("Hash-Only (No Upload)").font(FontId::monospace(11.0)),
+                            )
+                            .on_hover_text(
+                                "Only sends the file's SHA-256 fingerprint to cloud scanners—never uploads your file.\n\
+                                 Best for private files or instant 2-second lookups without waiting in upload queues.",
+                            )
+                            .changed()
+                        {
+                            self.cfg.preferences.allow_upload_by_default = !self.opt_no_upload;
+                            opt_changed = true;
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.opt_deep,
+                                RichText::new("Deep VT Relationships").font(FontId::monospace(11.0)),
+                            )
+                            .on_hover_text(
+                                "Fetches extra VirusTotal intelligence (contacted IPs/domains, dropped files, parent archives).\n\
+                                 Adds ~45–60s on VirusTotal's free 4 req/min tier due to polite rate-limit pauses.",
+                            )
+                            .changed()
+                        {
+                            self.cfg.preferences.deep_vt_relationships = self.opt_deep;
+                            opt_changed = true;
+                        }
+                        if opt_changed {
+                            let _ = save_config(&self.paths.config_path, &self.cfg);
+                        }
 
                         ui.add_space(10.0);
                         Frame::new()
@@ -1667,22 +1713,31 @@ impl eframe::App for CyberScannerApp {
                         );
                     } else if self.scanning {
                         if !show_signal_scan {
+                            let timer = self
+                                .scan_started_at
+                                .map(|t| format!(" [{}]", format_elapsed_timer(t.elapsed())))
+                                .unwrap_or_default();
                             ui.label(
-                                RichText::new(format!("▸ SCANNING :: {parallel_status}"))
+                                RichText::new(format!("▸ SCANNING{timer} :: {parallel_status}"))
                                     .font(FontId::monospace(11.5))
                                     .color(NEON_CYAN),
                             );
                         }
                     } else if self.batch_running {
+                        let timer = self
+                            .batch_started_at
+                            .map(|t| format!(" [{}]", format_elapsed_timer(t.elapsed())))
+                            .unwrap_or_default();
                         ui.label(
-                            RichText::new(format!("▸ FOLDER AUDIT :: {}", self.batch_status))
+                            RichText::new(format!("▸ FOLDER AUDIT{timer} :: {}", self.batch_status))
                                 .font(FontId::monospace(11.5))
                                 .color(NEON_PURPLE)
                                 .strong(),
                         );
-                    } else if let Some((_, ref s_msg)) = self.single_scanning {
+                    } else if let Some((_, ref s_msg, started_at)) = self.single_scanning {
+                        let timer = format_elapsed_timer(started_at.elapsed());
                         ui.label(
-                            RichText::new(format!("▸ SINGLE-SCANNER :: {s_msg}"))
+                            RichText::new(format!("▸ SINGLE-SCANNER [{timer}] :: {s_msg}"))
                                 .font(FontId::monospace(11.5))
                                 .color(NEON_CYAN)
                                 .strong(),
@@ -1762,6 +1817,7 @@ impl eframe::App for CyberScannerApp {
         if let Some(ref control) = self.scan_control {
             control.cancel();
         }
+        let _ = save_config(&self.paths.config_path, &self.cfg);
     }
 }
 
@@ -2840,7 +2896,7 @@ impl CyberScannerApp {
         let (_, raw_accent) = scanner_tab_badge(sr);
         let accent = styles::adapt_semantic_color(raw_accent, pal);
         let (mode_badge, has_sandbox, _) = sr.provider.scan_mode_info();
-        let is_this_scanning = matches!(self.single_scanning, Some((i, _)) if i == idx);
+        let is_this_scanning = matches!(self.single_scanning, Some((i, _, _)) if i == idx);
         let any_busy = self.scan_control.is_some();
 
         // 1. Header Card + Local/Web Launcher + Single-Scanner Split Button + Ask AI + Universal Top Search Bar
@@ -2908,8 +2964,16 @@ impl CyberScannerApp {
                     }
 
                     // Split button: [↻ SCAN ONLY WITH <SCANNER> (∞) | ▾]
-                    let timeout_badge = self.single_scan_limit.short_badge(self.single_scan_custom_secs);
-                    let timeout_summary = self.single_scan_limit.summary(self.single_scan_custom_secs);
+                    let timeout_badge = self
+                        .cfg
+                        .preferences
+                        .single_scan_limit
+                        .short_badge(self.cfg.preferences.single_scan_custom_secs);
+                    let timeout_summary = self
+                        .cfg
+                        .preferences
+                        .single_scan_limit
+                        .summary(self.cfg.preferences.single_scan_custom_secs);
                     let scan_label = if is_this_scanning {
                         format!("⏳ SCANNING {}...", sr.short_label.to_uppercase())
                     } else {
@@ -2991,33 +3055,35 @@ impl CyberScannerApp {
                                     .strong(),
                             );
                             ui.separator();
-                            for choice in [
-                                SingleScanLimitChoice::Unlimited,
-                                SingleScanLimitChoice::Minutes(2),
-                                SingleScanLimitChoice::Minutes(5),
-                                SingleScanLimitChoice::Minutes(10),
-                                SingleScanLimitChoice::Minutes(30),
-                                SingleScanLimitChoice::Minutes(60),
-                                SingleScanLimitChoice::Custom,
-                            ] {
-                                let selected = self.single_scan_limit == choice;
+                            let mut limit_changed = false;
+                            for choice in SingleScanLimitChoice::ALL {
+                                let selected = self.cfg.preferences.single_scan_limit == choice;
                                 if ui.selectable_label(selected, choice.label()).clicked() {
-                                    self.single_scan_limit = choice;
+                                    self.cfg.preferences.single_scan_limit = choice;
+                                    limit_changed = true;
                                     if choice != SingleScanLimitChoice::Custom {
                                         ui.memory_mut(|mem| mem.close_popup());
                                     }
                                 }
                             }
-                            if self.single_scan_limit == SingleScanLimitChoice::Custom {
+                            if self.cfg.preferences.single_scan_limit == SingleScanLimitChoice::Custom {
                                 ui.separator();
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new("Seconds:").small().color(pal.muted));
-                                    ui.add(
-                                        egui::DragValue::new(&mut self.single_scan_custom_secs)
-                                            .range(10..=86400)
-                                            .suffix("s"),
-                                    );
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut self.cfg.preferences.single_scan_custom_secs)
+                                                .range(10..=86400)
+                                                .suffix("s"),
+                                        )
+                                        .changed()
+                                    {
+                                        limit_changed = true;
+                                    }
                                 });
+                            }
+                            if limit_changed {
+                                let _ = save_config(&self.paths.config_path, &self.cfg);
                             }
                         },
                     );
@@ -3075,10 +3141,16 @@ impl CyberScannerApp {
                 });
             });
 
-            if let Some((s_idx, ref s_msg)) = self.single_scanning {
+            if let Some((s_idx, ref s_msg, started_at)) = self.single_scanning {
                 if s_idx == idx {
+                    let timer = format_elapsed_timer(started_at.elapsed());
                     ui.add_space(6.0);
-                    ui.label(RichText::new(format!("⏳ LIVE :: {s_msg}")).font(FontId::monospace(11.0)).color(theme_col).strong());
+                    ui.label(
+                        RichText::new(format!("⏳ LIVE [{timer}] :: {s_msg}"))
+                            .font(FontId::monospace(11.0))
+                            .color(theme_col)
+                            .strong(),
+                    );
                 }
             }
 
@@ -4630,6 +4702,7 @@ impl CyberScannerApp {
     /// Clean 2-Column Multi-Scanner Grid (All 9 Scanners) + AI Analyst Config Panel.
     fn ui_api_config(&mut self, ui: &mut egui::Ui) {
         let theme_col = theme_accent(&self.cfg.ui.accent_theme);
+        let mut api_changed = false;
         ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             section_heading(
                 ui,
@@ -4645,14 +4718,14 @@ impl CyberScannerApp {
                     let left = all[idx];
                     let right = all[idx + 1];
                     ui.columns(2, |cols| {
-                        self.ui_scanner_profile_card(&mut cols[0], left, idx);
-                        self.ui_scanner_profile_card(&mut cols[1], right, idx + 1);
+                        api_changed |= self.ui_scanner_profile_card(&mut cols[0], left, idx);
+                        api_changed |= self.ui_scanner_profile_card(&mut cols[1], right, idx + 1);
                     });
                     idx += 2;
                 } else {
                     let single = all[idx];
                     ui.columns(2, |cols| {
-                        self.ui_scanner_profile_card(&mut cols[0], single, idx);
+                        api_changed |= self.ui_scanner_profile_card(&mut cols[0], single, idx);
                     });
                     idx += 1;
                 }
@@ -4684,7 +4757,8 @@ impl CyberScannerApp {
                             if let Some(k) = opt_key {
                                 self.cfg.ai.api_key = k.to_string();
                             }
-                            self.set_toast(format!("Preset '{label}' applied — click SAVE ALL SETTINGS"), NEON_AMBER);
+                            api_changed = true;
+                            self.set_toast(format!("Preset '{label}' applied & saved"), NEON_GREEN);
                         }
                     }
                 });
@@ -4699,6 +4773,7 @@ impl CyberScannerApp {
                                 if ui.selectable_value(&mut self.cfg.ai.provider, p.clone(), p.display_name()).changed() {
                                     self.cfg.ai.base_url.clear();
                                     self.cfg.ai.model.clear();
+                                    api_changed = true;
                                 }
                             }
                         });
@@ -4708,12 +4783,17 @@ impl CyberScannerApp {
                             .font(FontId::monospace(10.0))
                             .color(TEXT_MUTED),
                     );
-                    cols[0].add(
-                        TextEdit::singleline(&mut self.cfg.ai.base_url)
-                            .hint_text(self.cfg.ai.provider.default_base_url())
-                            .desired_width(f32::INFINITY)
-                            .font(FontId::monospace(11.0)),
-                    );
+                    if cols[0]
+                        .add(
+                            TextEdit::singleline(&mut self.cfg.ai.base_url)
+                                .hint_text(self.cfg.ai.provider.default_base_url())
+                                .desired_width(f32::INFINITY)
+                                .font(FontId::monospace(11.0)),
+                        )
+                        .changed()
+                    {
+                        api_changed = true;
+                    }
 
                     cols[1].horizontal(|ui| {
                         ui.label(RichText::new("AI API Key").font(FontId::monospace(10.5)).color(TEXT_MUTED));
@@ -4721,24 +4801,34 @@ impl CyberScannerApp {
                             ui.checkbox(&mut self.show_ai_key, RichText::new("Show").font(FontId::monospace(10.0)));
                         });
                     });
-                    cols[1].add(
-                        TextEdit::singleline(&mut self.cfg.ai.api_key)
-                            .password(!self.show_ai_key)
-                            .desired_width(f32::INFINITY)
-                            .font(FontId::monospace(11.0)),
-                    );
+                    if cols[1]
+                        .add(
+                            TextEdit::singleline(&mut self.cfg.ai.api_key)
+                                .password(!self.show_ai_key)
+                                .desired_width(f32::INFINITY)
+                                .font(FontId::monospace(11.0)),
+                        )
+                        .changed()
+                    {
+                        api_changed = true;
+                    }
                     cols[1].add_space(6.0);
                     cols[1].label(
                         RichText::new(format!("Model ID (blank = {})", self.cfg.ai.provider.default_model()))
                             .font(FontId::monospace(10.0))
                             .color(TEXT_MUTED),
                     );
-                    cols[1].add(
-                        TextEdit::singleline(&mut self.cfg.ai.model)
-                            .hint_text(self.cfg.ai.provider.default_model())
-                            .desired_width(f32::INFINITY)
-                            .font(FontId::monospace(11.0)),
-                    );
+                    if cols[1]
+                        .add(
+                            TextEdit::singleline(&mut self.cfg.ai.model)
+                                .hint_text(self.cfg.ai.provider.default_model())
+                                .desired_width(f32::INFINITY)
+                                .font(FontId::monospace(11.0)),
+                        )
+                        .changed()
+                    {
+                        api_changed = true;
+                    }
                 });
             });
 
@@ -4747,11 +4837,23 @@ impl CyberScannerApp {
             // Preferences, Encrypted Backup & Save Bar
             cyber_card(ui, NEON_GREEN, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.cfg.preferences.auto_open_html, "Auto-open HTML report");
+                    if ui.checkbox(&mut self.cfg.preferences.auto_open_html, "Auto-open HTML report").changed() {
+                        api_changed = true;
+                    }
                     ui.add_space(10.0);
-                    ui.checkbox(&mut self.cfg.preferences.save_to_desktop, "Copy reports to Desktop");
+                    if ui.checkbox(&mut self.cfg.preferences.save_to_desktop, "Copy reports to Desktop").changed() {
+                        api_changed = true;
+                    }
                     ui.add_space(10.0);
-                    ui.checkbox(&mut self.cfg.preferences.allow_upload_by_default, "Allow file uploads");
+                    if ui.checkbox(&mut self.cfg.preferences.allow_upload_by_default, "Allow file uploads").changed() {
+                        self.opt_no_upload = !self.cfg.preferences.allow_upload_by_default;
+                        api_changed = true;
+                    }
+                    ui.add_space(10.0);
+                    if ui.checkbox(&mut self.cfg.preferences.deep_vt_relationships, "Deep VT Relationships").changed() {
+                        self.opt_deep = self.cfg.preferences.deep_vt_relationships;
+                        api_changed = true;
+                    }
                 });
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
@@ -4804,6 +4906,8 @@ impl CyberScannerApp {
                             .clicked()
                         {
                             self.opt_no_upload = !self.cfg.preferences.allow_upload_by_default;
+                            self.opt_deep = self.cfg.preferences.deep_vt_relationships;
+                            api_changed = false;
                             match save_config(&self.paths.config_path, &self.cfg) {
                                 Ok(_) => self.set_toast("Encrypted & saved all settings to config.enc", NEON_GREEN),
                                 Err(e) => self.set_toast(format!("Save failed: {e}"), NEON_RED),
@@ -4813,9 +4917,13 @@ impl CyberScannerApp {
                 });
             });
         });
+        if api_changed {
+            let _ = save_config(&self.paths.config_path, &self.cfg);
+        }
     }
 
-    fn ui_scanner_profile_card(&mut self, ui: &mut egui::Ui, provider: ScannerProvider, idx: usize) {
+    fn ui_scanner_profile_card(&mut self, ui: &mut egui::Ui, provider: ScannerProvider, idx: usize) -> bool {
+        let mut changed = false;
         let theme_col = theme_accent(&self.cfg.ui.accent_theme);
         let prof = self.cfg.scanners.get_mut(provider);
         let accent = if prof.enabled {
@@ -4842,7 +4950,9 @@ impl CyberScannerApp {
 
         cyber_card_sized(ui, accent, Some(195.0), |ui| {
             ui.horizontal(|ui| {
-                ui.checkbox(&mut prof.enabled, "").on_hover_text(&tip);
+                if ui.checkbox(&mut prof.enabled, "").on_hover_text(&tip).changed() {
+                    changed = true;
+                }
                 let title_str = if portal_url.is_some() {
                     format!("{} ↗", provider.display_name())
                 } else {
@@ -4905,16 +5015,71 @@ impl CyberScannerApp {
                         .font(FontId::monospace(10.5))
                         .color(NEON_GREEN),
                 );
-                if matches!(provider, ScannerProvider::Capa | ScannerProvider::Floss) {
-                    ui.horizontal(|ui| {
-                        ui.label("Analysis timeout (seconds)");
-                        ui.add(egui::DragValue::new(&mut prof.offline_timeout_secs).range(0..=7200))
-                            .on_hover_text("0 uses the automatic file-size limit. Custom limits range from 30 to 7200 seconds.");
-                        if prof.offline_timeout_secs > 0 && prof.offline_timeout_secs < 30 {
-                            ui.label("Minimum 30 s");
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Analysis Timeout")
+                        .font(FontId::monospace(10.2))
+                        .color(TEXT_MUTED),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    let def_lbl = provider.default_offline_timeout_label();
+                    if ui
+                        .selectable_label(
+                            prof.offline_timeout_mode == OfflineTimeoutMode::Default,
+                            def_lbl,
+                        )
+                        .on_hover_text("Use the built-in default timeout for this offline scanner.")
+                        .clicked()
+                    {
+                        prof.offline_timeout_mode = OfflineTimeoutMode::Default;
+                        changed = true;
+                    }
+                    if ui
+                        .selectable_label(
+                            prof.offline_timeout_mode == OfflineTimeoutMode::Unlimited,
+                            "0 (Unlimited)",
+                        )
+                        .on_hover_text("No time limit — run until finished or until you click Skip / Cancel.")
+                        .clicked()
+                    {
+                        prof.offline_timeout_mode = OfflineTimeoutMode::Unlimited;
+                        changed = true;
+                    }
+                    if ui
+                        .selectable_label(
+                            prof.offline_timeout_mode == OfflineTimeoutMode::Custom,
+                            "Custom",
+                        )
+                        .on_hover_text("Set any custom timeout in seconds (0 = unlimited).")
+                        .clicked()
+                    {
+                        if prof.offline_timeout_secs == 0 {
+                            prof.offline_timeout_secs = provider.default_custom_timeout_secs();
                         }
-                    });
-                }
+                        prof.offline_timeout_mode = OfflineTimeoutMode::Custom;
+                        changed = true;
+                    }
+                    if prof.offline_timeout_mode == OfflineTimeoutMode::Custom {
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut prof.offline_timeout_secs)
+                                    .range(0..=u64::MAX)
+                                    .suffix("s"),
+                            )
+                            .on_hover_text("Custom timeout in seconds (0 = unlimited).")
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if prof.offline_timeout_secs == 0 {
+                            ui.label(
+                                RichText::new("(unlimited)")
+                                    .font(FontId::monospace(10.0))
+                                    .color(NEON_CYAN),
+                            );
+                        }
+                    }
+                });
                 return;
             }
 
@@ -4934,22 +5099,33 @@ impl CyberScannerApp {
                     ui.checkbox(&mut self.show_keys[idx], RichText::new("Show").font(FontId::monospace(10.0)));
                 });
             });
-            ui.add(
-                TextEdit::singleline(&mut prof.api_key)
-                    .password(!self.show_keys[idx])
-                    .desired_width(f32::INFINITY)
-                    .font(FontId::monospace(11.0)),
-            );
+            if ui
+                .add(
+                    TextEdit::singleline(&mut prof.api_key)
+                        .password(!self.show_keys[idx])
+                        .desired_width(f32::INFINITY)
+                        .font(FontId::monospace(11.0)),
+                )
+                .changed()
+            {
+                changed = true;
+            }
 
             ui.add_space(4.0);
             ui.label(RichText::new("Custom Base URL (blank = official)").font(FontId::monospace(10.0)).color(TEXT_MUTED));
-            ui.add(
-                TextEdit::singleline(&mut prof.base_url)
-                    .hint_text(provider.default_base_url())
-                    .desired_width(f32::INFINITY)
-                    .font(FontId::monospace(10.5)),
-            );
+            if ui
+                .add(
+                    TextEdit::singleline(&mut prof.base_url)
+                        .hint_text(provider.default_base_url())
+                        .desired_width(f32::INFINITY)
+                        .font(FontId::monospace(10.5)),
+                )
+                .changed()
+            {
+                changed = true;
+            }
         });
+        changed
     }
 
     /// Dedicated Display, DPI Zoom, Font Size, Theme & App Preferences page — auto-saves + explicit Save button!
@@ -5093,6 +5269,11 @@ impl CyberScannerApp {
                         pref_changed = true;
                     }
                     ui.add_space(3.0);
+                    if ui.checkbox(&mut self.cfg.preferences.deep_vt_relationships, "Fetch Deep VirusTotal Relationships by default").changed() {
+                        self.opt_deep = self.cfg.preferences.deep_vt_relationships;
+                        pref_changed = true;
+                    }
+                    ui.add_space(3.0);
                     if ui.checkbox(&mut self.cfg.preferences.enable_local_pe_yarax, "Run offline Local PE & YARA-X engine on every scan").changed() {
                         pref_changed = true;
                     }
@@ -5125,7 +5306,17 @@ impl CyberScannerApp {
                         .on_hover_text("Restore DPI scale to 100%, font size to 13px, sidebar to 240px, and Cyber Cyan theme.")
                         .clicked()
                     {
-                        self.cfg.ui = crate::config::UiSettings::default();
+                        let (w, h, max) = (
+                            self.cfg.ui.window_width,
+                            self.cfg.ui.window_height,
+                            self.cfg.ui.window_maximized,
+                        );
+                        self.cfg.ui = crate::config::UiSettings {
+                            window_width: w,
+                            window_height: h,
+                            window_maximized: max,
+                            ..crate::config::UiSettings::default()
+                        };
                         apply_cyber_theme(ctx, &self.cfg.ui);
                         let _ = save_config(&self.paths.config_path, &self.cfg);
                         self.set_toast("Reset UI defaults & saved to encrypted config.enc", NEON_AMBER);
@@ -5176,6 +5367,7 @@ impl CyberScannerApp {
                             .clicked()
                         {
                             self.opt_no_upload = !self.cfg.preferences.allow_upload_by_default;
+                            self.opt_deep = self.cfg.preferences.deep_vt_relationships;
                             match save_config(&self.paths.config_path, &self.cfg) {
                                 Ok(_) => self.set_toast("Encrypted & saved all settings to config.enc!", NEON_GREEN),
                                 Err(e) => self.set_toast(format!("Save failed: {e}"), NEON_RED),
@@ -5212,6 +5404,7 @@ impl CyberScannerApp {
                     Ok(new_cfg) => {
                         self.cfg = new_cfg;
                         self.opt_no_upload = !self.cfg.preferences.allow_upload_by_default;
+                        self.opt_deep = self.cfg.preferences.deep_vt_relationships;
                         apply_cyber_theme(ctx, &self.cfg.ui);
                         let _ = save_config(&self.paths.config_path, &self.cfg);
                         self.set_toast("Imported settings & saved to encrypted config.enc!", NEON_GREEN);
@@ -5356,6 +5549,7 @@ impl CyberScannerApp {
                                         Ok(new_cfg) => {
                                             self.cfg = new_cfg;
                                             self.opt_no_upload = !self.cfg.preferences.allow_upload_by_default;
+                                            self.opt_deep = self.cfg.preferences.deep_vt_relationships;
                                             apply_cyber_theme(ctx, &self.cfg.ui);
                                             let _ = save_config(&self.paths.config_path, &self.cfg);
                                             self.set_toast(

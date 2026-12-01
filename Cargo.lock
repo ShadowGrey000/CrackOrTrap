@@ -890,6 +890,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "crackortrap"
+version = "4.0.0"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "chrono",
+ "clap",
+ "colored",
+ "eframe",
+ "goblin",
+ "hex",
+ "indicatif",
+ "md-5 0.10.6",
+ "open",
+ "regex",
+ "reqwest",
+ "rfd",
+ "serde",
+ "serde_json",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "tokio",
+ "toml",
+ "yara-x",
+ "zip 2.6.1",
+]
+
+[[package]]
 name = "cranelift-assembler-x64"
 version = "0.135.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5032,34 +5060,6 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
-
-[[package]]
-name = "crackortrap"
-version = "3.3.0"
-dependencies = [
- "anyhow",
- "arboard",
- "chrono",
- "clap",
- "colored",
- "eframe",
- "goblin",
- "hex",
- "indicatif",
- "md-5 0.10.6",
- "open",
- "regex",
- "reqwest",
- "rfd",
- "serde",
- "serde_json",
- "sha1 0.10.7",
- "sha2 0.10.9",
- "tokio",
- "toml",
- "yara-x",
- "zip 2.6.1",
-]
 
 [[package]]
 name = "walkdir"
