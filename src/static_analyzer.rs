@@ -1472,6 +1472,16 @@ pub fn run_local_static_analysis_opts(
     rules_dir: &Path,
     deep_pe_yarax: bool,
 ) -> Result<LocalStaticReport> {
+    run_local_static_analysis_controlled(filepath, rules_dir, deep_pe_yarax, || Ok(deep_pe_yarax))
+        .map(|(report, _)| report)
+}
+
+pub fn run_local_static_analysis_controlled(
+    filepath: &Path,
+    rules_dir: &Path,
+    deep_pe_yarax: bool,
+    checkpoint: impl Fn() -> Result<bool>,
+) -> Result<(LocalStaticReport, bool)> {
     let mut file = File::open(filepath)
         .with_context(|| format!("Unable to open file {}", filepath.display()))?;
 
@@ -1484,6 +1494,8 @@ pub fn run_local_static_analysis_opts(
     let mut buf = vec![0u8; 1024 * 1024];
 
     loop {
+        // The hash is still needed if the user skips deeper local analysis.
+        checkpoint()?;
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
@@ -1520,21 +1532,41 @@ pub fn run_local_static_analysis_opts(
     let magic_hex = hex::encode_upper(&magic_bytes[..magic_bytes.len().min(16)]);
     let detected_format = detect_format(&magic_bytes, &ext);
 
-    let (pe_analysis, archive_analysis, lnk_analysis, authenticode, ioc_strings, yarax) = if deep_pe_yarax {
+    let analyze = || -> Result<Option<_>> {
+        if !checkpoint()? {
+            return Ok(None);
+        }
+        let pe = analyze_pe(filepath, total_size);
+        if !checkpoint()? {
+            return Ok(None);
+        }
+        let archive = analyze_archive(filepath, &magic_bytes, &ext);
+        if !checkpoint()? {
+            return Ok(None);
+        }
+        let lnk = analyze_lnk(filepath, &magic_bytes, &ext);
+        if !checkpoint()? {
+            return Ok(None);
+        }
+        let signature = check_authenticode_signature(filepath);
+        if !checkpoint()? {
+            return Ok(None);
+        }
+        let iocs = extract_ioc_strings(filepath, total_size);
+        if !checkpoint()? {
+            return Ok(None);
+        }
+        let yara = run_yarax_scan(filepath, rules_dir, total_size);
+        Ok(checkpoint()?.then_some((pe, archive, lnk, signature, iocs, yara)))
+    };
+    let analysis = if deep_pe_yarax { analyze()? } else { None };
+    let analyzed = analysis.is_some();
+    let (pe_analysis, archive_analysis, lnk_analysis, authenticode, ioc_strings, yarax) = analysis.unwrap_or_else(|| {
         (
-            analyze_pe(filepath, total_size),
-            analyze_archive(filepath, &magic_bytes, &ext),
-            analyze_lnk(filepath, &magic_bytes, &ext),
-            check_authenticode_signature(filepath),
-            extract_ioc_strings(filepath, total_size),
-            run_yarax_scan(filepath, rules_dir, total_size),
-        )
-    } else {
-        (
             None,
             None,
             None,
-            json!({"Status": "Skipped (Local PE & YARA-X disabled)"}),
+            json!({"Status": if deep_pe_yarax { "Skipped by user" } else { "Skipped (Local PE & YARA-X disabled)" }}),
             IocStrings {
                 scanned_partially: false,
                 external_urls: vec![],
@@ -1550,9 +1582,9 @@ pub fn run_local_static_analysis_opts(
                 errors: vec![],
             },
         )
-    };
+    });
 
-    Ok(LocalStaticReport {
+    let report = LocalStaticReport {
         file_name,
         file_path: abs_path,
         extension: ext,
@@ -1570,12 +1602,25 @@ pub fn run_local_static_analysis_opts(
         lnk_analysis,
         ioc_strings,
         yarax,
-    })
+    };
+    Ok((report, analyzed))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skipped_local_analysis_still_hashes_the_file() {
+        let project = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let filepath = project.join("Cargo.toml");
+        let (report, analyzed) =
+            run_local_static_analysis_controlled(&filepath, &project.join("rules"), true, || Ok(false))
+                .unwrap();
+        assert!(!analyzed);
+        assert_eq!(report.authenticode["Status"], "Skipped by user");
+        assert_eq!(report.sha256, hex::encode(Sha256::digest(fs::read(filepath).unwrap())));
+    }
 
     #[test]
     fn test_yarax_crack_vs_trojan() {

@@ -1,13 +1,16 @@
 //! Multi-provider Scanner client (VirusTotal v3, MetaDefender v4, Hybrid Analysis v2, MalwareBazaar).
 
 use crate::config::{AppConfig, ScannerProfile, ScannerProvider};
+use crate::scan_control::ScanControl;
 use anyhow::{anyhow, Context, Result};
 use chrono::{TimeZone, Utc};
 use reqwest::{multipart, Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -362,6 +365,18 @@ pub struct ScannerRunResult {
     pub elapsed_ms: u64,
 }
 
+const SCANNER_SKIPPED: &str = "Skipped by user";
+
+impl ScannerRunResult {
+    pub fn was_skipped(&self) -> bool {
+        self.error.as_deref() == Some(SCANNER_SKIPPED)
+    }
+
+    pub fn analysis_limit(&self) -> Option<&str> {
+        self.intel.as_ref()?.provider_raw_summary.get("analysis_limit")?.as_str()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MultiScanBundle {
     pub sha256: String,
@@ -445,6 +460,7 @@ pub async fn collect_multi_scan_intelligence(
     allow_upload: bool,
     deep_relationships: bool,
     status_cb: Arc<dyn Fn(String) + Send + Sync>,
+    control: Option<&ScanControl>,
 ) -> Result<MultiScanBundle> {
     let enabled = cfg.scanners.enabled_providers();
     if enabled.is_empty() {
@@ -468,6 +484,7 @@ pub async fn collect_multi_scan_intelligence(
         let fp: PathBuf = filepath.to_path_buf();
         let sha = sha256.to_string();
         let cb = status_cb.clone();
+        let control = control.cloned();
 
         join_set.spawn(async move {
             let started = Instant::now();
@@ -475,7 +492,7 @@ pub async fn collect_multi_scan_intelligence(
             let mut local_cb = |msg: &str| {
                 cb(format!("[{short}] {msg}"));
             };
-            let res = run_single_provider(
+            let scan = run_single_provider(
                 &client_c,
                 provider,
                 &profile,
@@ -487,29 +504,26 @@ pub async fn collect_multi_scan_intelligence(
                 allow_upload,
                 deep_relationships,
                 &mut local_cb,
-            )
-            .await;
+            );
+            let res = match control {
+                Some(control) => control.run_scanner(provider, scan).await,
+                None => Some(scan.await),
+            };
 
             let elapsed_ms = started.elapsed().as_millis() as u64;
-            let run = match res {
-                Ok(intel) => ScannerRunResult {
-                    provider,
-                    provider_name: provider.display_name().to_string(),
-                    short_label: short,
-                    intel: Some(intel),
-                    error: None,
-                    elapsed_ms,
-                },
-                Err(e) => ScannerRunResult {
-                    provider,
-                    provider_name: provider.display_name().to_string(),
-                    short_label: short,
-                    intel: None,
-                    error: Some(format!("{e:#}")),
-                    elapsed_ms,
-                },
+            let (intel, error) = match res {
+                Some(Ok(intel)) => (Some(intel), None),
+                Some(Err(e)) => (None, Some(format!("{e:#}"))),
+                None => (None, Some(SCANNER_SKIPPED.into())),
             };
-            (order_idx, run)
+            (order_idx, ScannerRunResult {
+                provider,
+                provider_name: provider.display_name().to_string(),
+                short_label: short,
+                intel,
+                error,
+                elapsed_ms,
+            })
         });
     }
 
@@ -644,8 +658,8 @@ where
             scan_windows_defender(filepath, sha256, status_cb).await
         }
         ScannerProvider::Die => scan_die(filepath, sha256, status_cb).await,
-        ScannerProvider::Capa => scan_capa(filepath, sha256, size_bytes, status_cb).await,
-        ScannerProvider::Floss => scan_floss(filepath, sha256, size_bytes, status_cb).await,
+        ScannerProvider::Capa => scan_capa(filepath, sha256, size_bytes, profile, status_cb).await,
+        ScannerProvider::Floss => scan_floss(filepath, sha256, size_bytes, profile, status_cb).await,
     }
 }
 
@@ -2511,8 +2525,7 @@ where
     }
     status_cb("Running offline Windows Defender (MpCmdRun.exe) scan...");
 
-    let fp = filepath.to_path_buf();
-    let (mp_exe_str, exit_code, stdout, stderr) = tokio::task::spawn_blocking(move || -> Result<(String, i32, String, String)> {
+    let mp_exe = {
         // Locate latest Defender platform MpCmdRun.exe, fallback to Program Files
         let mut candidate: Option<PathBuf> = None;
         if let Ok(pd) = std::env::var("ProgramData") {
@@ -2531,40 +2544,19 @@ where
                 }
             }
         }
-        let mp_exe = candidate.unwrap_or_else(|| {
+        candidate.unwrap_or_else(|| {
             PathBuf::from(r"C:\Program Files\Windows Defender\MpCmdRun.exe")
-        });
-        if !mp_exe.is_file() {
-            return Err(anyhow!("MpCmdRun.exe not found on this Windows system."));
-        }
-        let mp_exe_str = mp_exe.display().to_string();
-
-        let mut cmd = std::process::Command::new(&mp_exe);
-        cmd.args([
-            "-Scan",
-            "-ScanType",
-            "3",
-            "-File",
-            &fp.to_string_lossy(),
-            "-DisableRemediation",
-        ]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW — never flash a console window!
-        }
-        let out = cmd
-            .output()
-            .context("Failed running Windows Defender MpCmdRun.exe")?;
-
-        Ok((
-            mp_exe_str,
-            out.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&out.stdout).to_string(),
-            String::from_utf8_lossy(&out.stderr).to_string(),
-        ))
-    })
-    .await??;
+        })
+    };
+    if !mp_exe.is_file() {
+        return Err(anyhow!("MpCmdRun.exe not found on this Windows system."));
+    }
+    let mp_exe_str = mp_exe.display().to_string();
+    let args = [
+        "-Scan", "-ScanType", "3", "-File", &filepath.to_string_lossy(), "-DisableRemediation",
+    ].map(str::to_owned);
+    let (exit_code, stdout, stderr, _) = run_silent_tool(mp_exe, args, None).await?;
+    let exit_code = exit_code.unwrap_or(-1);
 
     // MpCmdRun exit code: 0 = no threat found, 2 = threat found!
     let mut threat_name: Option<String> = None;
@@ -2670,72 +2662,63 @@ pub fn find_bundled_tool(tool_name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Run an offline tool silently (`CREATE_NO_WINDOW`) with a strict timeout and deadlock-free pipe reading.
+struct ScannerChild(Child);
+
+impl Drop for ScannerChild {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        if self.0.kill().is_ok() {
+            let _ = self.0.wait();
+        }
+    }
+}
+
+/// Keep the child owned by the scanner future so skipping or cancelling stops it.
 async fn run_silent_tool(
     exe: PathBuf,
-    args: Vec<String>,
-    timeout_secs: u64,
+    args: impl IntoIterator<Item = String>,
+    timeout_secs: Option<u64>,
 ) -> Result<(Option<i32>, String, String, bool)> {
-    tokio::task::spawn_blocking(move || -> Result<(Option<i32>, String, String, bool)> {
-        use std::io::Read;
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.args(&args)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let mut cmd = Command::new(&exe);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = ScannerChild(
+        cmd.spawn().with_context(|| format!("Failed launching {}", exe.display()))?,
+    );
+
+    fn read_pipe(mut pipe: impl Read + Send + 'static) -> tokio::task::JoinHandle<Vec<u8>> {
+        tokio::task::spawn_blocking(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    }
+    let stdout = read_pipe(child.0.stdout.take().context("Missing scanner stdout")?);
+    let stderr = read_pipe(child.0.stderr.take().context("Missing scanner stderr")?);
+
+    let started = Instant::now();
+    let exit_code = loop {
+        if let Some(status) = child.0.try_wait()? {
+            break status.code();
         }
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("Failed launching {}", exe.display()))?;
-
-        let mut out_pipe = child.stdout.take();
-        let mut err_pipe = child.stderr.take();
-        let t_out = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut r) = out_pipe {
-                let _ = r.read_to_end(&mut buf);
-            }
-            buf
-        });
-        let t_err = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut r) = err_pipe {
-                let _ = r.read_to_end(&mut buf);
-            }
-            buf
-        });
-
-        let started = Instant::now();
-        let mut timed_out = false;
-        let exit_code = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break st.code(),
-                Ok(None) => {
-                    if started.elapsed().as_secs() >= timeout_secs {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        timed_out = true;
-                        break None;
-                    }
-                    std::thread::sleep(Duration::from_millis(150));
-                }
-                Err(_) => break None,
-            }
-        };
-
-        let out_bytes = t_out.join().unwrap_or_default();
-        let err_bytes = t_err.join().unwrap_or_default();
-        Ok((
-            exit_code,
-            String::from_utf8_lossy(&out_bytes).to_string(),
-            String::from_utf8_lossy(&err_bytes).to_string(),
-            timed_out,
-        ))
-    })
-    .await?
+        if timeout_secs.is_some_and(|secs| started.elapsed() >= Duration::from_secs(secs)) {
+            return Ok((None, String::new(), String::new(), true));
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    };
+    let (out_bytes, err_bytes) = tokio::try_join!(stdout, stderr)?;
+    Ok((
+        exit_code,
+        String::from_utf8_lossy(&out_bytes).to_string(),
+        String::from_utf8_lossy(&err_bytes).to_string(),
+        false,
+    ))
 }
 
 /// Offline Detect It Easy (`diec.exe`) packer, protector, crypter, compiler & installer identifier (zero upload, silent).
@@ -2759,7 +2742,7 @@ where
         "--json".to_string(),
         filepath.to_string_lossy().to_string(),
     ];
-    let (exit_code, stdout, stderr, timed_out) = run_silent_tool(diec_exe, args, 90).await?;
+    let (exit_code, stdout, stderr, timed_out) = run_silent_tool(diec_exe, args, Some(90)).await?;
     if timed_out {
         return Err(anyhow!("Detect It Easy timed out after 90s."));
     }
@@ -2943,17 +2926,24 @@ where
     })
 }
 
-/// Quick magic-byte check: true if file is a Windows PE (`MZ`) or Linux ELF (`\x7fELF`) executable/DLL.
-fn is_pe_or_elf_file(filepath: &Path) -> bool {
-    use std::io::Read;
-    let Ok(mut f) = std::fs::File::open(filepath) else {
-        return false;
-    };
+fn executable_magic(filepath: &Path) -> [u8; 4] {
     let mut magic = [0u8; 4];
-    let Ok(n) = f.read(&mut magic) else {
-        return false;
-    };
-    (n >= 2 && &magic[..2] == b"MZ") || (n >= 4 && &magic[..4] == b"\x7fELF")
+    if let Ok(mut file) = std::fs::File::open(filepath) {
+        let _ = file.read(&mut magic);
+    }
+    magic
+}
+
+fn offline_analysis_timeout(size_bytes: u64, configured_secs: u64, large_file_secs: u64) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    if configured_secs != 0 {
+        return configured_secs.clamp(30, 7200);
+    }
+    match size_bytes {
+        size if size >= 48 * MIB => large_file_secs * 2,
+        size if size > 16 * MIB => large_file_secs,
+        _ => 120,
+    }
 }
 
 /// Offline Mandiant FLARE `capa` capability & MITRE ATT&CK analyzer (zero upload, read-only, silent).
@@ -2961,12 +2951,14 @@ async fn scan_capa<F>(
     filepath: &Path,
     sha256: &str,
     size_bytes: u64,
+    profile: &ScannerProfile,
     status_cb: &mut F,
 ) -> Result<ScanIntelligence>
 where
     F: FnMut(&str),
 {
-    if !is_pe_or_elf_file(filepath) {
+    let magic = executable_magic(filepath);
+    if !magic.starts_with(b"MZ") && &magic != b"\x7fELF" {
         return Ok(ScanIntelligence {
             provider: "Mandiant FLARE capa (Offline)".into(),
             sha256: sha256.to_string(),
@@ -3002,20 +2994,18 @@ where
         anyhow!("tools/capa.exe not found. Download standalone capa.exe from github.com/mandiant/capa/releases into tools/.")
     })?;
 
+    let timeout_secs = offline_analysis_timeout(size_bytes, profile.offline_timeout_secs, 600);
     status_cb(&format!(
-        "Running offline Mandiant capa ({:.2} MB)...",
+        "Running offline Mandiant capa ({:.2} MiB, up to {timeout_secs}s)…",
         size_bytes as f64 / (1024.0 * 1024.0)
     ));
 
-    let args = vec![
-        "-q".to_string(),
-        "-j".to_string(),
-        filepath.to_string_lossy().to_string(),
-    ];
-    let (exit_code, stdout, stderr, timed_out) = run_silent_tool(capa_exe, args, 120).await?;
+    let target = filepath.to_string_lossy();
+    let args = ["-q", "-j", "--", &target].map(str::to_owned);
+    let (exit_code, stdout, stderr, timed_out) = run_silent_tool(capa_exe, args, Some(timeout_secs)).await?;
     if timed_out {
         return Err(anyhow!(
-            "Mandiant capa timed out after 120s on this {:.1} MB binary (very large executables can exceed static disassembly time budget).",
+            "Mandiant capa did not finish within {timeout_secs}s on this {:.1} MiB binary. No capa findings are available.",
             size_bytes as f64 / (1024.0 * 1024.0)
         ));
     }
@@ -3259,12 +3249,14 @@ async fn scan_floss<F>(
     filepath: &Path,
     sha256: &str,
     size_bytes: u64,
+    profile: &ScannerProfile,
     status_cb: &mut F,
 ) -> Result<ScanIntelligence>
 where
     F: FnMut(&str),
 {
-    if !is_pe_or_elf_file(filepath) {
+    let magic = executable_magic(filepath);
+    if !magic.starts_with(b"MZ") && &magic != b"\x7fELF" {
         return Ok(ScanIntelligence {
             provider: "Mandiant FLARE FLOSS (Offline)".into(),
             sha256: sha256.to_string(),
@@ -3300,25 +3292,41 @@ where
         anyhow!("tools/floss.exe not found. Download standalone floss.exe from github.com/mandiant/flare-floss/releases into tools/.")
     })?;
 
+    let large_file = size_bytes > 16 * 1024 * 1024;
+    let timeout_secs = offline_analysis_timeout(size_bytes, profile.offline_timeout_secs, 300);
     status_cb(&format!(
-        "Running offline Mandiant FLOSS deobfuscation ({:.2} MB)...",
+        "Running offline Mandiant FLOSS deobfuscation ({:.2} MiB, up to {timeout_secs}s)…",
         size_bytes as f64 / (1024.0 * 1024.0)
     ));
 
-    let args = vec![
-        "--only".to_string(),
-        "stack".to_string(),
-        "tight".to_string(),
-        "decoded".to_string(),
-        "static".to_string(),
-        "-q".to_string(),
-        "-j".to_string(),
-        filepath.to_string_lossy().to_string(),
-    ];
-    let (exit_code, stdout, stderr, timed_out) = run_silent_tool(floss_exe, args, 120).await?;
+    let mut args = vec!["-q", "-j"];
+    if large_file {
+        args.push("--large-file");
+    }
+    let target = filepath.to_string_lossy();
+    args.extend(["--only", "static", "stack", "tight", "decoded", "--", &target]);
+    let output = run_silent_tool(floss_exe.clone(), args.into_iter().map(str::to_owned), Some(timeout_secs)).await?;
+    let analysis_limit = if large_file && output.3 {
+        Some("Full deobfuscation timed out. FLOSS extracted static strings only.")
+    } else if large_file && output.0 != Some(0) {
+        Some("Full deobfuscation failed. FLOSS extracted static strings only.")
+    } else {
+        None
+    };
+    let static_only = analysis_limit.is_some();
+    let (exit_code, stdout, stderr, timed_out) = if static_only {
+        status_cb("Running FLOSS static string extraction after full deobfuscation could not finish…");
+        let args = ["-q", "-j", "--only", "static", "--", &target].map(str::to_owned);
+        run_silent_tool(floss_exe, args, Some(120)).await?
+    } else {
+        output
+    };
     if timed_out {
+        if static_only {
+            return Err(anyhow!("Mandiant FLOSS could not complete deobfuscation and the static string fallback timed out after 120s."));
+        }
         return Err(anyhow!(
-            "Mandiant FLOSS timed out after 120s on this {:.1} MB binary (emulation on very large binaries can exceed budget).",
+            "Mandiant FLOSS timed out after {timeout_secs}s on this {:.1} MiB binary.",
             size_bytes as f64 / (1024.0 * 1024.0)
         ));
     }
@@ -3440,7 +3448,9 @@ where
         .and_then(|v| v.as_str())
         .unwrap_or("unknown");
 
-    let label = if high_hits > 0 {
+    let label = if static_only {
+        format!("{} static strings extracted", static_strings.len())
+    } else if high_hits > 0 {
         format!("{high_hits} hidden IOCs ({total_deob} deobfuscated strings)")
     } else if susp_hits > 0 {
         format!("{susp_hits} hidden URLs ({total_deob} deobfuscated strings)")
@@ -3448,13 +3458,16 @@ where
         format!("{total_deob} hidden strings (0 malicious IOCs)")
     };
 
-    let notes = vec![format!(
+    let mut notes = vec![format!(
         "Mandiant FLOSS v{floss_ver} (offline): {} decoded, {} stack, {} tight strings extracted ({} IOC hits)",
         decoded_strings.len(),
         stack_strings.len(),
         tight_strings.len(),
         ioc_hits.len()
     )];
+    if let Some(limit) = analysis_limit {
+        notes.push(limit.into());
+    }
 
     Ok(ScanIntelligence {
         provider: "Mandiant FLARE FLOSS (Offline)".into(),
@@ -3467,7 +3480,7 @@ where
         stats: ScanStats {
             malicious: high_hits,
             suspicious: susp_hits,
-            undetected: if high_hits == 0 && susp_hits == 0 { 1 } else { 0 },
+            undetected: if !static_only && high_hits == 0 && susp_hits == 0 { 1 } else { 0 },
             harmless: 0,
         },
         popular_threat_label: Some(label),
@@ -3476,7 +3489,7 @@ where
         first_seen: None,
         last_analysis: Some(Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string()),
         times_submitted: None,
-        tags: vec!["offline".into(), "mandiant-floss".into(), "deobfuscation".into()],
+        tags: vec!["offline".into(), "mandiant-floss".into(), if static_only { "static-strings" } else { "deobfuscation" }.into()],
         names_seen: vec![],
         categorized_detections: categorize_vt_results(&vt_like),
         sandbox_verdicts: json!({}),
@@ -3489,6 +3502,7 @@ where
         relationships: json!({}),
         provider_raw_summary: json!({
             "floss_version": floss_ver,
+            "analysis_limit": analysis_limit,
             "floss_meta": parsed.get("metadata").cloned().unwrap_or_else(|| json!({})),
             "floss_results": {
                 "decoded_count": decoded_strings.len(),
@@ -3509,6 +3523,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_timeout_scales_with_file_size_and_allows_overrides() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(offline_analysis_timeout(16 * MIB, 0, 600), 120);
+        assert_eq!(offline_analysis_timeout(36 * MIB, 0, 600), 600);
+        assert_eq!(offline_analysis_timeout(64 * MIB, 0, 600), 1200);
+        assert_eq!(offline_analysis_timeout(64 * MIB, 0, 300), 600);
+        assert_eq!(offline_analysis_timeout(64 * MIB, 1800, 300), 1800);
+    }
 
     #[test]
     fn test_av_classification_buckets() {

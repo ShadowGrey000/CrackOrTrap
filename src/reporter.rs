@@ -123,7 +123,9 @@ pub fn render_terminal_report(
     println!("  {:<22} {}", "SHA-256:".cyan().bold(), local.sha256);
     println!("  {:<22} {}", "Scanners Run:".cyan().bold(), bundle.providers_label());
     for sr in &bundle.results {
-        if let Some(ref err) = sr.error {
+        if sr.was_skipped() {
+            println!("    • {:<18} SKIPPED", sr.short_label);
+        } else if let Some(ref err) = sr.error {
             println!("    • {:<18} {}", sr.short_label, format!("ERROR: {err}").yellow());
         } else if let Some(ref intel) = sr.intel {
             println!(
@@ -134,6 +136,9 @@ pub fn render_terminal_report(
                 intel.popular_threat_label.as_deref().unwrap_or("None"),
                 intel.web_url.dimmed()
             );
+            if let Some(limit) = sr.analysis_limit() {
+                println!("      {limit}");
+            }
         }
     }
 
@@ -192,7 +197,9 @@ pub fn generate_markdown_report(
     ];
 
     for sr in &bundle.results {
-        if let Some(ref err) = sr.error {
+        if sr.was_skipped() {
+            lines.push(format!("- **{}**: Skipped", sr.provider_name));
+        } else if let Some(ref err) = sr.error {
             lines.push(format!("- **{}**: Error — `{err}`", sr.provider_name));
         } else if let Some(ref i) = sr.intel {
             lines.push(format!(
@@ -203,6 +210,9 @@ pub fn generate_markdown_report(
                 i.popular_threat_label.as_deref().unwrap_or("None"),
                 i.web_url
             ));
+            if let Some(limit) = sr.analysis_limit() {
+                lines.push(format!("  - {limit}"));
+            }
         }
     }
 
@@ -297,14 +307,21 @@ pub fn generate_html_report(
     // Per-scanner summary rows
     let mut scanner_rows = String::new();
     for sr in &bundle.results {
-        if let Some(ref err) = sr.error {
+        if sr.was_skipped() {
+            scanner_rows.push_str(&format!(
+                "<tr><td><strong>{}</strong></td><td colspan='3' class='muted'>SKIPPED</td></tr>",
+                esc(&sr.provider_name),
+            ));
+        } else if let Some(ref err) = sr.error {
             scanner_rows.push_str(&format!(
                 "<tr><td><strong>{}</strong></td><td><span class='badge sev-medium'>ERROR</span></td><td colspan='2' class='mono'>{}</td></tr>",
                 esc(&sr.provider_name),
                 esc(err)
             ));
         } else if let Some(ref intel) = sr.intel {
-            let badge = if intel.stats.malicious > 0 {
+            let badge = if let Some(limit) = sr.analysis_limit() {
+                format!("<span class='badge sev-medium' title='{}'>LIMITED</span>", esc(limit))
+            } else if intel.stats.malicious > 0 {
                 format!("<span class='badge sev-high'>{}/{} MALICIOUS</span>", intel.stats.malicious, intel.stats.total())
             } else {
                 format!("<span class='badge sev-low'>0/{} CLEAN</span>", intel.stats.total())
