@@ -216,12 +216,56 @@ async fn scan_single_file_cli(
     );
     println!("Target: {}", fname.bright_white().bold());
 
-    let sp1 = make_spinner("Phase 1/3: Running native static, PE, Authenticode & YARA-X triage...");
+    let sp1 = make_spinner(&format!(
+        "Phase 1/2: Running Local PE/YARA-X + {} ALL in parallel...",
+        cfg.enabled_scanner_summary()
+    ));
+    let fp_hash = filepath.to_path_buf();
+    let (sha256, size_bytes) = tokio::task::spawn_blocking(move || {
+        static_analyzer::compute_fast_sha256_and_size(&fp_hash)
+    })
+    .await??;
+
     let fp_owned = filepath.to_path_buf();
     let rules_owned = paths.rules_dir.clone();
-    let local = tokio::task::spawn_blocking(move || run_local_static_analysis(&fp_owned, &rules_owned))
-        .await??;
+    let local_fut = tokio::task::spawn_blocking(move || run_local_static_analysis(&fp_owned, &rules_owned));
+
+    let sp1_c = sp1.clone();
+    let multi_fut = async {
+        if cfg.scanners.enabled_providers().is_empty() {
+            Ok(scanner::MultiScanBundle {
+                sha256: sha256.clone(),
+                results: vec![],
+            })
+        } else {
+            collect_multi_scan_intelligence(
+                cfg,
+                filepath,
+                &sha256,
+                size_bytes,
+                force_rescan,
+                allow_upload,
+                deep_relationships,
+                Arc::new(move |msg: String| {
+                    sp1_c.set_message(format!("Parallel scan: {msg}"));
+                }),
+                None,
+                None,
+            )
+            .await
+        }
+    };
+
+    let (local_join, bundle_res) = tokio::join!(local_fut, multi_fut);
+    let local = local_join??;
+    let mut bundle = bundle_res?;
+    let sp1_piv = sp1.clone();
+    let _ = scanner::pivot_iocs_for_bundle(cfg, &local, &mut bundle, |msg| {
+        sp1_piv.set_message(format!("IOC Pivot: {msg}"));
+    })
+    .await;
     sp1.finish_and_clear();
+    let comb = bundle.combined_stats();
     println!(
         "{} Local triage complete | Size: {} | SHA-256: {}... | YARA-X hits: {}",
         "[+]".green().bold(),
@@ -229,29 +273,6 @@ async fn scan_single_file_cli(
         &local.sha256[..16],
         local.yarax.matches.len()
     );
-
-    let sp2 = make_spinner(&format!(
-        "Phase 2/3: Running {} in parallel...",
-        cfg.enabled_scanner_summary()
-    ));
-    let sp2_c = sp2.clone();
-    let bundle = collect_multi_scan_intelligence(
-        cfg,
-        filepath,
-        &local.sha256,
-        local.size_bytes,
-        force_rescan,
-        allow_upload,
-        deep_relationships,
-        Arc::new(move |msg: String| {
-            sp2_c.set_message(format!("Phase 2/3: {msg}"));
-        }),
-        None,
-        None,
-    )
-    .await?;
-    sp2.finish_and_clear();
-    let comb = bundle.combined_stats();
     println!(
         "{} Multi-scanner complete ({}/{} succeeded) | Combined: {}/{} malicious",
         "[+]".green().bold(),
@@ -261,7 +282,7 @@ async fn scan_single_file_cli(
         comb.total()
     );
 
-    let sp3 = make_spinner("Phase 3/3: Synthesizing all scanner results with AI...");
+    let sp3 = make_spinner("Phase 2/2: Synthesizing overall & per-scanner AI summaries...");
     let mut analyst = AiAnalyst::new(cfg.ai.timeout_secs)?;
     let (analysis, model_used, compact_telemetry) = analyst
         .analyze(cfg, &local, &bundle, |msg| {

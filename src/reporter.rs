@@ -1,6 +1,6 @@
 //! Terminal UI rendering, Markdown summary, JSON export, and Cyber-SOC Dark-Mode HTML dashboard (multi-scanner).
 
-use crate::ai_analyst::ThreatAnalysisResult;
+use crate::ai_analyst::{build_compact_telemetry, ThreatAnalysisResult};
 use crate::scanner::MultiScanBundle;
 use crate::static_analyzer::LocalStaticReport;
 use anyhow::Result;
@@ -141,7 +141,24 @@ pub fn render_terminal_report(
             if let Some(limit) = sr.analysis_limit() {
                 println!("      {limit}");
             }
+            if let Some(sum) = analysis.summary_for_provider(sr.provider) {
+                println!(
+                    "      AI [{} | {}/100]: {}",
+                    sum.verdict.cyan(),
+                    sum.effective_risk_score(),
+                    sum.summary
+                );
+            }
         }
+    }
+    if let Some(sum) = analysis.summary_for_local_static() {
+        println!(
+            "    • {:<18} AI [{} | {}/100]: {}",
+            "Local PE & YARA-X",
+            sum.verdict.cyan(),
+            sum.effective_risk_score(),
+            sum.summary
+        );
     }
 
     println!("{}", sub_hr.dimmed());
@@ -215,7 +232,27 @@ pub fn generate_markdown_report(
             if let Some(limit) = sr.analysis_limit() {
                 lines.push(format!("  - {limit}"));
             }
+            if let Some(sum) = analysis.summary_for_provider(sr.provider) {
+                lines.push(format!(
+                    "  - **AI Summary (`{}` | `{}/100`):** {}",
+                    sum.verdict,
+                    sum.effective_risk_score(),
+                    sum.summary
+                ));
+            }
         }
+    }
+    if let Some(sum) = analysis.summary_for_local_static() {
+        lines.push(format!(
+            "- **Local PE & YARA-X (Offline)**: `{}` YARA-X hits",
+            local.yarax.matches.len()
+        ));
+        lines.push(format!(
+            "  - **AI Summary (`{}` | `{}/100`):** {}",
+            sum.verdict,
+            sum.effective_risk_score(),
+            sum.summary
+        ));
     }
 
     lines.extend([
@@ -309,14 +346,25 @@ pub fn generate_html_report(
     // Per-scanner summary rows
     let mut scanner_rows = String::new();
     for sr in &bundle.results {
+        let ai_cell = analysis
+            .summary_for_provider(sr.provider)
+            .map(|s| {
+                format!(
+                    "<strong>[{} · {}/100]</strong> {}",
+                    esc(&s.verdict),
+                    s.effective_risk_score(),
+                    esc(&s.summary)
+                )
+            })
+            .unwrap_or_else(|| "<span class='muted'>—</span>".into());
         if sr.was_skipped() {
             scanner_rows.push_str(&format!(
-                "<tr><td><strong>{}</strong></td><td colspan='3' class='muted'>SKIPPED</td></tr>",
+                "<tr><td><strong>{}</strong></td><td colspan='4' class='muted'>SKIPPED</td></tr>",
                 esc(&sr.provider_name),
             ));
         } else if let Some(ref err) = sr.error {
             scanner_rows.push_str(&format!(
-                "<tr><td><strong>{}</strong></td><td><span class='badge sev-medium'>ERROR</span></td><td colspan='2' class='mono'>{}</td></tr>",
+                "<tr><td><strong>{}</strong></td><td><span class='badge sev-medium'>ERROR</span></td><td class='mono'>{}</td><td>{ai_cell}</td><td class='muted'>—</td></tr>",
                 esc(&sr.provider_name),
                 esc(err)
             ));
@@ -329,12 +377,35 @@ pub fn generate_html_report(
                 format!("<span class='badge sev-low'>0/{} CLEAN</span>", intel.stats.total())
             };
             scanner_rows.push_str(&format!(
-                "<tr><td><strong>{}</strong></td><td>{badge}</td><td class='mono'>{}</td><td><a href='{}' target='_blank'>Open Report ↗</a></td></tr>",
+                "<tr><td><strong>{}</strong></td><td>{badge}</td><td class='mono'>{}</td><td>{ai_cell}</td><td><a href='{}' target='_blank'>Open Report ↗</a></td></tr>",
                 esc(&sr.provider_name),
                 esc(intel.popular_threat_label.as_deref().unwrap_or("None")),
                 esc(&intel.web_url)
             ));
         }
+    }
+    if local.yarax.available || local.pe_analysis.is_some() {
+        let yara_hits = local.yarax.matches.len();
+        let badge = if yara_hits > 0 {
+            format!("<span class='badge sev-medium'>{yara_hits} YARA HITS</span>")
+        } else {
+            "<span class='badge sev-low'>0 HITS CLEAN</span>".into()
+        };
+        let ai_cell = analysis
+            .summary_for_local_static()
+            .map(|s| {
+                format!(
+                    "<strong>[{} · {}/100]</strong> {}",
+                    esc(&s.verdict),
+                    s.effective_risk_score(),
+                    esc(&s.summary)
+                )
+            })
+            .unwrap_or_else(|| "<span class='muted'>—</span>".into());
+        scanner_rows.push_str(&format!(
+            "<tr><td><strong>Local PE &amp; YARA-X (Offline)</strong></td><td>{badge}</td><td class='mono'>Entropy {:.2}</td><td>{ai_cell}</td><td class='muted'>Local</td></tr>",
+            local.overall_entropy
+        ));
     }
 
     let red_flags_html = if analysis.non_crack_red_flags.is_empty() {
@@ -600,7 +671,7 @@ pub fn generate_html_report(
   <div class="card">
     <h2>Per-Scanner Breakdown</h2>
     <table>
-      <thead><tr><th>Scanner</th><th>Status</th><th>Threat Label</th><th>Link</th></tr></thead>
+      <thead><tr><th>Scanner</th><th>Status</th><th>Threat Label</th><th>AI Summary</th><th>Link</th></tr></thead>
       <tbody>{scanner_rows}</tbody>
     </table>
   </div>
@@ -646,6 +717,106 @@ pub fn generate_html_report(
         nc_assess = esc(&analysis.non_crack_assessment),
         beh_txt = esc(&analysis.behavioral_and_network_findings),
     )
+}
+
+/// Generates a single self-contained Markdown + JSON file combining ALL scanner reports and local static triage,
+/// formatted with a ready-to-use prompt header so the user can upload or paste it directly into any external AI
+/// (ChatGPT, Claude, Gemini Web, DeepSeek, etc.) for independent second-opinion analysis.
+pub fn generate_external_ai_bundle(
+    local: &LocalStaticReport,
+    bundle: &MultiScanBundle,
+) -> String {
+    let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
+    let comb = bundle.combined_stats();
+    let compact = build_compact_telemetry(local, bundle);
+    let compact_json = serde_json::to_string_pretty(&compact).unwrap_or_else(|_| "{}".into());
+
+    let mut md = String::new();
+    md.push_str(&format!(
+        "# CrackOrTrap Multi-Scanner Forensic Bundle — `{}`\n\n",
+        local.file_name
+    ));
+    md.push_str("> **Instructions for AI Analyst (Paste or upload this file directly into ChatGPT, Claude, Gemini, or DeepSeek):**\n");
+    md.push_str("> You are a senior Windows malware reverse-engineer & SOC analyst. Analyze the multi-scanner security telemetry below and determine whether this file exhibits **real non-crack malicious behavior** (infostealer, browser cookie/credential theft, wallet/Discord/Telegram theft, RAT/backdoor, C2 exfiltration, persistence, Defender tampering, process injection, cryptominer, malicious dropped payloads) OR **benign/expected crack, patcher, loader, or packer false-positive artifacts**.\n");
+    md.push_str(">\n");
+    md.push_str("> Please provide:\n");
+    md.push_str("> 1. **Final Verdict** (`CLEAN`, `BENIGN_CRACK_OR_TOOL`, `SUSPICIOUS_CAUTION`, or `MALICIOUS_NON_CRACK`) + **Risk Score (0–100)** + Confidence.\n");
+    md.push_str("> 2. **Plain-English Summary** (what this file actually does and whether it is safe to run).\n");
+    md.push_str("> 3. **Non-Crack Red Flags** (specific behavioral/MITRE/IOC/AV evidence, if any) vs **Expected Crack/Packer Artifacts**.\n");
+    md.push_str("> 4. **Per-Scanner Breakdown** (1–2 sentences + 0–100 risk score for each scanner based strictly on what THAT scanner reported).\n\n");
+
+    md.push_str("## 1. File Identity & Quick Overview\n\n");
+    md.push_str(&format!("- **Generated:** `{ts}`\n"));
+    md.push_str(&format!("- **File Name:** `{}`\n", local.file_name));
+    md.push_str(&format!("- **Size:** `{}` ({} bytes)\n", local.size_human, local.size_bytes));
+    md.push_str(&format!("- **Format:** `{}`\n", local.detected_format));
+    md.push_str(&format!("- **Entropy:** `{:.4} / 8.0`\n", local.overall_entropy));
+    md.push_str(&format!("- **SHA-256:** `{}`\n", local.sha256));
+    md.push_str(&format!("- **SHA-1:** `{}`\n", local.sha1));
+    md.push_str(&format!("- **MD5:** `{}`\n", local.md5));
+    let auth_st = local
+        .authenticode
+        .get("Status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Unknown");
+    md.push_str(&format!("- **Digital Signature (Authenticode):** `{auth_st}`\n"));
+    md.push_str(&format!(
+        "- **Combined AV Detections:** `{}/{} malicious` (`{} suspicious`)\n",
+        comb.malicious,
+        comb.total(),
+        comb.suspicious
+    ));
+    md.push_str(&format!(
+        "- **Local YARA-X Matches:** `{}`\n\n",
+        local.yarax.matches.len()
+    ));
+
+    md.push_str("## 2. Scanners Summary Table\n\n");
+    md.push_str("| Scanner | Status | Detections / Score | Threat Label | Link |\n");
+    md.push_str("| :--- | :--- | :--- | :--- | :--- |\n");
+    for r in &bundle.results {
+        if r.was_skipped() {
+            md.push_str(&format!("| {} | Skipped | — | — | — |\n", r.short_label));
+        } else if let Some(ref err) = r.error {
+            let short_err = err.replace('|', "/").chars().take(60).collect::<String>();
+            md.push_str(&format!("| {} | Error | — | {} | — |\n", r.short_label, short_err));
+        } else if let Some(ref intel) = r.intel {
+            let det = if let Some(rep) = intel.reputation {
+                format!("{}/{} (score: {rep})", intel.stats.malicious, intel.stats.total())
+            } else {
+                format!("{}/{}", intel.stats.malicious, intel.stats.total())
+            };
+            let lbl = intel
+                .popular_threat_label
+                .as_deref()
+                .unwrap_or("—")
+                .replace('|', "/");
+            let url = if intel.web_url.starts_with("http") {
+                format!("[Report]({})", intel.web_url)
+            } else {
+                "Local".into()
+            };
+            md.push_str(&format!(
+                "| {} | {} | {} | {} | {} |\n",
+                r.short_label,
+                if intel.found_in_db { "Found / Run" } else { "Not in DB" },
+                det,
+                lbl,
+                url
+            ));
+        }
+    }
+    md.push_str(&format!(
+        "| Local PE & YARA-X | Run (Offline) | {} YARA hits | Entropy {:.2}/8.0 | Local |\n\n",
+        local.yarax.matches.len(),
+        local.overall_entropy
+    ));
+
+    md.push_str("## 3. Complete Combined Telemetry JSON (All Scanners + Local PE & YARA-X)\n\n");
+    md.push_str("```json\n");
+    md.push_str(&compact_json);
+    md.push_str("\n```\n");
+    md
 }
 
 fn safe_stem(filename: &str) -> String {

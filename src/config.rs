@@ -98,7 +98,7 @@ impl ScannerProvider {
         match self {
             Self::Virustotal => "https://www.virustotal.com/api/v3",
             Self::Metadefender => "https://api.metadefender.com/v4",
-            Self::HybridAnalysis => "https://www.hybrid-analysis.com/api/v2",
+            Self::HybridAnalysis => "https://hybrid-analysis.com/api/v2",
             Self::Malwarebazaar => "https://mb-api.abuse.ch/api/v1/",
             Self::Triage => "https://tria.ge/api/v0",
             Self::Filescan => "https://www.filescan.io/api",
@@ -171,12 +171,12 @@ impl ScannerProvider {
             Self::Virustotal => (
                 "HASH + UPLOAD + CLOUD SANDBOX",
                 true,
-                "Checks 60–70 antivirus engines by SHA-256 hash, uploads unknown files (up to 32 MB), and pulls cloud sandbox behavior & MITRE ATT&CK telemetry.",
+                "Checks 60–70 antivirus engines by SHA-256 hash, uploads unknown files (up to 650 MB), and pulls cloud sandbox behavior & MITRE ATT&CK telemetry.",
             ),
             Self::HybridAnalysis => (
                 "HASH + VIRTUAL SANDBOX (VM)",
                 true,
-                "Checks Falcon Sandbox DB by hash, and uploads unknown files (up to 100 MB) to a cloud virtual environment + multi-AV Quick Scan.",
+                "Checks Falcon Sandbox DB by hash, pulls full VM behavioral/MITRE reports when available, and submits unknown files (up to 100 MB) to Falcon Sandbox VM with Quick Scan fallback.",
             ),
             Self::Malwarebazaar => (
                 "HASH LOOKUP ONLY (NO UPLOAD)",
@@ -379,11 +379,22 @@ impl ScannerProfile {
 
     pub fn effective_url(&self, provider: ScannerProvider) -> String {
         let u = self.base_url.trim();
-        if u.is_empty() {
+        let raw = if u.is_empty() {
             provider.default_base_url().to_string()
         } else {
             u.trim_end_matches('/').to_string()
+        };
+        if provider == ScannerProvider::HybridAnalysis {
+            // Hybrid Analysis redirects www.hybrid-analysis.com -> hybrid-analysis.com (301),
+            // which turns POST /quick-scan/file or /submit/file into GET /quick-scan/file (HTTP 400).
+            if let Some(rest) = raw.strip_prefix("https://www.hybrid-analysis.com") {
+                return format!("https://hybrid-analysis.com{rest}");
+            }
+            if let Some(rest) = raw.strip_prefix("http://www.hybrid-analysis.com") {
+                return format!("https://hybrid-analysis.com{rest}");
+            }
         }
+        raw
     }
 }
 
