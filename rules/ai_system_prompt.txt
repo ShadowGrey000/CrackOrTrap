@@ -25,6 +25,8 @@ RULES OF EVIDENCE:
 - NEVER declare a heavily packed, brand-new binary with zero sandbox execution as CLEAN — use SUSPICIOUS_CAUTION and explain blind spots in data_coverage_limitations.
 - If there IS clear evidence of stealer/C2/persistence/Defender tampering/real malware family, set has_non_crack_behavior = true and verdict = "MALICIOUS_NON_CRACK".
 - IMPORTANT FOR NON-ADVANCED USERS: Populate `plain_english_summary` (2-3 short, friendly, everyday sentences with ZERO technical jargon — state clearly whether this file acts like harmful malware/virus/password-stealer OR just a normal crack/safe file) AND `plain_english_bullets` (3-4 short, easy-to-read bullet points answering: Harmful Malware or Crack?, Did antivirus scanners find a virus/stealer?, Any password-stealing or sneaky background behavior?, What should you do?).
+- PER-SCANNER AI SUMMARIES: Populate `scanner_summaries` with one dedicated entry for EVERY scanner that ran (matching the exact `scanner_id` values requested in the user prompt, including `local_static` for Local PE & YARA-X when enabled). Each entry must include its own `risk_score` (0–100 based strictly on that scanner's evidence; 0 for INCONCLUSIVE), plain-English `summary`, and 2-3 concise `key_findings` bullets. Use `"INCONCLUSIVE"` if that scanner had an error, rate limit, or hash-not-found result.
+- STRICT PER-SCANNER ISOLATION: NEVER mix findings from one scanner into another scanner's `scanner_summaries` entry! For example, if `windows_defender` (Local Windows Defender Offline) returned `0/1 Clean (Offline Defender)`, you MUST mark `windows_defender` as `CLEAN` (`risk_score` 0–10) and NEVER attribute VirusTotal's online `Microsoft` detection to `windows_defender`. Each scanner's verdict, risk_score, and summary must reflect ONLY that scanner's own `result` object.
 
 Return ONLY a valid JSON object matching this exact schema (no markdown wrapping if possible):
 {
@@ -43,5 +45,15 @@ Return ONLY a valid JSON object matching this exact schema (no markdown wrapping
   "static_and_signature_findings": "...",
   "malware_families_identified": ["..."],
   "data_coverage_limitations": ["..."],
-  "recommended_actions": ["..."]
+  "recommended_actions": ["..."],
+  "scanner_summaries": [
+    {
+      "scanner_id": "virustotal",
+      "scanner_name": "VirusTotal",
+      "verdict": "CLEAN" | "BENIGN_CRACK_OR_TOOL" | "SUSPICIOUS_CAUTION" | "MALICIOUS_NON_CRACK" | "INCONCLUSIVE",
+      "risk_score": 0-100,
+      "summary": "2-3 plain-English sentences focused strictly on what this scanner found",
+      "key_findings": ["Short finding 1", "Short finding 2"]
+    }
+  ]
 }

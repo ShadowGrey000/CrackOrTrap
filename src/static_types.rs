@@ -289,6 +289,25 @@ pub fn compute_basic_metrics(
     })
 }
 
+/// Fast streaming SHA-256 + byte size calculation (~10-50ms) so all cloud & offline scanners
+/// can start immediately in parallel with Local PE & YARA-X instead of waiting for static analysis first.
+pub fn compute_fast_sha256_and_size(filepath: &Path) -> Result<(String, u64)> {
+    let mut file = File::open(filepath)
+        .with_context(|| format!("Unable to open file {}", filepath.display()))?;
+    let mut sha256_h = Sha256::new();
+    let mut total_size: u64 = 0;
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        sha256_h.update(&buf[..n]);
+        total_size += n as u64;
+    }
+    Ok((hex::encode(sha256_h.finalize()), total_size))
+}
+
 pub fn build_hash_only_report(
     metrics: BasicFileMetrics,
     authenticode_status: &str,

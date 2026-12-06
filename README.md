@@ -34,24 +34,34 @@ Designed to separate **real non-crack malware** (infostealers, RATs, C2, persist
     - **Terminal** *(Dark)* — CRT black & phosphor green with `0px` square bracketed boxes, horizontal scanlines, and monospace console controls.
     - **Obsidian** *(Dark)* — Warm carbon & champagne gold with left-stripe plush cards and a top 3-KPI strip.
     - **Daylight** *(Light)* — Crisp paper canvas with shadowed white cards, royal cobalt accent, and light-adapted contrast across every page.
-- **Live Mid-Scan Inspection & Inline Scan Controls**
-  - Per-scanner results stream live as soon as each engine finishes — click **`View`** on any completed scanner row to inspect its full details while slower scanners keep running.
-  - Inline **`Skip`** beside `• Scanning` on every active scanner row, **`Pause`** / **`Resume`** / **`Cancel`** controls, and a live scrollable **`Scan log`** card underneath **Scan details**.
+- **Live Scan Status, Risk-Colored Tabs & Inline Scan Controls**
+  - **All-Parallel Execution:** Local PE & YARA-X launches concurrently with all 12 cloud & offline scanners right after a fast (~20ms) SHA-256 hash pass.
+  - **Live Mid-Scan Inspection:** Per-scanner tabs pop in at the top as each engine finishes, showing full mode badges (`HASH · UPLOAD · VM`, `HASH · UPLOAD`, `HASH · IOC`, `HASH`, `LOCAL`), completion times (`in 5.5s`), inline **`Skip`**, **`View`**, and on-demand **`✦ AI`** buttons, plus a height-matched **`Scan log`**.
+  - **Persistent Scan Status Tab:** When scanning finishes, **`◈ SUMMARY (ALL)`** opens beside **`◈ SCAN STATUS (N/N)`** without closing your scan log or timings.
+  - **Verdict & Risk Color-Coded Tabs:** **`◈ SUMMARY (ALL)`**, every scanner tab, **Local PE & YARA-X**, and every Overview card are colored by their AI risk score & verdict (**Red** malicious ≥70, **Amber** caution 40–69, **Cyan** benign crack/tool, **Green** clean, **Gray** inconclusive).
   - Split **`↻ SCAN ONLY WITH <SCANNER> (∞) | ▾`** button on every scanner tab to re-run a single engine with a configurable time limit (`Unlimited`, `2m`–`60m`, or `Custom` seconds).
-- **12 Parallel Scanners (Cloud + 100% Offline)**
-  - **Cloud Threat Intel & Sandboxes:** VirusTotal v3, Hybrid Analysis (Falcon Sandbox), MalwareBazaar, ThreatFox, Hatching Tria.ge, FileScan.io, AlienVault OTX, OPSWAT MetaDefender v4.
-  - **Offline Local Engines (Zero Upload):** Microsoft Windows Defender (`MpCmdRun.exe -DisableRemediation`), **Detect It Easy** (`diec.exe` packer/protector/compiler ID), **Mandiant FLARE `capa`** (binary capabilities & MITRE ATT&CK), **Mandiant FLARE `FLOSS`** (decoded, stack, tight & static strings), and **Standalone Local PE & YARA-X Worker** (`tools/crackortrap-static.exe`).
+- **12 Parallel Scanners + Multi-Sandbox Parity & IOC Pivoting**
+  - **Cloud Threat Intel & Sandboxes:**
+    - **VirusTotal v3** — Merges all cloud sandboxes (`/behaviours` + `behaviour_mitre_trees`: Zenbox, CAPE Sandbox, VirusTotal Jujubox, C2AE, CAPA), fresh-upload sandbox polling, and a dedicated **File Details & Packaging** panel (`TrID`, `DetectItEasy`, `Vhash`, `Imphash`, `Authentihash`, `SSDEEP`, `TLSH`).
+    - **Hybrid Analysis (Falcon Sandbox)** — Full VM sandbox submission + Quick Scan fallback, severity-sorted signatures, CrowdStrike ML confidence, and Risk Assessment grouping.
+    - **FileScan.io** — Latest-flow selection, YARA matches, extracted files/resources, IOCs, and auto-expanded `HIGH RISK` / `LIKELY_MALICIOUS` threat indicators.
+    - **AlienVault OTX** — Queries both `/general` pulses and `/analysis` cached AV/YARA/Cuckoo sandbox plugins.
+    - **MalwareBazaar, ThreatFox, Hatching Tria.ge, and OPSWAT MetaDefender v4** (reflecting sandbox `Infected`/`Suspicious` verdicts alongside multi-AV counts).
+  - **Automated IOC Pivoting:** Filters private/benign hosts and automatically pivots discovered contacted/extracted IPs, domains, and URLs across **ThreatFox (`search_ioc`)**, **Abuse.ch URLhaus (`host/` & `url/`)**, and **AlienVault OTX (`IPv4`/`domain`)**.
+  - **Offline Local Engines (Zero Upload):** Microsoft Windows Defender (`MpCmdRun.exe -DisableRemediation`), **Detect It Easy** (`diec.exe`), **Mandiant FLARE `capa`**, **Mandiant FLARE `FLOSS`**, and **Standalone Local PE & YARA-X Worker** (`tools/crackortrap-static.exe`) with 3-mode offline timeout controls (`Dynamic`, `Fixed`, `Unlimited`).
 - **Lean UI + Split Static/YARA-X Architecture & External Rules**
-  - `CrackOrTrap.exe` (~13.8 MB) handles only the UI, cloud queries, and AI orchestration, while heavy PE, archive, LNK, Authenticode, and **YARA-X + YARA-Forge Core (5,091 rules)** analysis runs in `tools/crackortrap-static.exe`.
+  - `CrackOrTrap.exe` handles only the UI, cloud queries, and AI orchestration, while heavy PE, archive, LNK, Authenticode, and **YARA-X + YARA-Forge Core (5,091 rules)** analysis runs in `tools/crackortrap-static.exe`.
   - All malware/IOC keyword lists, regexes, and AI instructions are loaded externally from `rules/indicators.toml`, `rules/ai_system_prompt.txt`, and `rules/*.yar` instead of being hardcoded into the executables.
-- **Deep Local Static Triage**
-  - Windows PE structure, section entropy bars, RWX/packer hints, Authenticode signature verification, suspicious Windows API imports, native **`.lnk` Windows Shortcut** trap parser (exposes hidden PowerShell / `mshta` / `cmd /c` / padded-argument tricks), and **`.zip` / `.7z` / `.rar` / `.iso` / `.msi`** archive & installer inspection.
-- **Switchable AI Forensic Analyst & Per-Scanner Q&A**
-  - Supports **Google Gemini**, **OpenAI-Compatible** (OpenAI, OpenRouter, Groq, DeepSeek, local LM Studio / Ollama), and **Anthropic Claude**.
-  - Plain-English verdict summary + technical breakdown + **`◆ ASK AI FOR <SCANNER>`** button on every tab.
+- **Deep Local Static Triage & 1-Click Archive Payload Audit**
+  - Windows PE structure, section entropy bars, RWX/packer hints, Authenticode signature verification, suspicious Windows API imports, native **`.lnk` Windows Shortcut** trap parser, and **`.zip` / `.7z` / `.rar` / `.iso` / `.msi` / SFX** inspection.
+  - **`📦 EXTRACT & AUDIT PAYLOADS`** safely extracts inner archive/SFX files read-only via `7z.exe` (or Windows `tar.exe` fallback) into `reports/_extracted/` without ever executing anything, detects password-protected archives, and immediately audits the extracted payload(s).
+- **Deterministic AI Forensic Analyst, Per-Scanner Summaries & 1-File AI Export**
+  - Supports **Google Gemini** (smart full-strength fallback chain: `gemini-3-flash-preview` → `gemini-2.5-flash` → `gemini-2.5-pro` → `gemini-2.0-flash` → lite, with 429/503 retries and visible **`⚠ LITE FALLBACK`** warnings), **OpenAI-Compatible** (OpenAI, OpenRouter, Groq, DeepSeek, local LM Studio / Ollama), and **Anthropic Claude**.
+  - Uses **1 deterministic (`temperature: 0.0`) unified AI call** at the end of the scan (preserving API quota) with objective cross-scanner evidence guardrails, circular `RISK / 100` + native score gauges on every tab, on-demand **`✦ AI SUMMARY`** buttons, and **`◆ ASK AI FOR <SCANNER>`** Q&A.
+  - **`⬇ EXPORT ALL FOR AI`** downloads **all scanner reports + Local PE/YARA-X** into **one self-contained `.md` file** with a ready-to-use analyst prompt so you can test the exact same telemetry in ChatGPT, Claude, Gemini Web, or DeepSeek.
 - **1-Click Scan Presets & Drop-a-Folder Audit Queue**
   - Sidebar presets: **`QUICK`** (~5s), **`DEEP`** (all configured cloud + offline engines), and **`OFFLINE`** (zero upload).
-  - Drag & drop an entire folder (or right-click → **Send To**) to audit up to 20 executables/DLLs/shortcuts/scripts/archives sequentially with a live **Folder Audit Verdict Table**.
+  - Drag & drop an entire folder (or right-click → **Send To**) to audit up to 20 executables/DLLs/shortcuts/scripts/archives concurrently (up to 3 files at once) with a live **Folder Audit Verdict Table**.
 - **Unified Top Search Bar & Local Tool Launchers**
   - Live-filter across all detections, strings, capabilities, signatures, MITRE techniques, and IOCs right from the top header of any tab.
   - Launch local tools directly from their tabs: **`↗ OPEN DIE GUI`**, **`↗ OPEN IN TERMINAL`** (`capa -vv` / `floss`), **`↗ OPEN WIN SECURITY`**, **`↗ RULES FOLDER`**, and **`↗ REPORT FOLDER`**.
@@ -78,6 +88,7 @@ build.cmd
 Cargo downloads the Rust libraries specified in `Cargo.lock` as needed. The script builds both the lean UI binary (`CrackOrTrap.exe`) and the standalone local PE/YARA-X worker (`tools\crackortrap-static.exe`).
 - Use `build.cmd --with-tools` to also download the optional offline tools and YARA-Forge Core rules in one command.
 - Use `build.cmd --sign` to Authenticode-sign both executables via `scripts\sign_release.ps1` (requires `CRACKORTRAP_SIGN_THUMBPRINT` or `CRACKORTRAP_SIGN_PFX`).
+- Use `build.cmd --zip` to package a clean distributable `CrackOrTrap-<version>-windows-x64.zip` release archive via `scripts\package_release.ps1`.
 
 ### 3. Download Offline Engines & YARA-Forge Core *(Optional, Recommended)*
 ```powershell
@@ -102,10 +113,12 @@ Launch `CrackOrTrap.exe`, open **⚙ API & Scanners**, paste your free API keys 
 .
 ├── Cargo.toml                        # Rust manifest (gui & static-engine features + 2 binaries)
 ├── Cargo.lock                        # Reproducible dependency lockfile
-├── build.cmd                         # Windows release build (+ optional --with-tools / --sign)
+├── build.rs                          # Embeds custom Windows EXE icon & version metadata
+├── build.cmd                         # Windows release build (+ optional --with-tools / --sign / --zip)
 ├── LICENSE                           # MIT License
 ├── THIRD_PARTY_LICENSES.md           # Attributions for offline engines & crates
 ├── config.example.toml               # Example configuration template (no secrets)
+├── assets/                           # App icon assets (ICO + embedded RGBA)
 ├── rules/
 │   ├── threat_and_crack.yar          # Built-in crack-vs-stealer YARA-X rules
 │   ├── indicators.toml               # External AV/PE/LNK/FLOSS/IOC keyword & regex tables
@@ -113,6 +126,7 @@ Launch `CrackOrTrap.exe`, open **⚙ API & Scanners**, paste your free API keys 
 ├── scripts/
 │   ├── download_tools.ps1            # Downloads DIE, capa, FLOSS & YARA-Forge Core
 │   ├── install_sendto.ps1            # Installs Windows Explorer SendTo shortcut
+│   ├── package_release.ps1           # Packages clean distributable windows-x64 release ZIP
 │   └── sign_release.ps1              # Optional Authenticode signing helper (signtool)
 ├── src/
 │   ├── main.rs                       # CLI & GUI entry point (crackortrap)
@@ -123,12 +137,12 @@ Launch `CrackOrTrap.exe`, open **⚙ API & Scanners**, paste your free API keys 
 │   ├── static_types.rs               # Shared static report structs & lightweight hashing
 │   ├── static_analyzer.rs            # Coordinates tools/crackortrap-static.exe with Job Object cleanup
 │   ├── scan_control.rs               # Pause, Resume, Cancel & per-scanner Skip state machine
-│   ├── scanner.rs                    # 12 parallel cloud & offline scanner integrations
-│   ├── ai_analyst.rs                 # Multi-provider AI forensic synthesis & Q&A
-│   ├── reporter.rs                   # Terminal, Markdown, JSON & Cyber-SOC HTML reports
-│   ├── gui.rs                        # Native eframe/egui desktop application
+│   ├── scanner.rs                    # 12 parallel scanners, multi-sandbox merging & IOC pivoting
+│   ├── ai_analyst.rs                 # Deterministic multi-provider AI synthesis, guardrails & Q&A
+│   ├── reporter.rs                   # Terminal, Markdown, JSON, HTML & 1-file External AI bundles
+│   ├── gui.rs                        # Native eframe/egui desktop application & archive payload audit
 │   └── gui/
-│       ├── signal.rs                 # Live scan workspace, inline Skip & mid-scan View inspection
+│       ├── signal.rs                 # Live/Completed Scan Status workspace, mode badges & flush log
 │       └── styles.rs                 # 5 UI styles (Signal, Cyber HUD, Terminal, Obsidian, Daylight)
 └── tools/
     └── README.md                     # Documentation for optional offline binaries

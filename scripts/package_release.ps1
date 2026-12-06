@@ -66,6 +66,14 @@ if ($ExistingZip) {
     }
 }
 
+# Stamp current Cargo.toml version onto preserved START HERE.txt if present
+$startHere = Join-Path $StageApp "START HERE.txt"
+if (Test-Path $startHere) {
+    $shText = Get-Content -Path $startHere -Raw
+    $shText = [regex]::Replace($shText, '^CrackOrTrap [0-9]+\.[0-9]+\.[0-9]+', "CrackOrTrap $Version")
+    [System.IO.File]::WriteAllText($startHere, $shText)
+}
+
 # Fallback vcruntime140.dll from Windows System32 if not already preserved
 $vcDest = Join-Path $StageApp "vcruntime140.dll"
 if (-not (Test-Path $vcDest)) {

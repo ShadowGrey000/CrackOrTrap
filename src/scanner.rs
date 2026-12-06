@@ -203,6 +203,7 @@ fn summarize_vt_behaviour(raw: &Value) -> Value {
         "processes_terminated",
         "services_created",
         "services_started",
+        "services_opened",
         "files_dropped",
         "files_written",
         "files_deleted",
@@ -215,6 +216,8 @@ fn summarize_vt_behaviour(raw: &Value) -> Value {
         "memory_pattern_domains",
         "memory_pattern_ips",
         "mutexes_created",
+        "mutexes_opened",
+        "modules_loaded",
         "calls_highlighted",
         "text_highlighted",
         "mitre_attack_techniques",
@@ -260,6 +263,351 @@ fn summarize_vt_behaviour(raw: &Value) -> Value {
     }
 
     Value::Object(out)
+}
+
+fn is_sandbox_eligible_file(filepath: &Path) -> bool {
+    let magic = executable_magic(filepath);
+    if magic.starts_with(b"MZ")
+        || &magic == b"\x7fELF"
+        || magic.starts_with(b"PK\x03\x04")
+        || magic.starts_with(&[0xD0, 0xCF, 0x11, 0xE0])
+        || magic.starts_with(b"%PDF")
+        || magic.starts_with(&[0x4C, 0x00, 0x00, 0x00])
+        || magic.starts_with(b"Rar!")
+        || magic.starts_with(b"7z")
+    {
+        return true;
+    }
+    let ext = filepath
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "exe"
+            | "dll"
+            | "sys"
+            | "scr"
+            | "msi"
+            | "msp"
+            | "lnk"
+            | "bat"
+            | "cmd"
+            | "ps1"
+            | "vbs"
+            | "js"
+            | "jse"
+            | "wsf"
+            | "hta"
+            | "jar"
+            | "zip"
+            | "7z"
+            | "rar"
+            | "iso"
+            | "pdf"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+    )
+}
+
+fn extract_ha_report_id(raw: &Value) -> Option<String> {
+    for key in ["reports", "related_reports"] {
+        if let Some(arr) = raw.get(key).and_then(|v| v.as_array()) {
+            // Prefer an object entry explicitly marked SUCCESS, else first non-empty string or object id
+            if let Some(obj) = arr
+                .iter()
+                .find(|r| r.get("state").and_then(|s| s.as_str()) == Some("SUCCESS"))
+            {
+                if let Some(id) = obj.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    return Some(id.to_string());
+                }
+            }
+            for item in arr {
+                if let Some(id) = item.as_str().filter(|s| !s.is_empty()) {
+                    return Some(id.to_string());
+                }
+                if let Some(id) = item.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    return Some(id.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn summarize_ha_mitre(report: &Value) -> Value {
+    let Some(arr) = report.get("mitre_attcks").and_then(|v| v.as_array()) else {
+        return json!({});
+    };
+    let mut tactics_map: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+    for item in arr {
+        let tactic = item
+            .get("tactic")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Other")
+            .trim()
+            .to_string();
+        let id = item
+            .get("attck_id")
+            .or_else(|| item.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let name = item
+            .get("technique")
+            .or_else(|| item.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if id.is_empty() && name.is_empty() {
+            continue;
+        }
+        let mal_cnt = item
+            .get("malicious_identifiers_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let susp_cnt = item
+            .get("suspicious_identifiers_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let key = format!("{id}:{name}");
+        tactics_map.entry(tactic).or_default().entry(key).or_insert_with(|| {
+            json!({
+                "id": id,
+                "name": name,
+                "sandbox": "Falcon Sandbox",
+                "signatures": format!("malicious:{mal_cnt}, suspicious:{susp_cnt}"),
+            })
+        });
+    }
+    let mut out = Map::new();
+    for (tac, techs) in tactics_map {
+        out.insert(tac, Value::Array(techs.into_values().collect()));
+    }
+    Value::Object(out)
+}
+
+fn summarize_ha_behaviour(report: &Value) -> Value {
+    let mut out = Map::new();
+    if let Some(domains) = report.get("domains").and_then(|v| v.as_array()) {
+        if !domains.is_empty() {
+            out.insert("dns_lookups".into(), trim_value_slice(&Value::Array(domains.clone()), 40));
+        }
+    }
+    if let Some(hosts) = report.get("hosts").and_then(|v| v.as_array()) {
+        if !hosts.is_empty() {
+            out.insert("ip_traffic".into(), trim_value_slice(&Value::Array(hosts.clone()), 40));
+        }
+    }
+    if let Some(chosts) = report.get("compromised_hosts").and_then(|v| v.as_array()) {
+        if !chosts.is_empty() {
+            out.insert("memory_pattern_ips".into(), trim_value_slice(&Value::Array(chosts.clone()), 40));
+        }
+    }
+    if let Some(warns) = report.get("warnings").and_then(|v| v.as_array()) {
+        if !warns.is_empty() {
+            out.insert("text_highlighted".into(), trim_value_slice(&Value::Array(warns.clone()), 25));
+        }
+    }
+    if let Some(procs) = report.get("processes").and_then(|v| v.as_array()) {
+        let names: Vec<Value> = procs
+            .iter()
+            .take(35)
+            .filter_map(|p| {
+                let nm = p.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let args = p.get("normalized_path").or_else(|| p.get("command_line")).and_then(|v| v.as_str()).unwrap_or("");
+                if !nm.is_empty() && !args.is_empty() {
+                    Some(Value::String(format!("{nm} — {args}")))
+                } else if !nm.is_empty() {
+                    Some(Value::String(nm.to_string()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !names.is_empty() {
+            out.insert("processes_created".into(), Value::Array(names));
+        }
+    }
+    if let Some(files) = report.get("extracted_files").and_then(|v| v.as_array()) {
+        let dropped: Vec<Value> = files
+            .iter()
+            .take(35)
+            .filter_map(|f| {
+                let nm = f.get("name").and_then(|v| v.as_str())?;
+                let tl = f.get("threat_level_readable").and_then(|v| v.as_str()).unwrap_or("");
+                if tl.is_empty() {
+                    Some(Value::String(nm.to_string()))
+                } else {
+                    Some(Value::String(format!("{nm} [{tl}]")))
+                }
+            })
+            .collect();
+        if !dropped.is_empty() {
+            out.insert("files_dropped".into(), Value::Array(dropped));
+        }
+    }
+    if let Some(sigs) = report.get("signatures").and_then(|v| v.as_array()) {
+        let mut notable_items: Vec<&Value> = sigs
+            .iter()
+            .filter(|s| s.get("threat_level").and_then(|v| v.as_i64()).unwrap_or(0) >= 1)
+            .collect();
+        notable_items.sort_by(|a, b| {
+            let ta = a.get("threat_level").and_then(|v| v.as_i64()).unwrap_or(0);
+            let tb = b.get("threat_level").and_then(|v| v.as_i64()).unwrap_or(0);
+            tb.cmp(&ta)
+        });
+        let notable: Vec<Value> = notable_items
+            .into_iter()
+            .take(35)
+            .filter_map(|s| {
+                let name = s.get("name").and_then(|v| v.as_str())?;
+                let cat = s.get("category").and_then(|v| v.as_str()).unwrap_or("");
+                let tl = s.get("threat_level_human").and_then(|v| v.as_str()).unwrap_or("");
+                Some(Value::String(format!("[{tl}] {cat}: {name}")))
+            })
+            .collect();
+        if !notable.is_empty() {
+            out.insert("calls_highlighted".into(), Value::Array(notable));
+        }
+    }
+    Value::Object(out)
+}
+
+fn merge_vt_sandboxes_from_behaviours(sandbox_verdicts: &mut Value, behaviours_data: &Value) {
+    let Some(arr) = behaviours_data.as_array() else {
+        return;
+    };
+    if !sandbox_verdicts.is_object() {
+        *sandbox_verdicts = json!({});
+    }
+    let Some(map) = sandbox_verdicts.as_object_mut() else {
+        return;
+    };
+    for item in arr {
+        let Some(attrs) = item.get("attributes") else {
+            continue;
+        };
+        let sb_name = attrs
+            .get("sandbox_name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Unknown Sandbox");
+        if map.keys().any(|k| k.eq_ignore_ascii_case(sb_name)) {
+            continue;
+        }
+        let verdicts: Vec<String> = attrs
+            .get("verdicts")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let mitre_n = attrs
+            .get("mitre_attack_techniques")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let proc_n = attrs
+            .get("processes_created")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let dropped_n = attrs
+            .get("files_dropped")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let ip_n = attrs
+            .get("ip_traffic")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let dns_n = attrs
+            .get("dns_lookups")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+
+        let mut details = Vec::new();
+        if mitre_n > 0 {
+            details.push(format!("{mitre_n} MITRE"));
+        }
+        if proc_n > 0 {
+            details.push(format!("{proc_n} procs"));
+        }
+        if dropped_n > 0 {
+            details.push(format!("{dropped_n} dropped"));
+        }
+        if ip_n + dns_n > 0 {
+            details.push(format!("{} network", ip_n + dns_n));
+        }
+
+        let category = if !verdicts.is_empty() {
+            verdicts.join(", ")
+        } else if !details.is_empty() {
+            "report available".to_string()
+        } else {
+            "analyzed (no detections)".to_string()
+        };
+        let classification: Vec<String> = if details.is_empty() {
+            vec![]
+        } else {
+            vec![details.join(", ")]
+        };
+        map.insert(
+            sb_name.to_string(),
+            json!({
+                "sandbox_name": sb_name,
+                "category": category,
+                "malware_classification": classification,
+            }),
+        );
+    }
+}
+
+fn merge_vt_sandboxes_from_mitre(sandbox_verdicts: &mut Value, mitre_raw: &Value) {
+    let Some(obj) = mitre_raw.as_object() else {
+        return;
+    };
+    if !sandbox_verdicts.is_object() {
+        *sandbox_verdicts = json!({});
+    }
+    let Some(map) = sandbox_verdicts.as_object_mut() else {
+        return;
+    };
+    for (sb_name, sb_data) in obj {
+        if map.keys().any(|k| k.eq_ignore_ascii_case(sb_name)) {
+            continue;
+        }
+        let tech_count: usize = sb_data
+            .get("tactics")
+            .and_then(|v| v.as_array())
+            .map(|tactics| {
+                tactics
+                    .iter()
+                    .filter_map(|t| t.get("techniques").and_then(|v| v.as_array()).map(|a| a.len()))
+                    .sum()
+            })
+            .unwrap_or(0);
+        let desc = if tech_count > 0 {
+            vec![format!("{tech_count} MITRE ATT&CK techniques")]
+        } else {
+            vec![]
+        };
+        map.insert(
+            sb_name.clone(),
+            json!({
+                "sandbox_name": sb_name,
+                "category": if tech_count > 0 { "behavioral report" } else { "analyzed" },
+                "malware_classification": desc,
+            }),
+        );
+    }
 }
 
 fn summarize_vt_mitre(raw: &Value) -> Value {
@@ -1030,6 +1378,7 @@ where
             Ok(val) => {
                 if let Some(d) = val.get("data") {
                     intel.mitre_attack = summarize_vt_mitre(d);
+                    merge_vt_sandboxes_from_mitre(&mut intel.sandbox_verdicts, d);
                 }
             }
             Err((code, msg)) => {
@@ -1038,6 +1387,107 @@ where
                     rate_limited = true;
                 }
             }
+        }
+    }
+
+    // Fetch individual sandbox reports (/behaviours) so ALL sandboxes (CAPA, CAPE Sandbox,
+    // VirusTotal Jujubox, Zenbox, etc.) show up under Sandbox Verdicts, not just ones with an explicit verdict.
+    if !rate_limited {
+        status_cb("Fetching all VirusTotal sandbox reports...");
+        if rate_delay > 0 {
+            tokio::time::sleep(Duration::from_secs(rate_delay)).await;
+        }
+        match vt_get_json(client, &format!("{base}/files/{sha256}/behaviours?limit=15"), api_key).await {
+            Ok(val) => {
+                if let Some(d) = val.get("data") {
+                    merge_vt_sandboxes_from_behaviours(&mut intel.sandbox_verdicts, d);
+                }
+            }
+            Err((429, _)) => {
+                rate_limited = true;
+            }
+            Err(_) => {}
+        }
+    }
+
+    // For brand-new uploads, VT marks /analyses/{id} completed once AV engines finish,
+    // while cloud VM sandboxes (CAPE, Zenbox, Jujubox, CAPA) finish asynchronously 1-3 minutes later.
+    // Wait briefly so fresh uploads capture sandbox behavior & MITRE data too!
+    let has_sandbox_data = !intel.behaviour_summary.as_object().map(|m| m.is_empty()).unwrap_or(true)
+        || !intel.mitre_attack.as_object().map(|m| m.is_empty()).unwrap_or(true)
+        || !intel.sandbox_verdicts.as_object().map(|m| m.is_empty()).unwrap_or(true);
+    if intel.uploaded_fresh && !has_sandbox_data && !rate_limited && is_sandbox_eligible_file(filepath) {
+        let sb_wait_limit = match timeout_override {
+            Some(SingleScanTimeout::Unlimited) => 180u64,
+            Some(SingleScanTimeout::Seconds(s)) => s.min(180),
+            None => 90u64,
+        };
+        let sb_start = Instant::now();
+        let mut got_sb = false;
+        while sb_start.elapsed().as_secs() + 25 <= sb_wait_limit {
+            status_cb(&format!(
+                "AV scan done — waiting for VirusTotal cloud sandboxes (CAPE/Zenbox/Jujubox) ({}s/{}s)...",
+                sb_start.elapsed().as_secs(),
+                sb_wait_limit
+            ));
+            tokio::time::sleep(Duration::from_secs(25)).await;
+            match vt_get_json(client, &format!("{base}/files/{sha256}/behaviour_summary"), api_key).await {
+                Ok(val) => {
+                    if let Some(d) = val.get("data") {
+                        let summarized = summarize_vt_behaviour(d);
+                        if !summarized.as_object().map(|m| m.is_empty()).unwrap_or(true) {
+                            intel.behaviour_summary = summarized;
+                            got_sb = true;
+                            break;
+                        }
+                    }
+                }
+                Err((429, _)) => {
+                    rate_limited = true;
+                    break;
+                }
+                Err(_) => {}
+            }
+        }
+        if got_sb && !rate_limited {
+            status_cb("Cloud sandbox behavior ready — refreshing VT verdicts & MITRE ATT&CK...");
+            if let Ok(r_full) = client.get(&file_url).header("x-apikey", api_key).send().await {
+                if r_full.status().is_success() {
+                    if let Ok(bf) = r_full.json::<Value>().await {
+                        if let Some(attrs) = bf.pointer("/data/attributes") {
+                            populate_vt_file_attrs(&mut intel, attrs);
+                        }
+                    }
+                }
+            }
+            if let Ok(val) = vt_get_json(
+                client,
+                &format!("{base}/files/{sha256}/behaviour_mitre_trees"),
+                api_key,
+            )
+            .await
+            {
+                if let Some(d) = val.get("data") {
+                    intel.mitre_attack = summarize_vt_mitre(d);
+                    merge_vt_sandboxes_from_mitre(&mut intel.sandbox_verdicts, d);
+                }
+            }
+            if let Ok(val) = vt_get_json(
+                client,
+                &format!("{base}/files/{sha256}/behaviours?limit=15"),
+                api_key,
+            )
+            .await
+            {
+                if let Some(d) = val.get("data") {
+                    merge_vt_sandboxes_from_behaviours(&mut intel.sandbox_verdicts, d);
+                }
+            }
+        } else if !got_sb {
+            intel.enrichment_notes.push(
+                "Fresh upload: VirusTotal cloud VM sandboxes (CAPE/Zenbox/Jujubox) are still running in the background — click '↻ SCAN ONLY WITH VIRUSTOTAL' in 1–2 minutes to pull full VM behavior."
+                    .into(),
+            );
         }
     }
 
@@ -1236,6 +1686,12 @@ fn populate_vt_file_attrs(intel: &mut ScanIntelligence, attrs: &Value) {
         "meaningful_name": attrs.get("meaningful_name"),
         "type_description": attrs.get("type_description"),
         "magic": attrs.get("magic"),
+        "creation_date": ts_to_iso(attrs.get("creation_date")),
+        "vhash": attrs.get("vhash"),
+        "authentihash": attrs.get("authentihash"),
+        "imphash": attrs.pointer("/pe_info/imphash"),
+        "ssdeep": attrs.get("ssdeep"),
+        "tlsh": attrs.get("tlsh"),
         "packers": attrs.get("packers"),
         "trid": attrs.get("trid").map(|v| trim_value_slice(v, 5)),
         "detectiteasy": attrs.get("detectiteasy"),
@@ -1360,6 +1816,20 @@ where
 
     let found = report_json.is_some();
     let raw = report_json.take().unwrap_or_else(|| json!({}));
+    let overall_lbl = raw
+        .pointer("/scan_results/scan_all_result_a")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let overall_susp = if mal == 0
+        && overall_lbl.as_deref().is_some_and(|l| {
+            let low = l.to_lowercase();
+            low.contains("infected") || low.contains("suspicious") || low.contains("malicious")
+        })
+    {
+        1
+    } else {
+        0
+    };
 
     Ok(ScanIntelligence {
         provider: "OPSWAT MetaDefender Cloud v4".into(),
@@ -1375,14 +1845,11 @@ where
         },
         stats: ScanStats {
             malicious: mal,
-            suspicious: 0,
+            suspicious: overall_susp,
             undetected: undet,
             harmless: 0,
         },
-        popular_threat_label: raw
-            .pointer("/scan_results/scan_all_result_a")
-            .and_then(|v| v.as_str())
-            .map(String::from),
+        popular_threat_label: overall_lbl,
         reputation: None,
         total_votes: None,
         first_seen: None,
@@ -1438,6 +1905,8 @@ where
 
     let mut uploaded_fresh = false;
     let mut skipped_reason: Option<String> = None;
+    let mut notes: Vec<String> = Vec::new();
+    let mut report_summary: Option<Value> = None;
     let (mut found, mut raw) = if resp.status().is_success() {
         (true, resp.json::<Value>().await?)
     } else if resp.status() == StatusCode::NOT_FOUND {
@@ -1452,7 +1921,8 @@ where
         ));
     };
 
-    // If hash not in Hybrid Analysis yet, automatically submit via Quick Scan (up to 100 MB)
+    // If hash not in Hybrid Analysis yet, try full Falcon Sandbox VM submission (up to 100 MB),
+    // with automatic fallback to Quick Scan (`scan_type=all`) if the API key is Quick-Scan-only.
     if !found {
         if !allow_upload {
             skipped_reason = Some("Upload disabled (Hash-Only mode)".into());
@@ -1460,68 +1930,126 @@ where
             skipped_reason = Some("Empty 0-byte file cannot be scanned".into());
         } else if size_bytes > 100 * 1024 * 1024 {
             skipped_reason = Some(format!(
-                "File exceeds Hybrid Analysis 100 MB Quick Scan limit ({:.1} MB)",
+                "File exceeds Hybrid Analysis 100 MB upload limit ({:.1} MB)",
                 size_bytes as f64 / (1024.0 * 1024.0)
             ));
         } else {
-            status_cb(&format!(
-                "Hash not in Hybrid Analysis. Uploading ({:.2} MB) for Quick Scan...",
-                size_bytes as f64 / (1024.0 * 1024.0)
-            ));
             let file_bytes = tokio::fs::read(filepath).await?;
             let fname = filepath
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "sample.bin".into());
-            let part = multipart::Part::bytes(file_bytes)
-                .file_name(fname)
-                .mime_str("application/octet-stream")?;
-            let form = multipart::Form::new()
-                .text("scan_type", "all")
-                .part("file", part);
 
-            let up = client
-                .post(format!("{base}/quick-scan/file"))
-                .header("api-key", api_key)
-                .header("User-Agent", "Falcon Sandbox")
-                .header("accept", "application/json")
-                .multipart(form)
-                .timeout(Duration::from_secs(180))
-                .send()
-                .await?;
+            // 1. Try full Falcon Sandbox VM detonation (Windows 11 x64 = 140, fallback Windows 10 x64 = 160)
+            let mut submitted_job_id: Option<String> = None;
+            let mut vm_fallback_reason: Option<String> = None;
+            for (env_id, env_label) in [("140", "Windows 11 64-bit"), ("160", "Windows 10 64-bit")] {
+                status_cb(&format!(
+                    "Hash not in Hybrid Analysis. Submitting ({:.2} MB) to Falcon Sandbox VM ({env_label})...",
+                    size_bytes as f64 / (1024.0 * 1024.0)
+                ));
+                let part = multipart::Part::bytes(file_bytes.clone())
+                    .file_name(fname.clone())
+                    .mime_str("application/octet-stream")?;
+                let form = multipart::Form::new()
+                    .text("environment_id", env_id)
+                    .part("file", part);
 
-            if up.status().is_success() {
-                uploaded_fresh = true;
-                let mut qj: Value = up.json().await?;
-                let scan_id = qj.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let mut finished = qj.get("finished").and_then(|v| v.as_bool()).unwrap_or(false);
+                let sub_res = client
+                    .post(format!("{base}/submit/file"))
+                    .header("api-key", api_key)
+                    .header("User-Agent", "Falcon Sandbox")
+                    .header("accept", "application/json")
+                    .multipart(form)
+                    .timeout(Duration::from_secs(180))
+                    .send()
+                    .await;
 
+                match sub_res {
+                    Ok(up) if up.status().is_success() => {
+                        uploaded_fresh = true;
+                        if let Ok(sj) = up.json::<Value>().await {
+                            if let Some(jid) = sj.get("job_id").and_then(|v| v.as_str()) {
+                                submitted_job_id = Some(jid.to_string());
+                            }
+                        }
+                        break;
+                    }
+                    Ok(up) => {
+                        let code = up.status();
+                        let txt = up.text().await.unwrap_or_default();
+                        vm_fallback_reason = Some(format!(
+                            "VM submit ({env_label}) HTTP {}: {}",
+                            code.as_u16(),
+                            txt.chars().take(110).collect::<String>()
+                        ));
+                        // 403/401 means API key doesn't allow full VM submission — jump straight to Quick Scan
+                        if code == StatusCode::FORBIDDEN || code == StatusCode::UNAUTHORIZED {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        vm_fallback_reason = Some(format!("VM submit failed: {e}"));
+                        break;
+                    }
+                }
+            }
+
+            if let Some(ref job_id) = submitted_job_id {
                 let start = Instant::now();
-                let poll_limit = resolve_timeout_secs(timeout_override, Some(180));
-                while !finished && !scan_id.is_empty() && poll_limit.map_or(true, |limit| start.elapsed().as_secs() < limit) {
-                    tokio::time::sleep(Duration::from_secs(8)).await;
+                let poll_limit = resolve_timeout_secs(timeout_override, Some(240));
+                let mut vm_state = String::new();
+                while poll_limit.map_or(true, |limit| start.elapsed().as_secs() < limit) {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
                     status_cb(&format!(
-                        "Polling Hybrid Analysis Quick Scan ({}s elapsed)...",
-                        start.elapsed().as_secs()
+                        "Polling Falcon Sandbox VM ({}s elapsed, state: {})...",
+                        start.elapsed().as_secs(),
+                        if vm_state.is_empty() { "IN_QUEUE" } else { &vm_state }
                     ));
-                    if let Ok(pr) = client
-                        .get(format!("{base}/quick-scan/{scan_id}"))
+                    if let Ok(sr) = client
+                        .get(format!("{base}/report/{job_id}/state"))
                         .header("api-key", api_key)
                         .header("User-Agent", "Falcon Sandbox")
                         .header("accept", "application/json")
                         .send()
                         .await
                     {
-                        if pr.status().is_success() {
-                            if let Ok(pj) = pr.json::<Value>().await {
-                                finished = pj.get("finished").and_then(|v| v.as_bool()).unwrap_or(false);
-                                qj = pj;
+                        if sr.status().is_success() {
+                            if let Ok(sj) = sr.json::<Value>().await {
+                                vm_state = sj.get("state").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                if vm_state.eq_ignore_ascii_case("SUCCESS")
+                                    || vm_state.eq_ignore_ascii_case("ERROR")
+                                {
+                                    break;
+                                }
                             }
                         }
                     }
                 }
 
-                // Prefer enriched /overview/{sha256} if populated, otherwise use quick-scan JSON
+                if vm_state.eq_ignore_ascii_case("SUCCESS") {
+                    if let Ok(sum_r) = client
+                        .get(format!("{base}/report/{job_id}/summary"))
+                        .header("api-key", api_key)
+                        .header("User-Agent", "Falcon Sandbox")
+                        .header("accept", "application/json")
+                        .send()
+                        .await
+                    {
+                        if sum_r.status().is_success() {
+                            if let Ok(sum_j) = sum_r.json::<Value>().await {
+                                report_summary = Some(sum_j);
+                                found = true;
+                            }
+                        }
+                    }
+                } else {
+                    notes.push(format!(
+                        "Falcon Sandbox VM job {job_id} is still running (state: {}) — click OPEN ON WEB or re-scan in 1–2 minutes.",
+                        if vm_state.is_empty() { "IN_PROGRESS" } else { &vm_state }
+                    ));
+                }
+
                 if let Ok(ov) = client
                     .get(format!("{base}/overview/{sha256}"))
                     .header("api-key", api_key)
@@ -1537,24 +2065,187 @@ where
                         }
                     }
                 }
-                if !found {
-                    raw = qj;
-                    found = true;
-                }
             } else {
-                let code = up.status();
-                let txt = up.text().await.unwrap_or_default();
-                skipped_reason = Some(format!(
-                    "Quick Scan upload HTTP {}: {}",
-                    code.as_u16(),
-                    txt.chars().take(120).collect::<String>()
+                // 2. Fallback to Quick Scan (`scan_type=all`) when VM submit isn't available on this API key
+                if let Some(reason) = vm_fallback_reason {
+                    notes.push(format!("Full VM submit unavailable ({reason}); running Quick Scan."));
+                }
+                status_cb(&format!(
+                    "Uploading ({:.2} MB) to Hybrid Analysis Quick Scan...",
+                    size_bytes as f64 / (1024.0 * 1024.0)
                 ));
+                let part = multipart::Part::bytes(file_bytes)
+                    .file_name(fname)
+                    .mime_str("application/octet-stream")?;
+                let form = multipart::Form::new()
+                    .text("scan_type", "all")
+                    .part("file", part);
+
+                let up = client
+                    .post(format!("{base}/quick-scan/file"))
+                    .header("api-key", api_key)
+                    .header("User-Agent", "Falcon Sandbox")
+                    .header("accept", "application/json")
+                    .multipart(form)
+                    .timeout(Duration::from_secs(180))
+                    .send()
+                    .await?;
+
+                if up.status().is_success() {
+                    uploaded_fresh = true;
+                    let mut qj: Value = up.json().await?;
+                    let scan_id = qj.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let mut finished = qj.get("finished").and_then(|v| v.as_bool()).unwrap_or(false);
+
+                    let start = Instant::now();
+                    let poll_limit = resolve_timeout_secs(timeout_override, Some(180));
+                    while !finished && !scan_id.is_empty() && poll_limit.map_or(true, |limit| start.elapsed().as_secs() < limit) {
+                        tokio::time::sleep(Duration::from_secs(8)).await;
+                        status_cb(&format!(
+                            "Polling Hybrid Analysis Quick Scan ({}s elapsed)...",
+                            start.elapsed().as_secs()
+                        ));
+                        if let Ok(pr) = client
+                            .get(format!("{base}/quick-scan/{scan_id}"))
+                            .header("api-key", api_key)
+                            .header("User-Agent", "Falcon Sandbox")
+                            .header("accept", "application/json")
+                            .send()
+                            .await
+                        {
+                            if pr.status().is_success() {
+                                if let Ok(pj) = pr.json::<Value>().await {
+                                    finished = pj.get("finished").and_then(|v| v.as_bool()).unwrap_or(false);
+                                    qj = pj;
+                                }
+                            }
+                        }
+                    }
+
+                    // Prefer enriched /overview/{sha256} if populated, otherwise use quick-scan JSON
+                    if let Ok(ov) = client
+                        .get(format!("{base}/overview/{sha256}"))
+                        .header("api-key", api_key)
+                        .header("User-Agent", "Falcon Sandbox")
+                        .header("accept", "application/json")
+                        .send()
+                        .await
+                    {
+                        if ov.status().is_success() {
+                            if let Ok(ovj) = ov.json::<Value>().await {
+                                raw = ovj;
+                                found = true;
+                            }
+                        }
+                    }
+                    if !found {
+                        raw = qj;
+                        found = true;
+                    }
+                } else {
+                    let code = up.status();
+                    let txt = up.text().await.unwrap_or_default();
+                    skipped_reason = Some(format!(
+                        "Quick Scan upload HTTP {}: {}",
+                        code.as_u16(),
+                        txt.chars().take(120).collect::<String>()
+                    ));
+                }
             }
         }
     }
 
+    // Even on an existing hash hit, pull the latest completed VM sandbox report summary if available!
+    if found && report_summary.is_none() {
+        if let Some(rid) = extract_ha_report_id(&raw) {
+            status_cb(&format!("Fetching full Falcon Sandbox VM report ({rid})..."));
+            match client
+                .get(format!("{base}/report/{rid}/summary"))
+                .header("api-key", api_key)
+                .header("User-Agent", "Falcon Sandbox")
+                .header("accept", "application/json")
+                .send()
+                .await
+            {
+                Ok(sr) if sr.status().is_success() => {
+                    if let Ok(sj) = sr.json::<Value>().await {
+                        report_summary = Some(sj);
+                    }
+                }
+                Ok(sr) => {
+                    notes.push(format!(
+                        "VM report summary ({rid}) returned HTTP {}",
+                        sr.status().as_u16()
+                    ));
+                }
+                Err(e) => {
+                    notes.push(format!("VM report summary fetch error: {e}"));
+                }
+            }
+        }
+    }
+
+    // Merge key VM report fields into `raw` so both UI and AI see threat_score, environment, signatures, and MITRE
+    let (ha_mitre, ha_behaviour) = if let Some(ref rpt) = report_summary {
+        let mitre = summarize_ha_mitre(rpt);
+        let beh = summarize_ha_behaviour(rpt);
+        if let Some(raw_obj) = raw.as_object_mut() {
+            for k in [
+                "verdict",
+                "threat_score",
+                "av_detect",
+                "vx_family",
+                "environment_description",
+                "type",
+                "architecture",
+                "submit_name",
+                "signatures",
+            ] {
+                if raw_obj.get(k).map(|v| v.is_null()).unwrap_or(true) {
+                    if let Some(rv) = rpt.get(k) {
+                        if !rv.is_null() {
+                            raw_obj.insert(k.to_string(), rv.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(sigs_arr) = rpt.get("signatures").and_then(|v| v.as_array()) {
+                // Sort signatures by threat_level descending so Malicious (2) & Suspicious (1)
+                // always appear at the top instead of being buried after 160+ Informative items!
+                let mut sorted_sigs = sigs_arr.clone();
+                sorted_sigs.sort_by(|a, b| {
+                    let ta = a.get("threat_level").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let tb = b.get("threat_level").and_then(|v| v.as_i64()).unwrap_or(0);
+                    tb.cmp(&ta)
+                });
+                let mut risk_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for s in &sorted_sigs {
+                    let tl = s.get("threat_level").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if tl >= 1 {
+                        let cat = s.get("category").and_then(|v| v.as_str()).unwrap_or("Other").to_string();
+                        if let Some(nm) = s.get("name").and_then(|v| v.as_str()) {
+                            risk_groups.entry(cat).or_default().push(nm.to_string());
+                        }
+                    }
+                }
+                if !risk_groups.is_empty() {
+                    raw_obj.insert("risk_assessment".into(), json!(risk_groups));
+                }
+                raw_obj.insert("signatures".into(), Value::Array(sorted_sigs));
+            }
+            raw_obj.insert("vm_report_summary".into(), rpt.clone());
+        } else {
+            raw = rpt.clone();
+        }
+        (mitre, beh)
+    } else {
+        (json!({}), json!({}))
+    };
+
     // Parse scanner verdicts from scanners_v2 (object) or scanners (array)
+    // Filter out null entries so SANDBOX VERDICTS never displays raw `null` rows!
     let mut vt_like_results = Map::new();
+    let mut clean_sandbox_verdicts = Map::new();
     let mut mal_engines = 0u64;
     let mut susp_engines = 0u64;
     let mut clean_engines = 0u64;
@@ -1567,15 +2258,54 @@ where
             let name = info.get("name").and_then(|v| v.as_str()).unwrap_or(engine_key);
             let status = info.get("status").and_then(|v| v.as_str()).unwrap_or("");
             let positives = info.get("positives").and_then(|v| v.as_u64()).unwrap_or(0);
+            let total_opt = info.get("total").and_then(|v| v.as_u64());
+            let percent_opt = info.get("percent").and_then(|v| v.as_u64());
+
+            let detail_txt = match (total_opt, percent_opt) {
+                (Some(tot), _) if tot > 0 => format!("{positives}/{tot}"),
+                (_, Some(pct)) if pct > 0 => format!("{pct}% confidence"),
+                _ if positives > 0 => format!("{positives} positives"),
+                _ => String::new(),
+            };
+            let mut sb_entry = Map::new();
+            sb_entry.insert("category".into(), json!(status));
+            if let Some(pct) = percent_opt {
+                if pct > 0 {
+                    sb_entry.insert("confidence".into(), json!(pct));
+                }
+            }
+            if !detail_txt.is_empty() {
+                sb_entry.insert("malware_classification".into(), json!([detail_txt]));
+            }
+            clean_sandbox_verdicts.insert(name.to_string(), Value::Object(sb_entry));
+
             if status.eq_ignore_ascii_case("malicious") || positives > 0 {
-                mal_engines += 1;
-                let lbl = format!("{status} ({positives} positives)");
+                if let Some(tot) = total_opt.filter(|&t| t > 0) {
+                    let mal_n = positives.max(1);
+                    mal_engines += mal_n;
+                    clean_engines += tot.saturating_sub(mal_n);
+                } else {
+                    mal_engines += 1;
+                }
+                let lbl = if let Some(tot) = total_opt.filter(|&t| t > 0) {
+                    format!("{status} ({positives}/{tot})")
+                } else if let Some(pct) = percent_opt.filter(|&p| p > 0) {
+                    format!("{status} ({pct}%)")
+                } else if positives > 0 {
+                    format!("{status} ({positives} positives)")
+                } else {
+                    status.to_string()
+                };
                 vt_like_results.insert(name.to_string(), json!({"category": "malicious", "result": lbl}));
             } else if status.eq_ignore_ascii_case("suspicious") {
                 susp_engines += 1;
                 vt_like_results.insert(name.to_string(), json!({"category": "suspicious", "result": status}));
             } else if !status.is_empty() && !status.eq_ignore_ascii_case("in-queue") && !status.eq_ignore_ascii_case("no-result") {
-                clean_engines += 1;
+                if let Some(tot) = total_opt.filter(|&t| t > 0) {
+                    clean_engines += tot;
+                } else {
+                    clean_engines += 1;
+                }
                 vt_like_results.insert(name.to_string(), json!({"category": "undetected", "result": null}));
             }
         }
@@ -1584,14 +2314,37 @@ where
             let name = info.get("name").and_then(|v| v.as_str()).unwrap_or("scanner");
             let status = info.get("status").and_then(|v| v.as_str()).unwrap_or("");
             let positives = info.get("positives").and_then(|v| v.as_u64()).unwrap_or(0);
+            let total_opt = info.get("total").and_then(|v| v.as_u64());
+            let percent_opt = info.get("percent").and_then(|v| v.as_u64());
+            if !status.is_empty() && !status.eq_ignore_ascii_case("no-result") {
+                let mut sb_entry = Map::new();
+                sb_entry.insert("category".into(), json!(status));
+                if let Some(tot) = total_opt.filter(|&t| t > 0) {
+                    sb_entry.insert("malware_classification".into(), json!([format!("{positives}/{tot}")]));
+                } else if let Some(pct) = percent_opt.filter(|&p| p > 0) {
+                    sb_entry.insert("confidence".into(), json!(pct));
+                }
+                clean_sandbox_verdicts.insert(name.to_string(), Value::Object(sb_entry));
+            }
             if status.eq_ignore_ascii_case("malicious") || positives > 0 {
-                mal_engines += 1;
-                vt_like_results.insert(name.to_string(), json!({"category": "malicious", "result": format!("{status} ({positives})") }));
+                if let Some(tot) = total_opt.filter(|&t| t > 0) {
+                    let mal_n = positives.max(1);
+                    mal_engines += mal_n;
+                    clean_engines += tot.saturating_sub(mal_n);
+                } else {
+                    mal_engines += 1;
+                }
+                let lbl = if let Some(pct) = percent_opt.filter(|&p| p > 0) {
+                    format!("{status} ({pct}%)")
+                } else {
+                    format!("{status} ({positives})")
+                };
+                vt_like_results.insert(name.to_string(), json!({"category": "malicious", "result": lbl}));
             } else if status.eq_ignore_ascii_case("suspicious") {
                 susp_engines += 1;
                 vt_like_results.insert(name.to_string(), json!({"category": "suspicious", "result": status}));
             } else if !status.is_empty() && !status.eq_ignore_ascii_case("no-result") {
-                clean_engines += 1;
+                clean_engines += total_opt.filter(|&t| t > 0).unwrap_or(1);
                 vt_like_results.insert(name.to_string(), json!({"category": "undetected", "result": null}));
             }
         }
@@ -1600,11 +2353,17 @@ where
     let multiscan = raw.get("multiscan_result").and_then(|v| v.as_u64()).unwrap_or(0);
     let verdict = raw.get("verdict").and_then(|v| v.as_str()).map(String::from);
     let vx_family = raw.get("vx_family").and_then(|v| v.as_str()).map(String::from);
-    let tags = raw
-        .get("tags")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-        .unwrap_or_default();
+    let mut tags_set: BTreeSet<String> = BTreeSet::new();
+    for path in ["/tags", "/classification_tags", "/vm_report_summary/tags", "/vm_report_summary/classification_tags"] {
+        if let Some(arr) = raw.pointer(path).and_then(|v| v.as_array()) {
+            for t in arr {
+                if let Some(s) = t.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    tags_set.insert(s.to_string());
+                }
+            }
+        }
+    }
+    let tags: Vec<String> = tags_set.into_iter().collect();
 
     let final_mal = if mal_engines > 0 {
         mal_engines
@@ -1628,7 +2387,6 @@ where
         0
     };
 
-    let mut notes = Vec::new();
     if let Some(ref sr) = skipped_reason {
         notes.push(sr.clone());
     }
@@ -1636,7 +2394,7 @@ where
     Ok(ScanIntelligence {
         provider: "Hybrid Analysis (Falcon Sandbox v2)".into(),
         sha256: sha256.to_string(),
-        web_url: format!("https://www.hybrid-analysis.com/sample/{sha256}"),
+        web_url: format!("https://hybrid-analysis.com/sample/{sha256}"),
         found_in_db: found,
         uploaded_fresh,
         rescanned: false,
@@ -1651,21 +2409,21 @@ where
         reputation: raw.get("threat_score").and_then(|v| v.as_i64()),
         total_votes: None,
         first_seen: raw.get("submitted_at").and_then(|v| v.as_str()).map(String::from),
-        last_analysis: raw.get("last_file_name").and_then(|v| v.as_str()).map(String::from),
+        last_analysis: raw
+            .get("analysis_start_time")
+            .or_else(|| raw.get("last_file_name"))
+            .and_then(|v| v.as_str())
+            .map(String::from),
         times_submitted: None,
         tags,
         names_seen: vec![],
         categorized_detections: categorize_vt_results(&vt_like_results),
-        sandbox_verdicts: raw
-            .get("scanners_v2")
-            .or_else(|| raw.get("scanners"))
-            .cloned()
-            .unwrap_or_else(|| json!({})),
+        sandbox_verdicts: Value::Object(clean_sandbox_verdicts),
         crowdsourced_yara: vec![],
         crowdsourced_ids: vec![],
         sigma_results: vec![],
-        behaviour_summary: json!({}),
-        mitre_attack: json!({}),
+        behaviour_summary: ha_behaviour,
+        mitre_attack: ha_mitre,
         community_comments: vec![],
         relationships: json!({}),
         provider_raw_summary: raw,
@@ -1745,6 +2503,424 @@ where
         provider_raw_summary: first,
         enrichment_notes: vec![],
     })
+}
+
+fn is_benign_pivot_host(s: &str) -> bool {
+    let low = s.trim().to_lowercase();
+    if low.is_empty() || low.len() < 4 {
+        return true;
+    }
+    const SKIP: &[&str] = &[
+        "microsoft.com",
+        "windows.com",
+        "windowsupdate.com",
+        "msftncsi.com",
+        "w3.org",
+        "digicert.com",
+        "sectigo.com",
+        "verisign.com",
+        "globalsign.com",
+        "entrust.net",
+        "comodoca.com",
+        "localhost",
+        "127.",
+        "10.",
+        "192.168.",
+        "169.254.",
+        "0.0.0.0",
+        "1.0.0.0",
+        "6.0.0.0",
+        "8.8.8.8",
+        "1.1.1.1",
+    ];
+    SKIP.iter().any(|b| low.contains(b))
+}
+
+fn is_ipv4_literal(s: &str) -> bool {
+    let parts: Vec<&str> = s.trim().split('.').collect();
+    parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok())
+}
+
+fn extract_host_from_url(url: &str) -> Option<String> {
+    let after = url
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(url);
+    let host_port = after.split('/').next().unwrap_or("");
+    let host = host_port.split(':').next().unwrap_or("").trim();
+    if host.contains('.') && host.len() >= 4 {
+        Some(host.to_string())
+    } else {
+        None
+    }
+}
+
+/// Collect unique external IPs, domains, and URLs discovered across local triage and sandbox scanners.
+pub fn collect_discovered_iocs(
+    local: &crate::static_types::LocalStaticReport,
+    bundle: &MultiScanBundle,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut ips = BTreeSet::new();
+    let mut domains = BTreeSet::new();
+    let mut urls = BTreeSet::new();
+
+    for ip in &local.ioc_strings.external_ips {
+        if is_ipv4_literal(ip) && !is_benign_pivot_host(ip) {
+            ips.insert(ip.clone());
+        }
+    }
+    for u in &local.ioc_strings.external_urls {
+        if !is_benign_pivot_host(u) {
+            urls.insert(u.clone());
+            if let Some(h) = extract_host_from_url(u) {
+                if !is_benign_pivot_host(&h) {
+                    if is_ipv4_literal(&h) {
+                        ips.insert(h);
+                    } else {
+                        domains.insert(h);
+                    }
+                }
+            }
+        }
+    }
+
+    for sr in &bundle.results {
+        let Some(ref intel) = sr.intel else { continue };
+        // From relationships
+        if let Some(arr) = intel.relationships.get("contacted_ips").or_else(|| intel.relationships.get("extracted_ips")).and_then(|v| v.as_array()) {
+            for item in arr {
+                let ip = item.as_str().or_else(|| item.get("id").and_then(|v| v.as_str())).unwrap_or("");
+                if is_ipv4_literal(ip) && !is_benign_pivot_host(ip) {
+                    ips.insert(ip.to_string());
+                }
+            }
+        }
+        if let Some(arr) = intel.relationships.get("contacted_domains").or_else(|| intel.relationships.get("extracted_domains")).and_then(|v| v.as_array()) {
+            for item in arr {
+                let d = item.as_str().or_else(|| item.get("id").and_then(|v| v.as_str())).unwrap_or("");
+                if !d.is_empty() && d.contains('.') && !is_benign_pivot_host(d) {
+                    domains.insert(d.to_string());
+                }
+            }
+        }
+        if let Some(arr) = intel.relationships.get("extracted_urls").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(u) = item.as_str() {
+                    if !is_benign_pivot_host(u) {
+                        urls.insert(u.to_string());
+                    }
+                }
+            }
+        }
+        // From behaviour_summary
+        if let Some(arr) = intel.behaviour_summary.get("ip_traffic").and_then(|v| v.as_array()) {
+            for item in arr {
+                let ip = item
+                    .as_str()
+                    .or_else(|| item.get("destination_ip").and_then(|v| v.as_str()))
+                    .unwrap_or("");
+                if is_ipv4_literal(ip) && !is_benign_pivot_host(ip) {
+                    ips.insert(ip.to_string());
+                }
+            }
+        }
+        if let Some(arr) = intel.behaviour_summary.get("dns_lookups").and_then(|v| v.as_array()) {
+            for item in arr {
+                let d = item
+                    .as_str()
+                    .or_else(|| item.get("hostname").and_then(|v| v.as_str()))
+                    .unwrap_or("");
+                if !d.is_empty() && d.contains('.') && !is_benign_pivot_host(d) {
+                    domains.insert(d.to_string());
+                }
+            }
+        }
+        if let Some(arr) = intel.behaviour_summary.get("memory_pattern_urls").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(u) = item.as_str() {
+                    if !is_benign_pivot_host(u) {
+                        urls.insert(u.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    (
+        ips.into_iter().take(4).collect(),
+        domains.into_iter().take(4).collect(),
+        urls.into_iter().take(3).collect(),
+    )
+}
+
+/// Pivot discovered contacted IPs, domains, and URLs against ThreatFox, Abuse.ch URLhaus, and AlienVault OTX
+/// so newly packed/unseen malware can still be caught via its C2 infrastructure!
+/// Returns the providers whose results were updated with pivot telemetry.
+pub async fn pivot_iocs_for_bundle<F>(
+    cfg: &AppConfig,
+    local: &crate::static_types::LocalStaticReport,
+    bundle: &mut MultiScanBundle,
+    mut status_cb: F,
+) -> Vec<ScannerProvider>
+where
+    F: FnMut(&str),
+{
+    let (ips, domains, urls) = collect_discovered_iocs(local, bundle);
+    let total_iocs = ips.len() + domains.len() + urls.len();
+    if total_iocs == 0 {
+        return vec![];
+    }
+
+    let has_tf = bundle
+        .results
+        .iter()
+        .any(|r| r.provider == ScannerProvider::Threatfox && !r.was_skipped() && r.intel.is_some());
+    let has_otx = bundle
+        .results
+        .iter()
+        .any(|r| r.provider == ScannerProvider::Otx && !r.was_skipped() && r.intel.is_some())
+        && !cfg.scanners.otx.api_key.trim().is_empty();
+
+    if !has_tf && !has_otx {
+        return vec![];
+    }
+
+    let Ok(client) = Client::builder()
+        .timeout(Duration::from_secs(12))
+        .user_agent(concat!("CrackOrTrap/", env!("CARGO_PKG_VERSION")))
+        .build()
+    else {
+        return vec![];
+    };
+
+    let mut updated = Vec::new();
+    let targets: Vec<String> = ips.iter().chain(domains.iter()).cloned().take(6).collect();
+    status_cb(&format!(
+        "Pivoting {} discovered IP/domain/URL IOCs across ThreatFox, URLhaus & OTX...",
+        targets.len() + urls.len()
+    ));
+
+    // 1. ThreatFox (search_ioc) + Abuse.ch URLhaus pivot
+    if has_tf {
+        let tf_base = cfg.scanners.threatfox.effective_url(ScannerProvider::Threatfox);
+        let abuse_key = if !cfg.scanners.threatfox.api_key.trim().is_empty() {
+            cfg.scanners.threatfox.api_key.trim().to_string()
+        } else {
+            cfg.scanners.malwarebazaar.api_key.trim().to_string()
+        };
+
+        let mut pivot_hits: Vec<Value> = Vec::new();
+        for term in &targets {
+            let mut req = client
+                .post(&tf_base)
+                .json(&json!({"query": "search_ioc", "search_term": term}));
+            if !abuse_key.is_empty() {
+                req = req.header("Auth-Key", &abuse_key);
+            }
+            if let Ok(resp) = req.send().await {
+                if resp.status().is_success() {
+                    if let Ok(j) = resp.json::<Value>().await {
+                        if j.get("query_status").and_then(|v| v.as_str()) == Some("ok") {
+                            if let Some(arr) = j.get("data").and_then(|v| v.as_array()) {
+                                for item in arr.iter().take(4) {
+                                    let fam = item
+                                        .get("malware_printable")
+                                        .or_else(|| item.get("malware"))
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("ThreatFox IOC");
+                                    let ttype = item.get("threat_type_desc").and_then(|v| v.as_str()).unwrap_or("");
+                                    pivot_hits.push(json!({
+                                        "source": "ThreatFox",
+                                        "ioc": term,
+                                        "malware": fam,
+                                        "threat_type": ttype,
+                                        "confidence": item.get("confidence_level"),
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Abuse.ch URLhaus host lookup (same Auth-Key!)
+            let mut ureq = client
+                .post("https://urlhaus-api.abuse.ch/v1/host/")
+                .form(&[("host", term.as_str())]);
+            if !abuse_key.is_empty() {
+                ureq = ureq.header("Auth-Key", &abuse_key);
+            }
+            if let Ok(resp) = ureq.send().await {
+                if resp.status().is_success() {
+                    if let Ok(j) = resp.json::<Value>().await {
+                        if j.get("query_status").and_then(|v| v.as_str()) == Some("ok") {
+                            let url_cnt = j.get("url_count").and_then(|v| v.as_u64()).unwrap_or(1);
+                            pivot_hits.push(json!({
+                                "source": "Abuse.ch URLhaus",
+                                "ioc": term,
+                                "malware": format!("URLhaus Malicious Host ({url_cnt} URLs)"),
+                                "threat_type": "malware_distribution",
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+        for u in &urls {
+            let mut ureq = client
+                .post("https://urlhaus-api.abuse.ch/v1/url/")
+                .form(&[("url", u.as_str())]);
+            if !abuse_key.is_empty() {
+                ureq = ureq.header("Auth-Key", &abuse_key);
+            }
+            if let Ok(resp) = ureq.send().await {
+                if resp.status().is_success() {
+                    if let Ok(j) = resp.json::<Value>().await {
+                        if j.get("query_status").and_then(|v| v.as_str()) == Some("ok") {
+                            let threat = j.get("threat").and_then(|v| v.as_str()).unwrap_or("malware_download");
+                            pivot_hits.push(json!({
+                                "source": "Abuse.ch URLhaus",
+                                "ioc": u,
+                                "malware": format!("URLhaus Malicious URL ({threat})"),
+                                "threat_type": threat,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(tf_run) = bundle.results.iter_mut().find(|r| r.provider == ScannerProvider::Threatfox) {
+            if let Some(ref mut intel) = tf_run.intel {
+                intel.enrichment_notes.push(format!(
+                    "IOC Pivot checked {} contacted IP/domain/URL(s) across ThreatFox & URLhaus ({} hit(s)).",
+                    targets.len() + urls.len(),
+                    pivot_hits.len()
+                ));
+                if !pivot_hits.is_empty() {
+                    intel.found_in_db = true;
+                    let mut extra_vt = Map::new();
+                    for (i, hit) in pivot_hits.iter().enumerate() {
+                        let src = hit.get("source").and_then(|v| v.as_str()).unwrap_or("ThreatFox");
+                        let ioc = hit.get("ioc").and_then(|v| v.as_str()).unwrap_or("");
+                        let mal = hit.get("malware").and_then(|v| v.as_str()).unwrap_or("Malicious IOC");
+                        extra_vt.insert(
+                            format!("{src} Pivot #{}", i + 1),
+                            json!({"category": "malicious", "result": format!("{mal} [{ioc}]")}),
+                        );
+                    }
+                    let extra_cat = categorize_vt_results(&extra_vt);
+                    for (k, v) in extra_cat.buckets {
+                        intel.categorized_detections.buckets.entry(k.clone()).or_default().extend(v);
+                        let new_len = intel.categorized_detections.buckets.get(&k).map(|x| x.len()).unwrap_or(0);
+                        intel.categorized_detections.counts_by_bucket.insert(k, new_len);
+                    }
+                    intel.stats.malicious += pivot_hits.len() as u64;
+                    intel.stats.undetected = 0;
+                    if intel.popular_threat_label.is_none() {
+                        intel.popular_threat_label = pivot_hits[0]
+                            .get("malware")
+                            .and_then(|v| v.as_str())
+                            .map(|m| format!("C2 Pivot: {m}"));
+                    }
+                    if !intel.relationships.is_object() {
+                        intel.relationships = json!({});
+                    }
+                    if let Some(rel) = intel.relationships.as_object_mut() {
+                        rel.insert("pivoted_ioc_hits".into(), Value::Array(pivot_hits));
+                    }
+                    updated.push(ScannerProvider::Threatfox);
+                }
+            }
+        }
+    }
+
+    // 2. AlienVault OTX IPv4 & Domain pivot
+    if has_otx {
+        let otx_base = cfg.scanners.otx.effective_url(ScannerProvider::Otx);
+        let otx_key = cfg.scanners.otx.api_key.trim();
+        let mut otx_hits: Vec<Value> = Vec::new();
+        let mut otx_comments: Vec<Value> = Vec::new();
+
+        for term in &targets {
+            let kind = if is_ipv4_literal(term) { "IPv4" } else { "domain" };
+            let url = format!("{otx_base}/indicators/{kind}/{term}/general");
+            if let Ok(resp) = client
+                .get(&url)
+                .header("X-OTX-API-KEY", otx_key)
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(j) = resp.json::<Value>().await {
+                        let pcnt = j.pointer("/pulse_info/count").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if pcnt > 0 {
+                            let top_pulse = j
+                                .pointer("/pulse_info/pulses/0/name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("OTX Threat Pulse");
+                            otx_hits.push(json!({
+                                "indicator": term,
+                                "type": kind,
+                                "pulse_count": pcnt,
+                                "top_pulse": top_pulse,
+                            }));
+                            otx_comments.push(json!({
+                                "date": j.pointer("/pulse_info/pulses/0/created").and_then(|v| v.as_str()).unwrap_or(""),
+                                "text": format!("OTX {kind} Pivot ({term}): {pcnt} pulse(s) — {top_pulse}"),
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(otx_run) = bundle.results.iter_mut().find(|r| r.provider == ScannerProvider::Otx) {
+            if let Some(ref mut intel) = otx_run.intel {
+                intel.enrichment_notes.push(format!(
+                    "IOC Pivot checked {} contacted IP/domain(s) on AlienVault OTX ({} with pulses).",
+                    targets.len(),
+                    otx_hits.len()
+                ));
+                if !otx_hits.is_empty() {
+                    intel.found_in_db = true;
+                    let mut extra_vt = Map::new();
+                    for (i, hit) in otx_hits.iter().enumerate() {
+                        let ind = hit.get("indicator").and_then(|v| v.as_str()).unwrap_or("");
+                        let pcnt = hit.get("pulse_count").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let tp = hit.get("top_pulse").and_then(|v| v.as_str()).unwrap_or("");
+                        extra_vt.insert(
+                            format!("OTX Pivot #{}", i + 1),
+                            json!({"category": "suspicious", "result": format!("{ind}: {pcnt} pulse(s) — {tp}")}),
+                        );
+                    }
+                    let extra_cat = categorize_vt_results(&extra_vt);
+                    for (k, v) in extra_cat.buckets {
+                        intel.categorized_detections.buckets.entry(k.clone()).or_default().extend(v);
+                        let new_len = intel.categorized_detections.buckets.get(&k).map(|x| x.len()).unwrap_or(0);
+                        intel.categorized_detections.counts_by_bucket.insert(k, new_len);
+                    }
+                    intel.stats.suspicious += otx_hits.len() as u64;
+                    intel.community_comments.extend(otx_comments);
+                    if intel.popular_threat_label.is_none() {
+                        intel.popular_threat_label = Some(format!(
+                            "IP/Domain Pivot: {} indicator(s) in OTX pulses",
+                            otx_hits.len()
+                        ));
+                    }
+                    if !intel.relationships.is_object() {
+                        intel.relationships = json!({});
+                    }
+                    if let Some(rel) = intel.relationships.as_object_mut() {
+                        rel.insert("pivoted_ioc_hits".into(), Value::Array(otx_hits));
+                    }
+                    updated.push(ScannerProvider::Otx);
+                }
+            }
+        }
+    }
+
+    updated
 }
 
 /// Hatching Tria.ge Sandbox (hash search + automatic file submission up to 100 MB).
@@ -1958,6 +3134,368 @@ where
     })
 }
 
+async fn fetch_filescan_report(
+    client: &Client,
+    base: &str,
+    api_key: &str,
+    fid: &str,
+) -> Option<Value> {
+    let rich_url = format!(
+        "{base}/scan/{fid}/report?filter=general&filter=finalVerdict&filter=allSignalGroups&filter=allTags&filter=resources&filter=yara&filter=iocs&filter=extracted&filter=osintLookup&sorting=allSignalGroups(averageSignalStrength:desc)"
+    );
+    if let Ok(rr) = client
+        .get(&rich_url)
+        .header("X-Api-Key", api_key)
+        .header("accept", "application/json")
+        .send()
+        .await
+    {
+        if rr.status().is_success() {
+            if let Ok(val) = rr.json::<Value>().await {
+                // Check if YARA / resources / IOCs came back; if not, try unfiltered full report once
+                let first = val.get("reports").and_then(|v| {
+                    v.as_object()
+                        .and_then(|m| m.values().next())
+                        .or_else(|| v.as_array().and_then(|a| a.first()))
+                });
+                let has_extra = first.is_some_and(|r| {
+                    r.get("yara").is_some()
+                        || r.get("yaraMatches").is_some()
+                        || r.get("allYaraMatches").is_some()
+                        || r.get("resources").is_some()
+                        || r.get("extractedFiles").is_some()
+                        || r.get("iocs").is_some()
+                }) || val.get("reports").and_then(|v| v.as_object()).is_some_and(|m| m.len() > 1);
+                if has_extra {
+                    return Some(val);
+                }
+                // Try unfiltered full report so YARA matches, extracted files, and IOCs are included
+                if let Ok(full_r) = client
+                    .get(format!("{base}/scan/{fid}/report"))
+                    .header("X-Api-Key", api_key)
+                    .header("accept", "application/json")
+                    .send()
+                    .await
+                {
+                    if full_r.status().is_success() {
+                        if let Ok(full_v) = full_r.json::<Value>().await {
+                            return Some(full_v);
+                        }
+                    }
+                }
+                return Some(val);
+            }
+        }
+    }
+    // Fallback to unfiltered report endpoint directly
+    if let Ok(full_r) = client
+        .get(format!("{base}/scan/{fid}/report"))
+        .header("X-Api-Key", api_key)
+        .header("accept", "application/json")
+        .send()
+        .await
+    {
+        if full_r.status().is_success() {
+            if let Ok(full_v) = full_r.json::<Value>().await {
+                return Some(full_v);
+            }
+        }
+    }
+    None
+}
+
+fn pick_latest_filescan_flow_id(reputation_json: &Value) -> Option<String> {
+    let arr = reputation_json.get("filescan_reports").and_then(|v| v.as_array())?;
+    arr.iter()
+        .filter_map(|r| {
+            let fid = r.get("flow_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty())?;
+            let date = r
+                .get("created_date")
+                .or_else(|| r.get("report_date"))
+                .or_else(|| r.get("date"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            Some((date.to_string(), fid.to_string()))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, fid)| fid)
+}
+
+fn parse_filescan_enrichment(
+    raw: &Value,
+    root_sha256: &str,
+) -> (Vec<Value>, Vec<Value>, Value, Value) {
+    let mut yara_hits: Vec<Value> = Vec::new();
+    let mut yara_seen: BTreeSet<String> = BTreeSet::new();
+    let mut extracted_files: Vec<Value> = Vec::new();
+    let mut extracted_seen: BTreeSet<String> = BTreeSet::new();
+    let mut urls: BTreeSet<String> = BTreeSet::new();
+    let mut domains: BTreeSet<String> = BTreeSet::new();
+    let mut ips: BTreeSet<String> = BTreeSet::new();
+    let mut reg_keys: BTreeSet<String> = BTreeSet::new();
+
+    let mut report_nodes: Vec<&Value> = Vec::new();
+    if let Some(rmap) = raw.get("reports").and_then(|v| v.as_object()) {
+        for v in rmap.values() {
+            report_nodes.push(v);
+        }
+    } else if let Some(rarr) = raw.get("reports").and_then(|v| v.as_array()) {
+        for v in rarr {
+            report_nodes.push(v);
+        }
+    }
+
+    let push_yara = |name: &str, desc: &str, yara_seen: &mut BTreeSet<String>, yara_hits: &mut Vec<Value>| {
+        let nm = name.trim();
+        if !nm.is_empty() && yara_seen.insert(nm.to_lowercase()) && yara_hits.len() < 40 {
+            yara_hits.push(json!({
+                "rule_name": nm,
+                "description": desc.trim(),
+            }));
+        }
+    };
+
+    for rpt in &report_nodes {
+        // 1. Sub-report extracted files (reports in the same flow with a different hash or non-root entry)
+        if let Some(file_obj) = rpt.get("file").and_then(|v| v.as_object()) {
+            let fhash = file_obj.get("hash").and_then(|v| v.as_str()).unwrap_or("");
+            if !fhash.is_empty() && !fhash.eq_ignore_ascii_case(root_sha256) && extracted_seen.insert(fhash.to_lowercase()) {
+                let fname = file_obj.get("name").and_then(|v| v.as_str()).unwrap_or("extracted");
+                let fmime = file_obj.get("mimeType").or_else(|| file_obj.get("type")).and_then(|v| v.as_str()).unwrap_or("");
+                let fsize = file_obj.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                let fverdict = rpt.pointer("/finalVerdict/verdictLabel")
+                    .or_else(|| rpt.pointer("/finalVerdict/verdict"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                extracted_files.push(json!({
+                    "name": fname,
+                    "mime_type": fmime,
+                    "size": fsize,
+                    "sha256": fhash,
+                    "verdict": fverdict,
+                }));
+            }
+        }
+
+        // 2. Resources / extractedFiles arrays
+        for res_key in ["resources", "extractedFiles", "extracted_files"] {
+            if let Some(arr) = rpt.get(res_key).and_then(|v| v.as_array()) {
+                for item in arr.iter().take(40) {
+                    let fhash = item
+                        .get("hash")
+                        .or_else(|| item.get("sha256"))
+                        .or_else(|| item.pointer("/file/hash"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let fname = item
+                        .get("name")
+                        .or_else(|| item.get("fileName"))
+                        .or_else(|| item.pointer("/file/name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("resource");
+                    let fmime = item
+                        .get("mimeType")
+                        .or_else(|| item.get("fileType"))
+                        .or_else(|| item.get("type"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let fsize = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let fverdict = item
+                        .pointer("/finalVerdict/verdictLabel")
+                        .or_else(|| item.pointer("/finalVerdict/verdict"))
+                        .or_else(|| item.get("verdict"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let dedup_key = if !fhash.is_empty() {
+                        fhash.to_lowercase()
+                    } else {
+                        format!("{fname}:{fmime}:{fsize}")
+                    };
+                    if !fhash.eq_ignore_ascii_case(root_sha256) && extracted_seen.insert(dedup_key) && extracted_files.len() < 40 {
+                        extracted_files.push(json!({
+                            "name": fname,
+                            "mime_type": fmime,
+                            "size": fsize,
+                            "sha256": fhash,
+                            "verdict": fverdict,
+                        }));
+                    }
+                }
+            }
+        }
+
+        // 3. YARA matches (supports array or object shapes used by FileScan.io)
+        for ykey in ["yara", "yaraMatches", "allYaraMatches", "yara_matches", "matchedYaraRules"] {
+            if let Some(yv) = rpt.get(ykey) {
+                if let Some(arr) = yv.as_array() {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            push_yara(s, "", &mut yara_seen, &mut yara_hits);
+                        } else if let Some(obj) = item.as_object() {
+                            let rn = obj
+                                .get("ruleName")
+                                .or_else(|| obj.get("rule_name"))
+                                .or_else(|| obj.get("name"))
+                                .or_else(|| obj.get("rule"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let desc = obj
+                                .get("description")
+                                .or_else(|| item.pointer("/meta/description"))
+                                .or_else(|| obj.get("namespace"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let author = obj
+                                .get("author")
+                                .or_else(|| item.pointer("/meta/author"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let full_desc = match (desc.is_empty(), author.is_empty()) {
+                                (false, false) => format!("{desc} (by {author})"),
+                                (false, true) => desc.to_string(),
+                                (true, false) => format!("Author: {author}"),
+                                (true, true) => String::new(),
+                            };
+                            push_yara(rn, &full_desc, &mut yara_seen, &mut yara_hits);
+                        }
+                    }
+                } else if let Some(yobj) = yv.as_object() {
+                    for subkey in ["matches", "matchedRules", "rules", "yaraMatches"] {
+                        if let Some(arr) = yobj.get(subkey).and_then(|v| v.as_array()) {
+                            for item in arr {
+                                let rn = item
+                                    .get("ruleName")
+                                    .or_else(|| item.get("name"))
+                                    .or_else(|| item.get("rule"))
+                                    .and_then(|v| v.as_str())
+                                    .or_else(|| item.as_str())
+                                    .unwrap_or("");
+                                let desc = item
+                                    .get("description")
+                                    .or_else(|| item.pointer("/meta/description"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                push_yara(rn, desc, &mut yara_seen, &mut yara_hits);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(gen_rule) = rpt.get("autogeneratedYaraRule").or_else(|| rpt.get("generatedYaraRule")) {
+            if let Some(rn) = gen_rule.get("name").or_else(|| gen_rule.get("ruleName")).and_then(|v| v.as_str()) {
+                push_yara(rn, "Auto-generated FileScan.io YARA rule", &mut yara_seen, &mut yara_hits);
+            }
+        }
+
+        // 4. IOCs & OSINT (URLs, Domains, IPs, Registry paths)
+        for ioc_root in [
+            rpt.get("iocs"),
+            rpt.get("extractedIndicators"),
+            rpt.get("osintLookup"),
+            Some(*rpt),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for uk in ["urls", "extractedUrls", "extracted_urls"] {
+                if let Some(arr) = ioc_root.get(uk).and_then(|v| v.as_array()) {
+                    for item in arr.iter().take(30) {
+                        if let Some(s) = item.as_str().or_else(|| item.get("url").or_else(|| item.get("value")).and_then(|v| v.as_str())) {
+                            if !s.is_empty() {
+                                urls.insert(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            for dk in ["domains", "extractedDomains", "extracted_domains"] {
+                if let Some(arr) = ioc_root.get(dk).and_then(|v| v.as_array()) {
+                    for item in arr.iter().take(30) {
+                        if let Some(s) = item.as_str().or_else(|| item.get("domain").or_else(|| item.get("value")).and_then(|v| v.as_str())) {
+                            if !s.is_empty() {
+                                domains.insert(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            for ik in ["ips", "ipAddresses", "extractedIps", "extracted_ips"] {
+                if let Some(arr) = ioc_root.get(ik).and_then(|v| v.as_array()) {
+                    for item in arr.iter().take(30) {
+                        if let Some(s) = item.as_str().or_else(|| item.get("ip").or_else(|| item.get("address")).or_else(|| item.get("value")).and_then(|v| v.as_str())) {
+                            if !s.is_empty() {
+                                ips.insert(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            for rk in ["registryPathways", "registryKeys", "registry_keys"] {
+                if let Some(arr) = ioc_root.get(rk).and_then(|v| v.as_array()) {
+                    for item in arr.iter().take(30) {
+                        if let Some(s) = item.as_str().or_else(|| item.get("path").or_else(|| item.get("value")).and_then(|v| v.as_str())) {
+                            if !s.is_empty() {
+                                reg_keys.insert(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut beh = Map::new();
+    if !extracted_files.is_empty() {
+        let dropped_labels: Vec<Value> = extracted_files
+            .iter()
+            .take(30)
+            .map(|f| {
+                let nm = f.get("name").and_then(|v| v.as_str()).unwrap_or("file");
+                let mime = f.get("mime_type").and_then(|v| v.as_str()).unwrap_or("");
+                let v = f.get("verdict").and_then(|v| v.as_str()).unwrap_or("");
+                let sha = f.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
+                let short_sha: String = sha.chars().take(16).collect();
+                Value::String(format!(
+                    "{nm}{}{}{}",
+                    if mime.is_empty() { String::new() } else { format!(" ({mime})") },
+                    if v.is_empty() { String::new() } else { format!(" [{v}]") },
+                    if short_sha.is_empty() { String::new() } else { format!(" — {short_sha}...") }
+                ))
+            })
+            .collect();
+        beh.insert("files_dropped".into(), Value::Array(dropped_labels));
+    }
+    if !domains.is_empty() {
+        beh.insert("dns_lookups".into(), Value::Array(domains.iter().cloned().map(Value::String).collect()));
+    }
+    if !ips.is_empty() {
+        beh.insert("ip_traffic".into(), Value::Array(ips.iter().cloned().map(Value::String).collect()));
+    }
+    if !urls.is_empty() {
+        beh.insert("memory_pattern_urls".into(), Value::Array(urls.iter().cloned().map(Value::String).collect()));
+    }
+    if !reg_keys.is_empty() {
+        beh.insert("registry_keys_set".into(), Value::Array(reg_keys.iter().cloned().map(Value::String).collect()));
+    }
+
+    let mut rel = Map::new();
+    if !urls.is_empty() {
+        rel.insert("extracted_urls".into(), Value::Array(urls.into_iter().map(Value::String).collect()));
+    }
+    if !domains.is_empty() {
+        rel.insert("extracted_domains".into(), Value::Array(domains.into_iter().map(Value::String).collect()));
+    }
+    if !ips.is_empty() {
+        rel.insert("extracted_ips".into(), Value::Array(ips.into_iter().map(Value::String).collect()));
+    }
+    if !extracted_files.is_empty() {
+        rel.insert("extracted_files".into(), Value::Array(extracted_files.clone()));
+    }
+
+    (yara_hits, extracted_files, Value::Object(beh), Value::Object(rel))
+}
+
 /// FileScan.io (OPSWAT Adaptive Sandbox) hash reputation + optional file upload.
 async fn scan_filescan<F>(
     client: &Client,
@@ -1995,31 +3533,14 @@ where
     if rep_resp.status().is_success() {
         let rj: Value = rep_resp.json().await?;
         let overall = rj.get("overall_verdict").and_then(|v| v.as_str()).unwrap_or("unknown");
-        if let Some(fid) = rj
-            .pointer("/filescan_reports/0/flow_id")
-            .and_then(|v| v.as_str())
-        {
-            flow_id = Some(fid.to_string());
-        }
+        flow_id = pick_latest_filescan_flow_id(&rj);
         if overall != "unknown" && !overall.is_empty() {
             found = true;
             raw = rj;
-            // Enrich with full report (verdictLabel, allSignalGroups, allTags, YARA, MITRE) if we have a flow_id
+            // Enrich with full report (verdictLabel, allSignalGroups, allTags, YARA, extracted files, IOCs)
             if let Some(ref fid) = flow_id {
-                if let Ok(rr) = client
-                    .get(format!(
-                        "{base}/scan/{fid}/report?filter=general&filter=finalVerdict&filter=allSignalGroups&filter=allTags&filter=yara"
-                    ))
-                    .header("X-Api-Key", api_key)
-                    .header("accept", "application/json")
-                    .send()
-                    .await
-                {
-                    if rr.status().is_success() {
-                        if let Ok(full_rpt) = rr.json::<Value>().await {
-                            raw = full_rpt;
-                        }
-                    }
+                if let Some(full_rpt) = fetch_filescan_report(client, &base, api_key, fid).await {
+                    raw = full_rpt;
                 }
             }
         }
@@ -2062,25 +3583,13 @@ where
                         "Polling FileScan.io adaptive scan ({}s elapsed)...",
                         start.elapsed().as_secs()
                     ));
-                    if let Ok(pr) = client
-                        .get(format!(
-                            "{base}/scan/{fid}/report?filter=general&filter=finalVerdict&filter=allSignalGroups&filter=allTags&filter=yara"
-                        ))
-                        .header("X-Api-Key", api_key)
-                        .header("accept", "application/json")
-                        .send()
-                        .await
-                    {
-                        if pr.status().is_success() {
-                            if let Ok(pj) = pr.json::<Value>().await {
-                                let all_fin = pj.get("allFinished").and_then(|v| v.as_bool()).unwrap_or(false)
-                                    || pj.get("state").and_then(|v| v.as_str()) == Some("finished");
-                                if all_fin {
-                                    raw = pj;
-                                    found = true;
-                                    break;
-                                }
-                            }
+                    if let Some(pj) = fetch_filescan_report(client, &base, api_key, fid).await {
+                        let all_fin = pj.get("allFinished").and_then(|v| v.as_bool()).unwrap_or(false)
+                            || pj.get("state").and_then(|v| v.as_str()) == Some("finished");
+                        if all_fin {
+                            raw = pj;
+                            found = true;
+                            break;
                         }
                     }
                 }
@@ -2233,6 +3742,33 @@ where
         }
     }
 
+    // Sort threat indicators by severity (MALICIOUS -> LIKELY_MALICIOUS/high_risk -> SUSPICIOUS/low_risk -> UNKNOWN -> NO_THREAT)
+    threat_indicators.sort_by(|a, b| {
+        let rank = |ind: &Value| -> u8 {
+            let v = ind.get("verdict").and_then(|x| x.as_str()).unwrap_or("").to_uppercase();
+            let vl = ind.get("verdict_label").and_then(|x| x.as_str()).unwrap_or("").to_lowercase();
+            if v == "MALICIOUS" || vl == "confirmed_threat" {
+                0
+            } else if v == "LIKELY_MALICIOUS" || vl == "high_risk" {
+                1
+            } else if v == "SUSPICIOUS" || vl == "low_risk" || vl == "medium_risk" {
+                2
+            } else if v == "UNKNOWN" || vl == "undetermined" {
+                3
+            } else {
+                4
+            }
+        };
+        rank(a).cmp(&rank(b)).then_with(|| {
+            let ta = a.get("threat_level").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let tb = b.get("threat_level").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            tb.partial_cmp(&ta).unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+
+    let (fs_yara, fs_extracted, fs_behaviour, fs_relationships) =
+        parse_filescan_enrichment(&raw, sha256);
+
     let mut mitre_out = Map::new();
     for (tac, techs) in mitre_map {
         mitre_out.insert(tac, Value::Array(techs.into_values().collect()));
@@ -2263,6 +3799,7 @@ where
         "state": raw.get("state"),
         "final_verdict": first_report.and_then(|r| r.get("finalVerdict")),
         "threat_indicators": threat_indicators,
+        "extracted_files": fs_extracted,
         "raw": raw,
     });
 
@@ -2307,13 +3844,13 @@ where
             .and_then(|r| r.get("finalVerdict"))
             .cloned()
             .unwrap_or_else(|| json!({})),
-        crowdsourced_yara: vec![],
+        crowdsourced_yara: fs_yara,
         crowdsourced_ids: vec![],
         sigma_results: vec![],
-        behaviour_summary: json!({}),
+        behaviour_summary: fs_behaviour,
         mitre_attack: Value::Object(mitre_out),
         community_comments: vec![],
-        relationships: json!({}),
+        relationships: fs_relationships,
         provider_raw_summary: structured_summary,
         enrichment_notes: notes,
     })
@@ -2392,7 +3929,7 @@ where
         None => return Err(anyhow!("{}", last_err.unwrap_or_else(|| "AlienVault OTX request failed.".into()))),
     };
 
-    let raw: Value = resp.json().await?;
+    let mut raw: Value = resp.json().await?;
     let pulse_count = raw
         .pointer("/pulse_info/count")
         .and_then(|v| v.as_u64())
@@ -2407,6 +3944,11 @@ where
     let mut pulse_comments = Vec::new();
     let mut vt_like = Map::new();
     let mut families = Vec::new();
+    let mut otx_yara: Vec<Value> = Vec::new();
+    let mut otx_beh = Map::new();
+    let mut notes = Vec::new();
+    let mut analysis_hits = 0u64;
+    let mut has_analysis = false;
 
     for p in pulses.iter().take(12) {
         let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("OTX Pulse");
@@ -2445,24 +3987,127 @@ where
         vt_like.insert("AlienVault OTX".into(), json!({"category": "malicious", "result": lbl}));
     }
 
+    // Also query OTX /indicators/file/{sha256}/analysis for cached static/AV/YARA/Cuckoo sandbox plugins!
+    status_cb("Checking AlienVault OTX cached file analysis...");
+    if let Ok(an_resp) = client
+        .get(format!("{base}/indicators/file/{sha256}/analysis"))
+        .header("X-OTX-API-KEY", api_key)
+        .timeout(Duration::from_secs(18))
+        .send()
+        .await
+    {
+        if an_resp.status().is_success() {
+            if let Ok(an_json) = an_resp.json::<Value>().await {
+                if let Some(plugins) = an_json.pointer("/analysis/plugins").and_then(|v| v.as_object()) {
+                    if !plugins.is_empty() {
+                        has_analysis = true;
+                        notes.push(format!("OTX /analysis plugins available ({} plugins)", plugins.len()));
+                        for (pname, pval) in plugins {
+                            let res = pval.get("results").unwrap_or(&Value::Null);
+                            // AV plugin alerts (avast, avg, clamav, msdefender, etc.)
+                            if let Some(alerts) = res.get("alerts").and_then(|v| v.as_array()) {
+                                for a in alerts.iter().take(10) {
+                                    if let Some(s) = a.as_str().filter(|s| !s.is_empty()) {
+                                        analysis_hits += 1;
+                                        vt_like.insert(
+                                            format!("OTX:{pname}"),
+                                            json!({"category": "malicious", "result": s}),
+                                        );
+                                    }
+                                }
+                            } else if let Some(det) = res.get("detection").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                                analysis_hits += 1;
+                                vt_like.insert(
+                                    format!("OTX:{pname}"),
+                                    json!({"category": "malicious", "result": det}),
+                                );
+                            }
+                            // YARA plugin matches
+                            if pname.to_lowercase().contains("yara") {
+                                if let Some(arr) = res.get("detection").and_then(|v| v.as_array()) {
+                                    for item in arr.iter().take(20) {
+                                        let rn = item
+                                            .get("rule_name")
+                                            .or_else(|| item.get("name"))
+                                            .and_then(|v| v.as_str())
+                                            .or_else(|| item.as_str())
+                                            .unwrap_or("");
+                                        if !rn.is_empty() {
+                                            otx_yara.push(json!({"rule_name": rn, "description": "AlienVault OTX YARA match"}));
+                                        }
+                                    }
+                                }
+                            }
+                            // Cuckoo sandbox network/signatures
+                            if pname.eq_ignore_ascii_case("cuckoo") {
+                                if let Some(sigs) = res.get("signatures").and_then(|v| v.as_array()) {
+                                    let sig_names: Vec<Value> = sigs
+                                        .iter()
+                                        .take(25)
+                                        .filter_map(|s| s.get("name").or_else(|| s.get("description")).and_then(|v| v.as_str()))
+                                        .map(|s| Value::String(s.to_string()))
+                                        .collect();
+                                    if !sig_names.is_empty() {
+                                        otx_beh.insert("calls_highlighted".into(), Value::Array(sig_names));
+                                    }
+                                }
+                                if let Some(doms) = res.pointer("/network/domains").and_then(|v| v.as_array()) {
+                                    let dlist: Vec<Value> = doms
+                                        .iter()
+                                        .take(25)
+                                        .filter_map(|d| d.get("domain").and_then(|v| v.as_str()).or_else(|| d.as_str()))
+                                        .map(|s| Value::String(s.to_string()))
+                                        .collect();
+                                    if !dlist.is_empty() {
+                                        otx_beh.insert("dns_lookups".into(), Value::Array(dlist));
+                                    }
+                                }
+                                if let Some(hosts) = res.pointer("/network/hosts").and_then(|v| v.as_array()) {
+                                    let hlist: Vec<Value> = hosts
+                                        .iter()
+                                        .take(25)
+                                        .filter_map(|h| h.get("ip").and_then(|v| v.as_str()).or_else(|| h.as_str()))
+                                        .map(|s| Value::String(s.to_string()))
+                                        .collect();
+                                    if !hlist.is_empty() {
+                                        otx_beh.insert("ip_traffic".into(), Value::Array(hlist));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(obj) = raw.as_object_mut() {
+                            obj.insert("otx_analysis".into(), an_json);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let total_mal = (if pulse_count > 0 { 1 } else { 0 }) + analysis_hits;
+
     Ok(ScanIntelligence {
         provider: "AlienVault OTX Threat Intel".into(),
         sha256: sha256.to_string(),
         web_url: format!("https://otx.alienvault.com/indicator/file/{sha256}"),
-        found_in_db: pulse_count > 0,
+        found_in_db: pulse_count > 0 || has_analysis,
         uploaded_fresh: false,
         rescanned: false,
         skipped_upload_reason: None,
         stats: ScanStats {
-            malicious: if pulse_count > 0 { 1 } else { 0 },
+            malicious: total_mal,
             suspicious: 0,
-            undetected: if pulse_count == 0 { 1 } else { 0 },
+            undetected: if total_mal == 0 { 1 } else { 0 },
             harmless: 0,
         },
         popular_threat_label: if !families.is_empty() {
             Some(families.join(", "))
         } else if pulse_count > 0 {
             Some(format!("{pulse_count} Threat Pulses"))
+        } else if analysis_hits > 0 {
+            Some(format!("{analysis_hits} OTX Analysis Detections"))
+        } else if has_analysis {
+            Some("Cached OTX Analysis Available".into())
         } else {
             None
         },
@@ -2475,15 +4120,15 @@ where
         names_seen: vec![],
         categorized_detections: categorize_vt_results(&vt_like),
         sandbox_verdicts: json!({}),
-        crowdsourced_yara: vec![],
+        crowdsourced_yara: otx_yara,
         crowdsourced_ids: vec![],
         sigma_results: vec![],
-        behaviour_summary: json!({}),
+        behaviour_summary: Value::Object(otx_beh),
         mitre_attack: json!({}),
         community_comments: pulse_comments,
         relationships: json!({}),
         provider_raw_summary: raw,
-        enrichment_notes: vec![],
+        enrichment_notes: notes,
     })
 }
 
@@ -3849,5 +5494,146 @@ mod tests {
         assert_eq!(classify_av_label("RiskWare.CoinMiner.XMRig"), "high_severity_malware");
         assert_eq!(classify_av_label("win/malicious_confidence_90% (W)"), "generic_heuristic_ai");
         assert_eq!(classify_av_label("Win32:Themida-packed [Cryp]"), "packer_obfuscator");
+    }
+
+    #[test]
+    fn hybrid_analysis_url_normalization_and_vm_summary_parsing() {
+        let mut prof = ScannerProfile::new(true, 10);
+        assert_eq!(
+            prof.effective_url(ScannerProvider::HybridAnalysis),
+            "https://hybrid-analysis.com/api/v2"
+        );
+        prof.base_url = "https://www.hybrid-analysis.com/api/v2/".into();
+        assert_eq!(
+            prof.effective_url(ScannerProvider::HybridAnalysis),
+            "https://hybrid-analysis.com/api/v2"
+        );
+
+        let sample_report = json!({
+            "domains": ["evil.example"],
+            "hosts": ["1.2.3.4"],
+            "processes": [{"name": "cmd.exe", "command_line": "cmd /c whoami"}],
+            "extracted_files": [{"name": "drop.dll", "threat_level_readable": "malicious"}],
+            "signatures": [{"name": "Injects into process", "category": "Injection", "threat_level": 2, "threat_level_human": "malicious"}],
+            "mitre_attcks": [{"tactic": "Privilege Escalation", "attck_id": "T1055", "technique": "Process Injection", "malicious_identifiers_count": 1, "suspicious_identifiers_count": 2}]
+        });
+        let mitre = summarize_ha_mitre(&sample_report);
+        assert!(mitre.get("Privilege Escalation").and_then(|v| v.as_array()).is_some_and(|a| a.len() == 1));
+        let beh = summarize_ha_behaviour(&sample_report);
+        assert_eq!(beh["dns_lookups"][0], "evil.example");
+        assert_eq!(beh["ip_traffic"][0], "1.2.3.4");
+        assert!(beh["processes_created"][0].as_str().unwrap().contains("cmd.exe"));
+        assert!(beh["files_dropped"][0].as_str().unwrap().contains("drop.dll"));
+        assert!(beh["calls_highlighted"][0].as_str().unwrap().contains("Injects into process"));
+
+        // Hybrid Analysis /overview/{sha256} returns `reports` as string IDs or objects
+        assert_eq!(
+            extract_ha_report_id(&json!({"reports": ["6b12e813789bae3b460ccb71"]})).as_deref(),
+            Some("6b12e813789bae3b460ccb71")
+        );
+        assert_eq!(
+            extract_ha_report_id(&json!({"reports": [{"id": "abc123", "state": "SUCCESS"}]})).as_deref(),
+            Some("abc123")
+        );
+
+        // VirusTotal sandbox merge: preserves official verdicts and adds all sandboxes from /behaviours & mitre_trees
+        let mut sb = json!({
+            "Zenbox": {"category": "harmless", "confidence": 99, "malware_classification": ["CLEAN"]}
+        });
+        merge_vt_sandboxes_from_behaviours(
+            &mut sb,
+            &json!([
+                {"attributes": {"sandbox_name": "Zenbox", "verdicts": []}},
+                {"attributes": {"sandbox_name": "CAPE Sandbox", "mitre_attack_techniques": [{}, {}], "processes_created": ["a.exe"]}},
+                {"attributes": {"sandbox_name": "VirusTotal Jujubox"}}
+            ]),
+        );
+        merge_vt_sandboxes_from_mitre(
+            &mut sb,
+            &json!({"CAPA": {"tactics": [{"techniques": [{}, {}, {}]}]}}),
+        );
+        let obj = sb.as_object().unwrap();
+        assert_eq!(obj.len(), 4);
+        assert_eq!(obj["Zenbox"]["category"], "harmless");
+        assert!(obj.contains_key("CAPE Sandbox"));
+        assert!(obj.contains_key("VirusTotal Jujubox"));
+        assert!(obj.contains_key("CAPA"));
+
+        // FileScan.io latest flow selection + YARA / extracted files / IOCs parsing
+        let rep = json!({
+            "filescan_reports": [
+                {"flow_id": "old_flow", "created_date": "2026-12-04T16:00:00Z"},
+                {"flow_id": "new_flow", "created_date": "2026-12-06T10:00:00Z"}
+            ]
+        });
+        assert_eq!(pick_latest_filescan_flow_id(&rep).as_deref(), Some("new_flow"));
+
+        let fs_raw = json!({
+            "reports": {
+                "root": {
+                    "file": {"name": "Programs.exe", "hash": "aaaa"},
+                    "yara": [{"ruleName": "anti_dbg", "author": "x0r"}],
+                    "resources": [{"name": "payload.zip", "mimeType": "application/zip", "size": 2208025, "hash": "bbbb", "verdict": "high_risk"}],
+                    "iocs": {"urls": ["http://example.test/a"], "domains": ["example.test"], "ips": ["150.171.109.106"], "registryPathways": ["Software\\Microsoft\\Windows\\CurrentVersion"]}
+                }
+            }
+        });
+        let (yara, extracted, beh, rel) = parse_filescan_enrichment(&fs_raw, "aaaa");
+        assert_eq!(yara.len(), 1);
+        assert_eq!(yara[0]["rule_name"], "anti_dbg");
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0]["name"], "payload.zip");
+        assert!(beh.get("files_dropped").is_some());
+        assert_eq!(rel["extracted_ips"][0], "150.171.109.106");
+    }
+
+    #[test]
+    fn collect_discovered_iocs_filters_benign_and_keeps_external_c2() {
+        let mut local = crate::static_types::LocalStaticReport {
+            file_name: "Programs.exe".into(),
+            file_path: "Programs.exe".into(),
+            extension: ".exe".into(),
+            size_bytes: 100,
+            size_human: "100 B".into(),
+            md5: "".into(),
+            sha1: "".into(),
+            sha256: "aaaa".into(),
+            magic_hex: "4d5a".into(),
+            detected_format: "PE".into(),
+            overall_entropy: 7.5,
+            authenticode: json!({}),
+            pe_analysis: None,
+            lnk_analysis: None,
+            archive_analysis: None,
+            yarax: crate::static_types::YaraScanReport {
+                engine: "yara-x".into(),
+                available: true,
+                rule_files: vec![],
+                loaded_rule_count: 0,
+                matches: vec![],
+                errors: vec![],
+            },
+            ioc_strings: crate::static_types::IocStrings {
+                scanned_partially: false,
+                external_urls: vec![
+                    "https://www.microsoft.com/pkiops/certs".into(),
+                    "http://evil-c2.example/gate.php".into(),
+                ],
+                external_ips: vec!["127.0.0.1".into(), "192.168.1.10".into(), "45.67.89.10".into()],
+                suspicious_string_hits: vec![],
+            },
+        };
+        let bundle = MultiScanBundle {
+            sha256: "aaaa".into(),
+            results: vec![],
+        };
+        let (ips, domains, urls) = collect_discovered_iocs(&local, &bundle);
+        assert_eq!(ips, vec!["45.67.89.10".to_string()]);
+        assert_eq!(domains, vec!["evil-c2.example".to_string()]);
+        assert_eq!(urls, vec!["http://evil-c2.example/gate.php".to_string()]);
+        local.ioc_strings.external_ips.clear();
+        local.ioc_strings.external_urls.clear();
+        let (ips2, domains2, urls2) = collect_discovered_iocs(&local, &bundle);
+        assert!(ips2.is_empty() && domains2.is_empty() && urls2.is_empty());
     }
 }
