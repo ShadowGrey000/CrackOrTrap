@@ -1,6 +1,6 @@
 [package]
 name = "crackortrap"
-version = "5.0.0"
+version = "5.1.0"
 edition = "2021"
 description = "CrackOrTrap - native Rust Windows analyzer that separates real malware (stealers, RATs, C2) from crack/patcher false positives using 12 cloud & offline engines, YARA-X and AI"
 

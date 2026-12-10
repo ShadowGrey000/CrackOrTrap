@@ -22,6 +22,7 @@ pub enum ScanOutcome {
     Complete,
     Limited,
     Skipped,
+    Cancelled,
     Failed,
 }
 

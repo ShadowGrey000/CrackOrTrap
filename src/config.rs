@@ -290,8 +290,8 @@ impl AiProvider {
     pub fn default_model(&self) -> &'static str {
         match self {
             Self::Gemini => "(auto fallback: gemini-3-flash-preview)",
-            Self::OpenaiCompatible => "gpt-4o-mini",
-            Self::Anthropic => "claude-3-5-sonnet-latest",
+            Self::OpenaiCompatible => "(auto fallback: provider models)",
+            Self::Anthropic => "(auto fallback: claude-sonnet-4)",
         }
     }
 
@@ -523,6 +523,168 @@ struct LegacyScannerSettings {
     rate_delay_secs: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiApiProfile {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub provider: AiProvider,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub model: String,
+    /// When enabled, all scans, retries, per-scanner summaries, and AI chats on this API
+    /// strictly use free ($0) models only and auto-fallback across free models.
+    #[serde(default)]
+    pub free_only: bool,
+    /// Cached free models loaded from this API (used for instant auto-fallback without extra network calls).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cached_free_models: Vec<String>,
+    /// Cached usable available chat models loaded from this API (used for auto-fallback).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cached_available_models: Vec<String>,
+}
+
+impl AiApiProfile {
+    pub fn new(
+        name: impl Into<String>,
+        provider: AiProvider,
+        api_key: impl Into<String>,
+        base_url: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            enabled: true,
+            provider,
+            api_key: api_key.into(),
+            base_url: base_url.into(),
+            model: model.into(),
+            free_only: false,
+            cached_free_models: Vec::new(),
+            cached_available_models: Vec::new(),
+        }
+    }
+
+    /// Context-aware placeholder/hint describing what happens when `model` is left blank (auto fallback).
+    pub fn default_fallback_hint(&self) -> &'static str {
+        let url = self.effective_url().to_lowercase();
+        if self.free_only {
+            match self.provider {
+                AiProvider::Gemini => "(auto fallback: free Gemini Flash/Lite)",
+                AiProvider::Anthropic => "(FREE ONLY: Claude has no free tier)",
+                AiProvider::OpenaiCompatible => {
+                    if self.is_local_endpoint() {
+                        "(auto fallback: free local models)"
+                    } else if url.contains("openrouter.ai") {
+                        "(auto fallback: free OpenRouter :free models)"
+                    } else if url.contains("groq.com") {
+                        "(auto fallback: free Groq models)"
+                    } else if url.contains("openai.com") || url.contains("deepseek.com") {
+                        "(FREE ONLY: paid-only API — will skip)"
+                    } else {
+                        "(auto fallback: free API models only)"
+                    }
+                }
+            }
+        } else {
+            match self.provider {
+                AiProvider::Gemini => "(auto fallback: gemini-3-flash-preview)",
+                AiProvider::Anthropic => "(auto fallback: claude-sonnet-4)",
+                AiProvider::OpenaiCompatible => {
+                    if self.is_local_endpoint() {
+                        "(auto fallback: local models)"
+                    } else if url.contains("openrouter.ai") {
+                        "(auto fallback: OpenRouter models)"
+                    } else if url.contains("groq.com") {
+                        "(auto fallback: llama-3.3-70b-versatile)"
+                    } else if url.contains("deepseek.com") {
+                        "(auto fallback: deepseek-chat)"
+                    } else if url.contains("openai.com") {
+                        "(auto fallback: gpt-4o-mini)"
+                    } else {
+                        "(auto fallback: provider models)"
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn effective_url(&self) -> String {
+        let u = self.base_url.trim().trim_end_matches('/');
+        if u.is_empty() {
+            return self.provider.default_base_url().to_string();
+        }
+        match self.provider {
+            AiProvider::Gemini => {
+                let s = u
+                    .strip_suffix("/v1beta")
+                    .or_else(|| u.strip_suffix("/v1"))
+                    .unwrap_or(u);
+                s.trim_end_matches('/').to_string()
+            }
+            AiProvider::OpenaiCompatible => {
+                let s = u
+                    .strip_suffix("/chat/completions")
+                    .or_else(|| u.strip_suffix("/models"))
+                    .unwrap_or(u);
+                s.trim_end_matches('/').to_string()
+            }
+            AiProvider::Anthropic => {
+                let s = u
+                    .strip_suffix("/messages")
+                    .or_else(|| u.strip_suffix("/models"))
+                    .unwrap_or(u);
+                s.trim_end_matches('/').to_string()
+            }
+        }
+    }
+
+    pub fn is_local_endpoint(&self) -> bool {
+        if self.provider != AiProvider::OpenaiCompatible {
+            return false;
+        }
+        let u = self.effective_url().to_lowercase();
+        u.contains("127.0.0.1") || u.contains("localhost") || u.contains("0.0.0.0") || u.contains("[::1]")
+    }
+
+    pub fn has_credentials_or_local(&self) -> bool {
+        !self.api_key.trim().is_empty() || self.is_local_endpoint()
+    }
+
+    pub fn display_label(&self, idx: usize) -> String {
+        let n = self.name.trim();
+        if !n.is_empty() {
+            return n.to_string();
+        }
+        match self.provider {
+            AiProvider::Gemini => format!("Gemini API #{}", idx + 1),
+            AiProvider::OpenaiCompatible => {
+                let url = self.effective_url().to_lowercase();
+                if url.contains("openrouter.ai") {
+                    format!("OpenRouter #{}", idx + 1)
+                } else if url.contains("groq.com") {
+                    format!("Groq #{}", idx + 1)
+                } else if url.contains("deepseek.com") {
+                    format!("DeepSeek #{}", idx + 1)
+                } else if url.contains("127.0.0.1:1234") {
+                    format!("LM Studio #{}", idx + 1)
+                } else if url.contains("11434") {
+                    format!("Ollama #{}", idx + 1)
+                } else if url.contains("openai.com") {
+                    format!("OpenAI #{}", idx + 1)
+                } else {
+                    format!("OpenAI-Compat #{}", idx + 1)
+                }
+            }
+            AiProvider::Anthropic => format!("Anthropic Claude #{}", idx + 1),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiSettings {
     pub provider: AiProvider,
@@ -533,6 +695,82 @@ pub struct AiSettings {
     pub model: String,
     #[serde(default = "default_ai_timeout")]
     pub timeout_secs: u64,
+    /// Ordered list of AI API profiles for automatic failover when a provider hits rate/quota/auth limits.
+    #[serde(default)]
+    pub profiles: Vec<AiApiProfile>,
+}
+
+impl AiSettings {
+    /// Ensure `profiles` has at least one entry, migrating legacy single-provider fields if needed.
+    pub fn ensure_profiles(&mut self) {
+        if self.profiles.is_empty() {
+            let mut first = AiApiProfile::new(
+                "",
+                self.provider.clone(),
+                self.api_key.clone(),
+                self.base_url.clone(),
+                self.model.clone(),
+            );
+            first.name = first.display_label(0);
+            self.profiles.push(first);
+        } else {
+            if self.profiles.len() == 1
+                && self.profiles[0].api_key.trim().is_empty()
+                && !self.api_key.trim().is_empty()
+            {
+                self.profiles[0].provider = self.provider.clone();
+                self.profiles[0].api_key = self.api_key.clone();
+                self.profiles[0].base_url = self.base_url.clone();
+                self.profiles[0].model = self.model.clone();
+            }
+            self.sync_legacy_from_profiles();
+        }
+    }
+
+    /// Mirror the first enabled profile (or profile #0) back into the legacy top-level fields.
+    pub fn sync_legacy_from_profiles(&mut self) {
+        let primary = self
+            .profiles
+            .iter()
+            .find(|p| p.enabled)
+            .or_else(|| self.profiles.first())
+            .cloned();
+        if let Some(p) = primary {
+            self.provider = p.provider;
+            self.api_key = p.api_key;
+            self.base_url = p.base_url;
+            self.model = p.model;
+        }
+    }
+
+    /// Enabled AI profiles in priority order (falls back to legacy fields if `profiles` is empty).
+    pub fn active_chain(&self) -> Vec<AiApiProfile> {
+        if self.profiles.is_empty() {
+            let mut p = AiApiProfile::new(
+                "",
+                self.provider.clone(),
+                self.api_key.clone(),
+                self.base_url.clone(),
+                self.model.clone(),
+            );
+            p.name = p.display_label(0);
+            return vec![p];
+        }
+        self.profiles.iter().filter(|p| p.enabled).cloned().collect()
+    }
+
+    /// Primary active profile (for display summaries).
+    pub fn primary_profile(&self) -> AiApiProfile {
+        self.active_chain().into_iter().next().unwrap_or_else(|| {
+            AiApiProfile::new(
+                "",
+                self.provider.clone(),
+                self.api_key.clone(),
+                self.base_url.clone(),
+                self.model.clone(),
+            )
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -737,6 +975,7 @@ impl Default for AppConfig {
                 base_url: String::new(),
                 model: String::new(),
                 timeout_secs: 60,
+                profiles: Vec::new(),
             },
             preferences: Preferences::default(),
             ui: UiSettings::default(),
@@ -745,13 +984,9 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    #[allow(dead_code)]
     pub fn effective_ai_url(&self) -> String {
-        let u = self.ai.base_url.trim();
-        if u.is_empty() {
-            self.ai.provider.default_base_url().to_string()
-        } else {
-            u.trim_end_matches('/').to_string()
-        }
+        self.ai.primary_profile().effective_url()
     }
 
     pub fn enabled_scanner_summary(&self) -> String {
@@ -1107,6 +1342,7 @@ pub fn import_encrypted_config(src_path: &Path, passphrase: &str) -> Result<AppC
     cfg.ui.window_width = cfg.ui.window_width.clamp(960.0, 7680.0);
     cfg.ui.window_height = cfg.ui.window_height.clamp(620.0, 4320.0);
     cfg.preferences.single_scan_custom_secs = cfg.preferences.single_scan_custom_secs.clamp(10, 86400);
+    cfg.ai.ensure_profiles();
     Ok(cfg)
 }
 
@@ -1219,12 +1455,18 @@ pub fn load_config(paths: &AppPaths) -> Result<AppConfig> {
             cfg.scanners.virustotal.api_key = k.trim().to_string();
         }
     }
+    cfg.ai.ensure_profiles();
     if let Ok(k) = env::var("AI_API_KEY")
         .or_else(|_| env::var("GOOGLE_API_KEY"))
         .or_else(|_| env::var("GEMINI_API_KEY"))
     {
         if !k.trim().is_empty() && cfg.ai.api_key.trim().is_empty() {
             cfg.ai.api_key = k.trim().to_string();
+            if let Some(first) = cfg.ai.profiles.first_mut() {
+                if first.api_key.trim().is_empty() {
+                    first.api_key = k.trim().to_string();
+                }
+            }
         }
     }
 
@@ -1340,6 +1582,15 @@ pub fn run_settings_menu(cfg: &mut AppConfig, config_path: &Path) -> Result<bool
             } else if !m.is_empty() {
                 cfg.ai.model = m;
                 modified = true;
+            }
+            if modified {
+                cfg.ai.ensure_profiles();
+                if let Some(first) = cfg.ai.profiles.first_mut() {
+                    first.provider = cfg.ai.provider.clone();
+                    first.api_key = cfg.ai.api_key.clone();
+                    first.base_url = cfg.ai.base_url.clone();
+                    first.model = cfg.ai.model.clone();
+                }
             }
         } else if ch == "0" || ch.is_empty() || ch.eq_ignore_ascii_case("q") {
             if modified {
@@ -1476,5 +1727,65 @@ mod tests {
         assert_eq!(decoded.ui.window_width, 1600.0);
         assert_eq!(decoded.ui.window_height, 980.0);
         assert!(decoded.ui.window_maximized);
+    }
+
+    #[test]
+    fn test_multi_ai_profiles_migration_and_roundtrip() {
+        // Legacy config without `profiles` migrates cleanly into profiles[0]
+        let legacy_toml = r#"
+[ai]
+provider = "gemini"
+api_key = "KEY_ONE"
+base_url = "https://generativelanguage.googleapis.com/v1beta/"
+model = "gemini-2.5-flash"
+"#;
+        let mut cfg: AppConfig = toml::from_str(legacy_toml).unwrap();
+        assert!(cfg.ai.profiles.is_empty());
+        cfg.ai.ensure_profiles();
+        assert_eq!(cfg.ai.profiles.len(), 1);
+        assert_eq!(cfg.ai.profiles[0].api_key, "KEY_ONE");
+        assert_eq!(
+            cfg.ai.profiles[0].effective_url(),
+            "https://generativelanguage.googleapis.com"
+        );
+
+        // Add backup OpenRouter + Groq profiles and verify roundtrip
+        let mut or_prof = AiApiProfile::new(
+            "OpenRouter Backup",
+            AiProvider::OpenaiCompatible,
+            "OR_KEY_2",
+            "https://openrouter.ai/api/v1/chat/completions",
+            "",
+        );
+        or_prof.free_only = true;
+        or_prof.cached_free_models = vec![
+            "meta-llama/llama-3.3-70b-instruct:free".into(),
+            "google/gemma-3-27b-it:free".into(),
+        ];
+        cfg.ai.profiles.push(or_prof);
+        cfg.ai.profiles.push(AiApiProfile::new(
+            "Local Ollama",
+            AiProvider::OpenaiCompatible,
+            "",
+            "http://127.0.0.1:11434/v1",
+            "llama3.1",
+        ));
+        assert_eq!(
+            cfg.ai.profiles[1].effective_url(),
+            "https://openrouter.ai/api/v1"
+        );
+        assert!(cfg.ai.profiles[1].free_only);
+        assert!(cfg.ai.profiles[1].default_fallback_hint().contains("free"));
+        assert!(cfg.ai.profiles[2].is_local_endpoint());
+        assert!(cfg.ai.profiles[2].has_credentials_or_local());
+
+        let encoded = toml::to_string_pretty(&cfg).unwrap();
+        let decoded: AppConfig = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.ai.profiles.len(), 3);
+        assert_eq!(decoded.ai.profiles[1].name, "OpenRouter Backup");
+        assert!(decoded.ai.profiles[1].free_only);
+        assert_eq!(decoded.ai.profiles[1].cached_free_models.len(), 2);
+        assert_eq!(decoded.ai.profiles[2].model, "llama3.1");
+        assert_eq!(decoded.ai.active_chain().len(), 3);
     }
 }

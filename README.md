@@ -34,11 +34,13 @@ Designed to separate **real non-crack malware** (infostealers, RATs, C2, persist
     - **Terminal** *(Dark)* — CRT black & phosphor green with `0px` square bracketed boxes, horizontal scanlines, and monospace console controls.
     - **Obsidian** *(Dark)* — Warm carbon & champagne gold with left-stripe plush cards and a top 3-KPI strip.
     - **Daylight** *(Light)* — Crisp paper canvas with shadowed white cards, royal cobalt accent, and light-adapted contrast across every page.
-- **Live Scan Status, Risk-Colored Tabs & Inline Scan Controls**
+- **Live Scan Status, Risk-Colored Tabs, Resume & Retry Controls**
   - **All-Parallel Execution:** Local PE & YARA-X launches concurrently with all 12 cloud & offline scanners right after a fast (~20ms) SHA-256 hash pass.
-  - **Live Mid-Scan Inspection:** Per-scanner tabs pop in at the top as each engine finishes, showing full mode badges (`HASH · UPLOAD · VM`, `HASH · UPLOAD`, `HASH · IOC`, `HASH`, `LOCAL`), completion times (`in 5.5s`), inline **`Skip`**, **`View`**, and on-demand **`✦ AI`** buttons, plus a height-matched **`Scan log`**.
-  - **Persistent Scan Status Tab:** When scanning finishes, **`◈ SUMMARY (ALL)`** opens beside **`◈ SCAN STATUS (N/N)`** without closing your scan log or timings.
-  - **Verdict & Risk Color-Coded Tabs:** **`◈ SUMMARY (ALL)`**, every scanner tab, **Local PE & YARA-X**, and every Overview card are colored by their AI risk score & verdict (**Red** malicious ≥70, **Amber** caution 40–69, **Cyan** benign crack/tool, **Green** clean, **Gray** inconclusive).
+  - **Live Mid-Scan Inspection:** Per-scanner tabs pop in at the top as each engine finishes, showing full mode badges (`HASH · UPLOAD · VM`, `HASH · UPLOAD`, `HASH · IOC`, `HASH`, `LOCAL`), completion times (`in 5.5s`), inline **`Skip`**, **`View`**, **`↻ Retry`**, and on-demand **`⚡ AI`** buttons, plus a height-matched **`Scan log`**.
+  - **Persistent Scan Status Tab:** When scanning finishes, **`◆ SUMMARY (ALL)`** opens beside **`◆ SCAN STATUS (N/N)`** without closing your scan log or timings.
+  - **Inspect & Resume Cancelled or Incomplete Scans:** Cancelling a scan (or hitting an AI/scanner error) automatically preserves every already-completed scanner tab on disk so you can inspect partial results immediately and click **`▶ RESUME SCAN`** later to run only the remaining unfinished engines.
+  - **Granular Retry Controls:** Re-run only the failed part with **`↻ RETRY AI ONLY`** (keeps all captured scanner telemetry when only AI fails), **`↻ RETRY SCAN`**, **`↻ RETRY FAILED`** (for folder audits), or per-scanner **`↻ Retry`** buttons.
+  - **Verdict & Risk Color-Coded Tabs:** **`◆ SUMMARY (ALL)`**, every scanner tab, **Local PE & YARA-X**, and every Overview card are colored by their AI risk score & verdict (**Red** malicious ≥70, **Amber** caution 40–69, **Cyan** benign crack/tool, **Green** clean, **Gray** inconclusive).
   - Split **`↻ SCAN ONLY WITH <SCANNER> (∞) | ▾`** button on every scanner tab to re-run a single engine with a configurable time limit (`Unlimited`, `2m`–`60m`, or `Custom` seconds).
 - **12 Parallel Scanners + Multi-Sandbox Parity & IOC Pivoting**
   - **Cloud Threat Intel & Sandboxes:**
@@ -55,13 +57,17 @@ Designed to separate **real non-crack malware** (infostealers, RATs, C2, persist
 - **Deep Local Static Triage & 1-Click Archive Payload Audit**
   - Windows PE structure, section entropy bars, RWX/packer hints, Authenticode signature verification, suspicious Windows API imports, native **`.lnk` Windows Shortcut** trap parser, and **`.zip` / `.7z` / `.rar` / `.iso` / `.msi` / SFX** inspection.
   - **`📦 EXTRACT & AUDIT PAYLOADS`** safely extracts inner archive/SFX files read-only via `7z.exe` (or Windows `tar.exe` fallback) into `reports/_extracted/` without ever executing anything, detects password-protected archives, and immediately audits the extracted payload(s).
-- **Deterministic AI Forensic Analyst, Per-Scanner Summaries & 1-File AI Export**
-  - Supports **Google Gemini** (smart full-strength fallback chain: `gemini-3-flash-preview` → `gemini-2.5-flash` → `gemini-2.5-pro` → `gemini-2.0-flash` → lite, with 429/503 retries and visible **`⚠ LITE FALLBACK`** warnings), **OpenAI-Compatible** (OpenAI, OpenRouter, Groq, DeepSeek, local LM Studio / Ollama), and **Anthropic Claude**.
-  - Uses **1 deterministic (`temperature: 0.0`) unified AI call** at the end of the scan (preserving API quota) with objective cross-scanner evidence guardrails, circular `RISK / 100` + native score gauges on every tab, on-demand **`✦ AI SUMMARY`** buttons, and **`◆ ASK AI FOR <SCANNER>`** Q&A.
-  - **`⬇ EXPORT ALL FOR AI`** downloads **all scanner reports + Local PE/YARA-X** into **one self-contained `.md` file** with a ready-to-use analyst prompt so you can test the exact same telemetry in ChatGPT, Claude, Gemini Web, or DeepSeek.
-- **1-Click Scan Presets & Drop-a-Folder Audit Queue**
+- **Multi-AI Failover Chain, Universal `(auto fallback)`, `FREE ONLY` Mode & Live API Testing**
+  - **Multi-API Failover Chain:** Configure multiple AI APIs in priority order (`#1 PRIMARY`, `#2 BACKUP`, …) across **Google Gemini**, **OpenAI-Compatible** (**OpenRouter**, **OpenAI**, **Groq**, **DeepSeek**, local **LM Studio** / **Ollama**), and **Anthropic Claude**. Whenever an API hits rate limits, quota/credits, billing, or auth errors (`HTTP 429/403/401/5xx`), CrackOrTrap automatically continues to the next enabled API.
+  - **Universal `(auto fallback)` on Every Provider:** Leaving Model ID blank (or choosing `(auto fallback)` in the dropdown) automatically rotates through provider model fallback chains — including OpenRouter's `openrouter/free` auto-router, Gemini's full-strength fallback chain (`gemini-3-flash-preview` → `gemini-2.5-flash` → `gemini-2.5-pro` → `gemini-2.0-flash` → lite with visible **`⚠ LITE FALLBACK`** badges), Groq/OpenAI/DeepSeek/Claude chains, and live `/models` discovery for local servers.
+  - **Live Model Loader & Active `FREE ONLY` Mode:** Load only usable chat models (**`↻ AVAILABLE`**) or activate persisted **`$0 FREE ONLY`** / **`✔ FREE ONLY`** mode per API, which caches free (`$0` / `:free`) models and strictly enforces free-only models across all scans, retries, per-scanner summaries, AI chat, and API tests.
+  - **Per-Mission AI Selector:** Pick **`⚡ Auto Failover`** or pin any specific configured AI API for each mission right from the sidebar (**AI FOR NEXT MISSION**), scan workspace, folder audit queue, retry banners, individual scanner tabs, or AI Forensic Chat.
+  - **1-Click Live API & Tool Testing:** Verify AI keys, quota/credits, and upstream provider health with **`⚡ TEST API`** / **`⚡ TEST ALL AI APIs`**, and check cloud scanner keys and local offline binaries (`MpCmdRun.exe`, `diec.exe`, `capa.exe`, `floss.exe`) with **`⚡ TEST API`** / **`⚡ TEST TOOL`** / **`⚡ TEST ENABLED SCANNERS`**.
+  - **Deterministic Forensic Synthesis & 1-File AI Export:** Uses **1 deterministic (`temperature: 0.0`) unified AI call** at the end of the scan with objective cross-scanner evidence guardrails, circular `RISK / 100` + native score gauges on every tab, on-demand **`⚡ AI SUMMARY`** buttons, **`◆ ASK AI FOR <SCANNER>`** Q&A, and **`⬇ EXPORT ALL FOR AI`** (downloads all scanner reports + Local PE/YARA-X into one self-contained `.md` bundle for ChatGPT, Claude, Gemini Web, or DeepSeek).
+- **1-Click Scan Presets, Folder Audits & Complete Scan History**
   - Sidebar presets: **`QUICK`** (~5s), **`DEEP`** (all configured cloud + offline engines), and **`OFFLINE`** (zero upload).
-  - Drag & drop an entire folder (or right-click → **Send To**) to audit up to 20 executables/DLLs/shortcuts/scripts/archives concurrently (up to 3 files at once) with a live **Folder Audit Verdict Table**.
+  - Drag & drop an entire folder (or right-click → **Send To**) to audit up to 20 executables/DLLs/shortcuts/scripts/archives concurrently (up to 3 files at once) with a live **Folder Audit Verdict Table**, **`▶ RESUME AUDIT`**, and **`↻ RETRY FAILED`** controls.
+  - **History** persists and displays **Folder Audits**, **Completed**, **Cancelled**, **Incomplete**, **AI Failed**, and **Failed** scans with status filters and one-click **`OPEN →`**, **`▶ RESUME`**, **`↻ RETRY AI`**, and **`↻ RETRY FAILED`** actions.
 - **Unified Top Search Bar & Local Tool Launchers**
   - Live-filter across all detections, strings, capabilities, signatures, MITRE techniques, and IOCs right from the top header of any tab.
   - Launch local tools directly from their tabs: **`↗ OPEN DIE GUI`**, **`↗ OPEN IN TERMINAL`** (`capa -vv` / `floss`), **`↗ OPEN WIN SECURITY`**, **`↗ RULES FOLDER`**, and **`↗ REPORT FOLDER`**.
@@ -103,7 +109,7 @@ This automatically downloads the official Windows releases of **Detect It Easy**
 Now you can right-click **any file or folder** in Windows Explorer → **Send to** → **CrackOrTrap**.
 
 ### 5. Configure API Keys
-Launch `CrackOrTrap.exe`, open **⚙ API & Scanners**, paste your free API keys (VirusTotal, Gemini/OpenAI/Claude, etc.), and click **✔ SAVE ALL SETTINGS**. Keys are immediately encrypted into `config.enc`.
+Launch `CrackOrTrap.exe`, open **⚙ API & Scanners**, paste your scanner & AI API keys (optionally adding multiple backup AI APIs, toggling **`$0 FREE ONLY`**, loading models, and clicking **`⚡ TEST API`** / **`⚡ TEST ENABLED SCANNERS`**), and click **✔ SAVE ALL SETTINGS**. Keys are immediately encrypted into `config.enc`.
 
 ---
 
@@ -132,15 +138,15 @@ Launch `CrackOrTrap.exe`, open **⚙ API & Scanners**, paste your free API keys 
 │   ├── main.rs                       # CLI & GUI entry point (crackortrap)
 │   ├── bin/
 │   │   └── crackortrap_static.rs     # Standalone local PE, Authenticode, LNK, Archive & YARA-X worker
-│   ├── config.rs                     # Encrypted config.enc (DPAPI) & .cotbackup Export/Import
+│   ├── config.rs                     # Encrypted config.enc (DPAPI), multi-AI failover profiles & .cotbackup
 │   ├── rules_data.rs                 # Runtime loader for rules/indicators.toml & ai_system_prompt.txt
 │   ├── static_types.rs               # Shared static report structs & lightweight hashing
 │   ├── static_analyzer.rs            # Coordinates tools/crackortrap-static.exe with Job Object cleanup
 │   ├── scan_control.rs               # Pause, Resume, Cancel & per-scanner Skip state machine
-│   ├── scanner.rs                    # 12 parallel scanners, multi-sandbox merging & IOC pivoting
-│   ├── ai_analyst.rs                 # Deterministic multi-provider AI synthesis, guardrails & Q&A
-│   ├── reporter.rs                   # Terminal, Markdown, JSON, HTML & 1-file External AI bundles
-│   ├── gui.rs                        # Native eframe/egui desktop application & archive payload audit
+│   ├── scanner.rs                    # 12 parallel scanners, multi-sandbox merging, IOC pivoting & API tests
+│   ├── ai_analyst.rs                 # Multi-API failover, universal model fallback, FREE ONLY mode, API tests & Q&A
+│   ├── reporter.rs                   # Terminal, Markdown, JSON, HTML, resumable scan/batch persistence & AI bundles
+│   ├── gui.rs                        # Native eframe/egui desktop app, History, AI mission picker & payload audit
 │   └── gui/
 │       ├── signal.rs                 # Live/Completed Scan Status workspace, mode badges & flush log
 │       └── styles.rs                 # 5 UI styles (Signal, Cyber HUD, Terminal, Obsidian, Daylight)

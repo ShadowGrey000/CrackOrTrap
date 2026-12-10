@@ -676,10 +676,15 @@ pub struct ScannerRunResult {
 }
 
 const SCANNER_SKIPPED: &str = "Skipped by user";
+pub const SCANNER_CANCELLED: &str = "Cancelled (not completed)";
 
 impl ScannerRunResult {
     pub fn was_skipped(&self) -> bool {
         self.error.as_deref() == Some(SCANNER_SKIPPED)
+    }
+
+    pub fn was_cancelled(&self) -> bool {
+        self.error.as_deref() == Some(SCANNER_CANCELLED)
     }
 
     pub fn analysis_limit(&self) -> Option<&str> {
@@ -806,6 +811,42 @@ pub async fn collect_multi_scan_intelligence(
             "No scanners are enabled. Enable at least one scanner in [API & Scanners] or config.toml."
         ));
     }
+    collect_selected_scan_intelligence(
+        cfg,
+        enabled,
+        filepath,
+        sha256,
+        size_bytes,
+        force_rescan,
+        allow_upload,
+        deep_relationships,
+        status_cb,
+        on_result,
+        control,
+    )
+    .await
+}
+
+/// Run a specific subset of scanners concurrently (used both for full scans and resuming cancelled scans).
+pub async fn collect_selected_scan_intelligence(
+    cfg: &AppConfig,
+    providers: Vec<ScannerProvider>,
+    filepath: &Path,
+    sha256: &str,
+    size_bytes: u64,
+    force_rescan: bool,
+    allow_upload: bool,
+    deep_relationships: bool,
+    status_cb: Arc<dyn Fn(String) + Send + Sync>,
+    on_result: Option<Arc<dyn Fn(ScannerRunResult) + Send + Sync>>,
+    control: Option<&ScanControl>,
+) -> Result<MultiScanBundle> {
+    if providers.is_empty() {
+        return Ok(MultiScanBundle {
+            sha256: sha256.to_string(),
+            results: vec![],
+        });
+    }
 
     let client = Client::builder()
         .timeout(Duration::from_secs(120))
@@ -815,7 +856,7 @@ pub async fn collect_multi_scan_intelligence(
 
     let mut join_set = tokio::task::JoinSet::new();
 
-    for (order_idx, provider) in enabled.into_iter().enumerate() {
+    for (order_idx, provider) in providers.into_iter().enumerate() {
         let client_c = client.clone();
         let profile = cfg.scanners.get(provider).clone();
         let fallback_abusech_key = cfg.scanners.malwarebazaar.api_key.clone();
@@ -850,9 +891,13 @@ pub async fn collect_multi_scan_intelligence(
             };
 
             let elapsed_ms = started.elapsed().as_millis() as u64;
+            let was_cancel = control
+                .as_ref()
+                .is_some_and(|c| c.state() == crate::scan_control::ScanState::Cancelled);
             let (intel, error) = match res {
                 Some(Ok(intel)) => (Some(intel), None),
                 Some(Err(e)) => (None, Some(format!("{e:#}"))),
+                None if was_cancel => (None, Some(SCANNER_CANCELLED.into())),
                 None => (None, Some(SCANNER_SKIPPED.into())),
             };
             let run = ScannerRunResult {
@@ -864,7 +909,9 @@ pub async fn collect_multi_scan_intelligence(
                 elapsed_ms,
             };
             if let Some(control) = control {
-                let outcome = if run.was_skipped() {
+                let outcome = if run.was_cancelled() {
+                    ScanOutcome::Cancelled
+                } else if run.was_skipped() {
                     ScanOutcome::Skipped
                 } else if run.error.is_some() {
                     ScanOutcome::Failed
@@ -958,6 +1005,241 @@ pub async fn run_one_scanner(
             elapsed_ms,
         },
     })
+}
+
+#[derive(Debug, Clone)]
+pub struct ScannerApiTestResult {
+    pub ok: bool,
+    pub elapsed_ms: u64,
+    pub message: String,
+}
+
+/// Lightweight, read-only connectivity & API key test for any scanner (cloud APIs or local offline engines).
+pub async fn test_scanner_api(
+    provider: ScannerProvider,
+    profile: &ScannerProfile,
+    fallback_abusech_key: &str,
+) -> ScannerApiTestResult {
+    const PROBE_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let started = Instant::now();
+
+    // Local offline tools: verify executable availability on disk
+    if provider.is_local_only() {
+        let found = match provider {
+            ScannerProvider::WindowsDefender => {
+                let plat_dir = PathBuf::from(r"C:\ProgramData\Microsoft\Windows Defender\Platform");
+                let from_plat = std::fs::read_dir(&plat_dir).ok().and_then(|rd| {
+                    let mut dirs: Vec<PathBuf> = rd
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.is_dir())
+                        .collect();
+                    dirs.sort();
+                    dirs.pop()
+                        .map(|latest| latest.join("MpCmdRun.exe"))
+                        .filter(|p| p.is_file())
+                });
+                from_plat.or_else(|| {
+                    let p = PathBuf::from(r"C:\Program Files\Windows Defender\MpCmdRun.exe");
+                    p.is_file().then_some(p)
+                })
+            }
+            ScannerProvider::Die => {
+                find_bundled_tool("die/diec.exe").or_else(|| find_bundled_tool("diec.exe"))
+            }
+            ScannerProvider::Capa => find_bundled_tool("capa.exe"),
+            ScannerProvider::Floss => find_bundled_tool("floss.exe"),
+            _ => None,
+        };
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        return match found {
+            Some(p) => ScannerApiTestResult {
+                ok: true,
+                elapsed_ms,
+                message: format!(
+                    "Ready ({})",
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| p.display().to_string())
+                ),
+            },
+            None => ScannerApiTestResult {
+                ok: false,
+                elapsed_ms,
+                message: "Local binary not found in tools/ (run build.cmd --with-tools).".into(),
+            },
+        };
+    }
+
+    let api_key = profile.api_key.trim();
+    if provider.requires_api_key() && api_key.is_empty() {
+        return ScannerApiTestResult {
+            ok: false,
+            elapsed_ms: 0,
+            message: "API key is empty.".into(),
+        };
+    }
+
+    let client = match Client::builder()
+        .timeout(Duration::from_secs(20))
+        .user_agent(concat!("CrackOrTrap/", env!("CARGO_PKG_VERSION")))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return ScannerApiTestResult {
+                ok: false,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                message: format!("HTTP client error: {e}"),
+            };
+        }
+    };
+
+    let base = profile.effective_url(provider);
+    let resp_res = match provider {
+        ScannerProvider::Virustotal => {
+            client
+                .get(format!("{base}/files/{PROBE_SHA256}"))
+                .header("x-apikey", api_key)
+                .send()
+                .await
+        }
+        ScannerProvider::Metadefender => {
+            client
+                .get(format!("{base}/hash/{PROBE_SHA256}"))
+                .header("apikey", api_key)
+                .send()
+                .await
+        }
+        ScannerProvider::HybridAnalysis => {
+            client
+                .get(format!("{base}/key/current"))
+                .header("api-key", api_key)
+                .header("accept", "application/json")
+                .send()
+                .await
+        }
+        ScannerProvider::Malwarebazaar => {
+            let mut req = client
+                .post(&base)
+                .form(&[("query", "get_info"), ("hash", PROBE_SHA256)]);
+            if !api_key.is_empty() {
+                req = req.header("Auth-Key", api_key);
+            }
+            req.send().await
+        }
+        ScannerProvider::Threatfox => {
+            let eff_key = if !api_key.is_empty() {
+                api_key
+            } else {
+                fallback_abusech_key.trim()
+            };
+            let mut req = client
+                .post(&base)
+                .json(&json!({"query": "search_hash", "hash": PROBE_SHA256}));
+            if !eff_key.is_empty() {
+                req = req.header("Auth-Key", eff_key);
+            }
+            req.send().await
+        }
+        ScannerProvider::Triage => {
+            client
+                .get(format!("{base}/search?query=sha256:{PROBE_SHA256}"))
+                .bearer_auth(api_key)
+                .send()
+                .await
+        }
+        ScannerProvider::Filescan => {
+            client
+                .get(format!("{base}/reputation/hash?sha256={PROBE_SHA256}"))
+                .header("X-Api-Key", api_key)
+                .header("accept", "application/json")
+                .send()
+                .await
+        }
+        ScannerProvider::Otx => {
+            client
+                .get(format!("{base}/indicators/file/{PROBE_SHA256}/general"))
+                .header("X-OTX-API-KEY", api_key)
+                .send()
+                .await
+        }
+        _ => unreachable!(),
+    };
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    match resp_res {
+        Ok(resp) => {
+            let status = resp.status();
+            let code = status.as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            if status.is_success() {
+                // Abuse.ch sometimes returns HTTP 200 with query_status = "auth_key_required" or "unauthorized"
+                if matches!(provider, ScannerProvider::Malwarebazaar | ScannerProvider::Threatfox) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                        if let Some(qs) = v.get("query_status").and_then(|x| x.as_str()) {
+                            let ql = qs.to_lowercase();
+                            if ql.contains("unauth") || ql.contains("invalid") || ql.contains("required") {
+                                return ScannerApiTestResult {
+                                    ok: false,
+                                    elapsed_ms,
+                                    message: format!("Auth error: {qs}"),
+                                };
+                            }
+                        }
+                    }
+                }
+                ScannerApiTestResult {
+                    ok: true,
+                    elapsed_ms,
+                    message: "Connected & API key valid".into(),
+                }
+            } else if code == 404
+                && matches!(
+                    provider,
+                    ScannerProvider::Metadefender | ScannerProvider::Filescan | ScannerProvider::Otx
+                )
+            {
+                ScannerApiTestResult {
+                    ok: true,
+                    elapsed_ms,
+                    message: "Connected & API key valid".into(),
+                }
+            } else if code == 401 || code == 403 {
+                ScannerApiTestResult {
+                    ok: false,
+                    elapsed_ms,
+                    message: format!(
+                        "HTTP {code} Unauthorized — {}",
+                        crate::ai_analyst::extract_api_error_message(&body)
+                    ),
+                }
+            } else if code == 429 {
+                ScannerApiTestResult {
+                    ok: false,
+                    elapsed_ms,
+                    message: format!(
+                        "HTTP 429 Rate Limit / Quota — {}",
+                        crate::ai_analyst::extract_api_error_message(&body)
+                    ),
+                }
+            } else {
+                ScannerApiTestResult {
+                    ok: false,
+                    elapsed_ms,
+                    message: format!(
+                        "HTTP {code}: {}",
+                        crate::ai_analyst::extract_api_error_message(&body)
+                    ),
+                }
+            }
+        }
+        Err(e) => ScannerApiTestResult {
+            ok: false,
+            elapsed_ms,
+            message: format!("Connection failed: {e}"),
+        },
+    }
 }
 
 async fn run_single_provider<F>(

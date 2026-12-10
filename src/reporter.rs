@@ -1,14 +1,120 @@
 //! Terminal UI rendering, Markdown summary, JSON export, and Cyber-SOC Dark-Mode HTML dashboard (multi-scanner).
 
 use crate::ai_analyst::{build_compact_telemetry, ThreatAnalysisResult};
+use crate::config::ScannerProvider;
 use crate::scanner::MultiScanBundle;
 use crate::static_analyzer::LocalStaticReport;
 use anyhow::Result;
 use chrono::Local;
 use colored::Colorize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanRecordStatus {
+    #[default]
+    Completed,
+    InProgress,
+    Cancelled,
+    Incomplete,
+    AiFailed,
+    Failed,
+}
+
+impl ScanRecordStatus {
+    pub fn is_complete(self) -> bool {
+        matches!(self, Self::Completed)
+    }
+
+    pub fn can_resume(self) -> bool {
+        matches!(self, Self::Cancelled | Self::Incomplete | Self::InProgress)
+    }
+
+    pub fn is_failed(self) -> bool {
+        matches!(self, Self::AiFailed | Self::Failed)
+    }
+
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            Self::Completed => "COMPLETED",
+            Self::InProgress => "INCOMPLETE",
+            Self::Cancelled => "CANCELLED",
+            Self::Incomplete => "INCOMPLETE",
+            Self::AiFailed => "AI FAILED",
+            Self::Failed => "FAILED",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ScanResumeState {
+    #[serde(default)]
+    pub filepath: String,
+    #[serde(default)]
+    pub planned_providers: Vec<ScannerProvider>,
+    #[serde(default)]
+    pub planned_local_enabled: bool,
+    #[serde(default)]
+    pub local_completed: bool,
+    #[serde(default)]
+    pub allow_upload: bool,
+    #[serde(default)]
+    pub deep_vt: bool,
+    #[serde(default)]
+    pub force_rescan: bool,
+    #[serde(default)]
+    pub failure_reason: Option<String>,
+    #[serde(default)]
+    pub ai_completed: bool,
+    #[serde(default)]
+    pub batch_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchItemPersistedStatus {
+    Queued,
+    Scanning,
+    Done,
+    AiFailed,
+    Cancelled,
+    Skipped,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedBatchItem {
+    pub path: String,
+    pub rel_label: String,
+    pub status: BatchItemPersistedStatus,
+    #[serde(default)]
+    pub report_dir: Option<String>,
+    #[serde(default)]
+    pub verdict: Option<String>,
+    #[serde(default)]
+    pub risk_score: Option<u8>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedBatchAudit {
+    pub id: String,
+    pub folder_name: String,
+    pub folder_path: String,
+    pub started_at: String,
+    pub updated_at: String,
+    pub status: ScanRecordStatus,
+    pub scanners_label: String,
+    #[serde(default)]
+    pub allow_upload: bool,
+    #[serde(default)]
+    pub deep_vt: bool,
+    pub items: Vec<SavedBatchItem>,
+}
 
 pub struct SavedReports {
     pub dir: PathBuf,
@@ -127,6 +233,8 @@ pub fn render_terminal_report(
     for sr in &bundle.results {
         if sr.was_skipped() {
             println!("    • {:<18} SKIPPED", sr.short_label);
+        } else if sr.was_cancelled() {
+            println!("    • {:<18} {}", sr.short_label, "CANCELLED".yellow());
         } else if let Some(ref err) = sr.error {
             println!("    • {:<18} {}", sr.short_label, format!("ERROR: {err}").yellow());
         } else if let Some(ref intel) = sr.intel {
@@ -218,6 +326,8 @@ pub fn generate_markdown_report(
     for sr in &bundle.results {
         if sr.was_skipped() {
             lines.push(format!("- **{}**: Skipped", sr.provider_name));
+        } else if sr.was_cancelled() {
+            lines.push(format!("- **{}**: Cancelled (not completed)", sr.provider_name));
         } else if let Some(ref err) = sr.error {
             lines.push(format!("- **{}**: Error — `{err}`", sr.provider_name));
         } else if let Some(ref i) = sr.intel {
@@ -360,6 +470,11 @@ pub fn generate_html_report(
         if sr.was_skipped() {
             scanner_rows.push_str(&format!(
                 "<tr><td><strong>{}</strong></td><td colspan='4' class='muted'>SKIPPED</td></tr>",
+                esc(&sr.provider_name),
+            ));
+        } else if sr.was_cancelled() {
+            scanner_rows.push_str(&format!(
+                "<tr><td><strong>{}</strong></td><td><span class='badge sev-medium'>CANCELLED</span></td><td colspan='3' class='muted'>Stopped before completion</td></tr>",
                 esc(&sr.provider_name),
             ));
         } else if let Some(ref err) = sr.error {
@@ -777,6 +892,8 @@ pub fn generate_external_ai_bundle(
     for r in &bundle.results {
         if r.was_skipped() {
             md.push_str(&format!("| {} | Skipped | — | — | — |\n", r.short_label));
+        } else if r.was_cancelled() {
+            md.push_str(&format!("| {} | Cancelled | — | — | — |\n", r.short_label));
         } else if let Some(ref err) = r.error {
             let short_err = err.replace('|', "/").chars().take(60).collect::<String>();
             md.push_str(&format!("| {} | Error | — | {} | — |\n", r.short_label, short_err));
@@ -843,6 +960,43 @@ fn safe_stem(filename: &str) -> String {
     }
 }
 
+pub fn allocate_report_dir(reports_root: &Path, filename: &str) -> Result<PathBuf> {
+    let ts = Local::now().format("%Y%m%d_%H%M%S");
+    let stem = safe_stem(filename);
+    let mut dir = reports_root.join(format!("{ts}_{stem}"));
+    if dir.exists() {
+        let ms = Local::now().format("%3f");
+        dir = reports_root.join(format!("{ts}_{ms}_{stem}"));
+    }
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+pub fn allocate_batch_dir(reports_root: &Path, folder_name: &str) -> Result<PathBuf> {
+    let ts = Local::now().format("%Y%m%d_%H%M%S");
+    let stem = safe_stem(folder_name);
+    let mut dir = reports_root.join(format!("{ts}_FOLDER_{stem}"));
+    if dir.exists() {
+        let ms = Local::now().format("%3f");
+        dir = reports_root.join(format!("{ts}_{ms}_FOLDER_{stem}"));
+    }
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+pub fn save_batch_audit(batch_dir: &Path, audit: &SavedBatchAudit) -> Result<PathBuf> {
+    fs::create_dir_all(batch_dir)?;
+    let path = batch_dir.join("batch_audit.json");
+    let tmp = batch_dir.join("batch_audit.json.tmp");
+    let body = serde_json::to_string_pretty(audit)?;
+    fs::write(&tmp, &body)?;
+    if fs::rename(&tmp, &path).is_err() {
+        fs::write(&path, &body)?;
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(path)
+}
+
 pub fn save_reports(
     reports_root: &Path,
     local: &LocalStaticReport,
@@ -852,10 +1006,41 @@ pub fn save_reports(
     model_used: &str,
     save_to_desktop: bool,
 ) -> Result<SavedReports> {
-    let ts = Local::now().format("%Y%m%d_%H%M%S");
+    save_reports_with_status(
+        None,
+        reports_root,
+        local,
+        bundle,
+        analysis,
+        ai_provider_label,
+        model_used,
+        save_to_desktop,
+        ScanRecordStatus::Completed,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn save_reports_with_status(
+    existing_dir: Option<&Path>,
+    reports_root: &Path,
+    local: &LocalStaticReport,
+    bundle: &MultiScanBundle,
+    analysis: &ThreatAnalysisResult,
+    ai_provider_label: &str,
+    model_used: &str,
+    save_to_desktop: bool,
+    scan_status: ScanRecordStatus,
+    resume_state: Option<&ScanResumeState>,
+) -> Result<SavedReports> {
     let stem = safe_stem(&local.file_name);
-    let dir = reports_root.join(format!("{ts}_{stem}"));
-    fs::create_dir_all(&dir)?;
+    let dir = match existing_dir {
+        Some(d) if !d.as_os_str().is_empty() => {
+            fs::create_dir_all(d)?;
+            d.to_path_buf()
+        }
+        _ => allocate_report_dir(reports_root, &local.file_name)?,
+    };
 
     let json_path = dir.join("vt_full_report.json");
     let md_path = dir.join("analysis_summary.md");
@@ -863,6 +1048,8 @@ pub fn save_reports(
 
     let bundle_json = json!({
         "generated_at": Local::now().to_rfc3339(),
+        "scan_status": scan_status,
+        "resume_state": resume_state,
         "scanner_providers": bundle.providers_label(),
         "ai_provider": ai_provider_label,
         "ai_model": model_used,
@@ -870,7 +1057,13 @@ pub fn save_reports(
         "local_static": local,
         "multi_scanner": bundle,
     });
-    fs::write(&json_path, serde_json::to_string_pretty(&bundle_json)?)?;
+    let json_tmp = dir.join("vt_full_report.json.tmp");
+    let json_body = serde_json::to_string_pretty(&bundle_json)?;
+    fs::write(&json_tmp, &json_body)?;
+    if fs::rename(&json_tmp, &json_path).is_err() {
+        fs::write(&json_path, &json_body)?;
+        let _ = fs::remove_file(&json_tmp);
+    }
 
     let md = generate_markdown_report(local, bundle, analysis, ai_provider_label, model_used);
     fs::write(&md_path, md)?;
@@ -878,7 +1071,7 @@ pub fn save_reports(
     let html = generate_html_report(local, bundle, analysis, ai_provider_label, model_used);
     fs::write(&html_path, html)?;
 
-    if save_to_desktop {
+    if save_to_desktop && scan_status.is_complete() {
         if let Ok(profile) = std::env::var("USERPROFILE") {
             let desktop = PathBuf::from(profile).join("Desktop");
             if desktop.is_dir() {
@@ -894,4 +1087,64 @@ pub fn save_reports(
         markdown: md_path,
         json: json_path,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_audit_persists_and_deserializes_with_statuses() {
+        let dir = std::env::temp_dir().join("cot_test_batch_audit_roundtrip");
+        let _ = fs::remove_dir_all(&dir);
+        let batch_dir = allocate_batch_dir(&dir, "MyGameCrack").unwrap();
+        let audit = SavedBatchAudit {
+            id: batch_dir.file_name().unwrap().to_string_lossy().to_string(),
+            folder_name: "MyGameCrack".into(),
+            folder_path: "C:\\Games\\MyGameCrack".into(),
+            started_at: "2026-12-06T20:00:00+02:00".into(),
+            updated_at: "2026-12-06T20:05:00+02:00".into(),
+            status: ScanRecordStatus::Cancelled,
+            scanners_label: "VirusTotal + Win Defender".into(),
+            allow_upload: true,
+            deep_vt: false,
+            items: vec![
+                SavedBatchItem {
+                    path: "C:\\Games\\MyGameCrack\\game.exe".into(),
+                    rel_label: "game.exe".into(),
+                    status: BatchItemPersistedStatus::Done,
+                    report_dir: Some("20261206_200000_game".into()),
+                    verdict: Some("CLEAN".into()),
+                    risk_score: Some(5),
+                    error: None,
+                },
+                SavedBatchItem {
+                    path: "C:\\Games\\MyGameCrack\\steam_api64.dll".into(),
+                    rel_label: "steam_api64.dll".into(),
+                    status: BatchItemPersistedStatus::Cancelled,
+                    report_dir: None,
+                    verdict: None,
+                    risk_score: None,
+                    error: None,
+                },
+                SavedBatchItem {
+                    path: "C:\\Games\\MyGameCrack\\helper.dll".into(),
+                    rel_label: "helper.dll".into(),
+                    status: BatchItemPersistedStatus::Failed,
+                    report_dir: None,
+                    verdict: None,
+                    risk_score: None,
+                    error: Some("AI quota exceeded".into()),
+                },
+            ],
+        };
+        let saved_path = save_batch_audit(&batch_dir, &audit).unwrap();
+        let loaded: SavedBatchAudit =
+            serde_json::from_str(&fs::read_to_string(saved_path).unwrap()).unwrap();
+        assert_eq!(loaded.status, ScanRecordStatus::Cancelled);
+        assert_eq!(loaded.items.len(), 3);
+        assert_eq!(loaded.items[1].status, BatchItemPersistedStatus::Cancelled);
+        assert_eq!(loaded.items[2].status, BatchItemPersistedStatus::Failed);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
