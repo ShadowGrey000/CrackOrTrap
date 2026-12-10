@@ -1,18 +1,29 @@
 //! Organized Cyber-SOC Desktop GUI — Left Sidebar + Summary Tab + Per-Scanner Tabs + Multi-API Config.
 
-use crate::ai_analyst::{build_compact_telemetry, AiAnalyst, ScannerAiSummary, ThreatAnalysisResult};
+use crate::ai_analyst::{
+    build_compact_telemetry, build_incomplete_analysis, fetch_models_filtered,
+    is_model_allowed_in_free_mode, test_ai_api_profile, AiAnalyst, AiApiTestResult, ModelListMode,
+    ScannerAiSummary, ThreatAnalysisResult,
+};
 use crate::config::{
     export_encrypted_config, import_encrypted_config, is_encrypted_backup_file, save_config,
-    AiProvider, AppConfig, AppPaths, OfflineTimeoutMode, ScannerProvider, SingleScanLimitChoice,
+    AiApiProfile, AiProvider, AppConfig, AppPaths, OfflineTimeoutMode, ScannerProvider,
+    SingleScanLimitChoice,
 };
-use crate::reporter::{generate_external_ai_bundle, generate_markdown_report, save_reports};
+use crate::reporter::{
+    allocate_batch_dir, allocate_report_dir, generate_external_ai_bundle, generate_markdown_report,
+    save_batch_audit, save_reports_with_status, BatchItemPersistedStatus, SavedBatchAudit,
+    SavedBatchItem, ScanRecordStatus, ScanResumeState,
+};
 use crate::scan_control::{ScanControl, ScanOutcome, ScanState, ScanTarget};
 use crate::scanner::{
-    collect_multi_scan_intelligence, find_bundled_tool, pivot_iocs_for_bundle, run_one_scanner,
-    DetectionEntry, MultiScanBundle, ScannerRunResult, SingleScanTimeout,
+    collect_selected_scan_intelligence, find_bundled_tool, pivot_iocs_for_bundle, run_one_scanner,
+    test_scanner_api, DetectionEntry, MultiScanBundle, ScannerApiTestResult, ScannerRunResult,
+    SingleScanTimeout, SCANNER_CANCELLED,
 };
 use crate::static_analyzer::{
-    compute_fast_sha256_and_size, run_local_static_analysis_controlled, LocalStaticReport,
+    compute_fast_sha256_and_size, format_size, run_local_static_analysis_controlled, IocStrings,
+    LocalStaticReport, YaraScanReport,
 };
 use chrono::Local;
 use eframe::egui::{
@@ -84,6 +95,74 @@ pub(super) struct CompletedScan {
     compact_telemetry: Value,
     report_dir: PathBuf,
     html_path: PathBuf,
+    pub(super) scan_status: ScanRecordStatus,
+    pub(super) resume_state: Option<ScanResumeState>,
+}
+
+fn minimal_local_report(
+    filepath: &Path,
+    sha256: &str,
+    size_bytes: u64,
+    status_label: &str,
+) -> LocalStaticReport {
+    let file_name = filepath
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| filepath.display().to_string());
+    let ext = filepath
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+        .unwrap_or_default();
+    let actual_size = if size_bytes > 0 {
+        size_bytes
+    } else {
+        filepath.metadata().map(|m| m.len()).unwrap_or(0)
+    };
+    LocalStaticReport {
+        file_name,
+        file_path: filepath.display().to_string(),
+        extension: ext.clone(),
+        sha256: sha256.to_string(),
+        sha1: String::new(),
+        md5: String::new(),
+        size_bytes: actual_size,
+        size_human: format_size(actual_size),
+        magic_hex: String::new(),
+        detected_format: if ext.is_empty() {
+            "Not analyzed yet".into()
+        } else {
+            format!("File ({ext})")
+        },
+        overall_entropy: 0.0,
+        authenticode: serde_json::json!({ "Status": status_label }),
+        pe_analysis: None,
+        archive_analysis: None,
+        lnk_analysis: None,
+        ioc_strings: IocStrings {
+            scanned_partially: true,
+            external_urls: vec![],
+            external_ips: vec![],
+            suspicious_string_hits: vec![],
+        },
+        yarax: YaraScanReport {
+            engine: format!("yara-x ({status_label})"),
+            available: false,
+            rule_files: vec![],
+            loaded_rule_count: 0,
+            matches: vec![],
+            errors: vec![],
+        },
+    }
+}
+
+struct ResumeSeed {
+    report_dir: PathBuf,
+    existing_local: Option<(LocalStaticReport, u64)>,
+    existing_results: Vec<ScannerRunResult>,
+    planned_providers: Vec<ScannerProvider>,
+    planned_local_enabled: bool,
+    allow_upload: bool,
+    deep: bool,
 }
 
 async fn scan_local(
@@ -104,11 +183,15 @@ async fn scan_local(
             anyhow::ensure!(running, "Scan cancelled");
             Ok(scanner.as_ref().is_some_and(|scanner| !scanner.skip_requested()))
         });
-        if enabled && control.state() != ScanState::Cancelled {
-            let outcome = match &result {
-                Ok((_, true)) => ScanOutcome::Complete,
-                Ok((_, false)) => ScanOutcome::Skipped,
-                Err(_) => ScanOutcome::Failed,
+        if enabled {
+            let outcome = if control.state() == ScanState::Cancelled {
+                ScanOutcome::Cancelled
+            } else {
+                match &result {
+                    Ok((_, true)) => ScanOutcome::Complete,
+                    Ok((_, false)) => ScanOutcome::Skipped,
+                    Err(_) => ScanOutcome::Failed,
+                }
             };
             control.record_outcome(ScanTarget::LocalStatic, outcome);
         }
@@ -117,17 +200,65 @@ async fn scan_local(
     .await?
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryFilter {
+    All,
+    Folders,
+    Completed,
+    Incomplete,
+    Failed,
+}
+
+#[derive(Clone)]
+enum HistoryKind {
+    FileScan {
+        html_path: PathBuf,
+        verdict: String,
+        risk_score: u8,
+        scan_status: ScanRecordStatus,
+        completed_scanners: usize,
+        total_scanners: usize,
+        failure_reason: Option<String>,
+        source_filepath: Option<PathBuf>,
+    },
+    FolderAudit {
+        audit: SavedBatchAudit,
+    },
+}
+
 #[derive(Clone)]
 struct HistoryEntry {
     folder_name: String,
     dir: PathBuf,
-    html_path: PathBuf,
-    json_path: PathBuf,
-    file_name: String,
-    verdict: String,
-    risk_score: u8,
+    display_name: String,
     scanners_label: String,
     generated_at: String,
+    sort_key: String,
+    kind: HistoryKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum AiMissionTarget {
+    #[default]
+    AutoFailover,
+    Specific(usize),
+}
+
+#[derive(Clone, Default)]
+struct AiModelFetchState {
+    loading: bool,
+    loaded_mode: Option<ModelListMode>,
+    models: Vec<String>,
+    filter: String,
+    error: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct ApiTestUiState {
+    testing: bool,
+    ok: Option<bool>,
+    elapsed_ms: u64,
+    message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,12 +274,12 @@ enum BatchItemStatus {
     Cancelled,
     Skipped,
     Done(Box<CompletedScan>),
-    Failed(String),
+    AiFailed(Box<CompletedScan>, String),
+    Failed(String, Option<PathBuf>),
 }
 
 #[derive(Clone)]
 struct BatchItem {
-    #[allow(dead_code)]
     path: PathBuf,
     rel_label: String,
     status: BatchItemStatus,
@@ -162,13 +293,26 @@ enum GuiEvent {
     LiveScannerAiDone(ScanTarget, Box<ScannerAiSummary>),
     ScannerAiFailed(ScanTarget, String),
     ScanDone(Box<CompletedScan>),
-    ScanFailed(String),
+    ScanPartialSaved(Box<CompletedScan>, Option<String>),
+    ScanFailed(String, Option<PathBuf>, Option<PathBuf>),
     ScanStopped(String),
+    AiRetryDone {
+        analysis: ThreatAnalysisResult,
+        ai_provider: String,
+        model_used: String,
+        report_dir: PathBuf,
+        html_path: PathBuf,
+    },
+    AiRetryFailed(String),
+    AiModelsLoaded(usize, ModelListMode, Result<Vec<String>, String>),
+    AiApiTested(usize, AiApiTestResult),
+    ScannerApiTested(usize, ScannerApiTestResult),
     SingleStatus(String),
     SingleScanDone {
         idx: usize,
         result: ScannerRunResult,
         analysis: Option<ThreatAnalysisResult>,
+        ai_provider: Option<String>,
         model_used: Option<String>,
         compact_telemetry: Value,
         report_dir: Option<PathBuf>,
@@ -177,11 +321,12 @@ enum GuiEvent {
     SingleScanFailed(String),
     BatchItemStarted(usize, String),
     BatchItemDone(usize, Box<CompletedScan>),
-    BatchItemFailed(usize, String),
+    BatchItemAiFailed(usize, Box<CompletedScan>, String),
+    BatchItemFailed(usize, String, Option<PathBuf>),
     BatchItemSkipped(usize),
     BatchAllDone,
-    ChatReply(String, String),
-    ChatFailed(String),
+    ChatReply(String, String, String, String),
+    ChatFailed(String, String),
 }
 
 pub struct CyberScannerApp {
@@ -196,6 +341,7 @@ pub struct CyberScannerApp {
     opt_no_upload: bool,
 
     scanning: bool,
+    ai_retrying: bool,
     single_scanning: Option<(usize, String, Instant)>,
     scan_phase: u8,
     scan_status: String,
@@ -212,10 +358,17 @@ pub struct CyberScannerApp {
     last_scan_elapsed_secs: u64,
     last_scan_outcomes: HashMap<ScanTarget, ScanOutcome>,
     last_error: Option<String>,
+    last_failed_target: Option<PathBuf>,
+    last_failed_report_dir: Option<PathBuf>,
     toast: Option<(String, Color32, Instant)>,
 
     // Drop-a-Folder Multi-File Batch Audit Queue
+    batch_dir: Option<PathBuf>,
     batch_folder_name: Option<String>,
+    batch_folder_path: Option<PathBuf>,
+    batch_started_at_iso: String,
+    batch_allow_upload: bool,
+    batch_deep: bool,
     batch_items: Vec<BatchItem>,
     batch_running: bool,
     batch_started_at: Option<Instant>,
@@ -229,9 +382,16 @@ pub struct CyberScannerApp {
     chat_input: String,
     chat_waiting: bool,
     chat_history: Vec<(String, String)>,
+    chat_last_error: Option<String>,
+    chat_failed_question: Option<String>,
+    chat_last_engine: Option<String>,
 
     show_keys: [bool; 12],
-    show_ai_key: bool,
+    show_ai_keys: Vec<bool>,
+    ai_model_states: Vec<AiModelFetchState>,
+    ai_test_states: Vec<ApiTestUiState>,
+    scanner_test_states: [ApiTestUiState; 12],
+    ai_mission_target: AiMissionTarget,
 
     // Encrypted Export / Import Settings modal state
     backup_modal: Option<BackupModalMode>,
@@ -241,6 +401,8 @@ pub struct CyberScannerApp {
     backup_error: Option<String>,
 
     history_items: Vec<HistoryEntry>,
+    history_filter: HistoryFilter,
+    history_search: String,
 
     startup_frames: u8,
     pending_startup_maximize: bool,
@@ -283,6 +445,7 @@ pub fn launch_gui(
         "CrackOrTrap",
         options,
         Box::new(move |cc| {
+            configure_ui_fonts(&cc.egui_ctx);
             apply_cyber_theme(&cc.egui_ctx, &cfg.ui);
             let mut app = CyberScannerApp::new(cfg, paths, open_config_first, deep, no_upload);
             if let Some(target) = initial_target {
@@ -295,6 +458,19 @@ pub fn launch_gui(
             Ok(Box::new(app))
         }),
     )
+}
+
+/// Ensure Proportional text falls back to egui's bundled `Hack` font for geometric/arrow UI symbols
+/// (`↑`, `↓`, `→`, `◆`, `▸`, `▾`, `●`, `≡`, etc.) so no UI icon ever renders as a missing-glyph box.
+pub(super) fn configure_ui_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
+        if !prop.iter().any(|name| name == "Hack") {
+            let insert_at = prop.len().min(1);
+            prop.insert(insert_at, "Hack".to_string());
+        }
+    }
+    ctx.set_fonts(fonts);
 }
 
 fn format_elapsed_timer(elapsed: Duration) -> String {
@@ -320,12 +496,14 @@ fn apply_cyber_theme(ctx: &egui::Context, ui_cfg: &crate::config::UiSettings) {
 
 impl CyberScannerApp {
     fn new(
-        cfg: AppConfig,
+        mut cfg: AppConfig,
         paths: AppPaths,
         open_config_first: bool,
         deep: bool,
         no_upload: bool,
     ) -> Self {
+        cfg.ai.ensure_profiles();
+        let profile_count = cfg.ai.profiles.len();
         let rt = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -351,6 +529,7 @@ impl CyberScannerApp {
             result_tab: ResultTab::Summary,
             opt_deep: effective_deep,
             scanning: false,
+            ai_retrying: false,
             single_scanning: None,
             scan_phase: 0,
             scan_status: String::new(),
@@ -367,8 +546,15 @@ impl CyberScannerApp {
             last_scan_elapsed_secs: 0,
             last_scan_outcomes: HashMap::new(),
             last_error: None,
+            last_failed_target: None,
+            last_failed_report_dir: None,
             toast: None,
+            batch_dir: None,
             batch_folder_name: None,
+            batch_folder_path: None,
+            batch_started_at_iso: String::new(),
+            batch_allow_upload: true,
+            batch_deep: false,
             batch_items: Vec::new(),
             batch_running: false,
             batch_started_at: None,
@@ -380,18 +566,229 @@ impl CyberScannerApp {
             chat_input: String::new(),
             chat_waiting: false,
             chat_history: Vec::new(),
+            chat_last_error: None,
+            chat_failed_question: None,
+            chat_last_engine: None,
             show_keys: [false; 12],
-            show_ai_key: false,
+            show_ai_keys: vec![false; profile_count],
+            ai_model_states: vec![AiModelFetchState::default(); profile_count],
+            ai_test_states: vec![ApiTestUiState::default(); profile_count],
+            scanner_test_states: std::array::from_fn(|_| ApiTestUiState::default()),
+            ai_mission_target: AiMissionTarget::AutoFailover,
             backup_modal: None,
             backup_pass: String::new(),
             backup_pass_confirm: String::new(),
             backup_show_pass: false,
             backup_error: None,
             history_items,
+            history_filter: HistoryFilter::All,
+            history_search: String::new(),
             startup_frames: 0,
             pending_startup_maximize,
             tx,
             rx,
+        }
+    }
+
+    fn sync_ai_ui_vecs(&mut self) {
+        self.cfg.ai.ensure_profiles();
+        let n = self.cfg.ai.profiles.len();
+        self.show_ai_keys.resize(n, false);
+        self.ai_model_states.resize_with(n, AiModelFetchState::default);
+        self.ai_test_states.resize_with(n, ApiTestUiState::default);
+        for (i, p) in self.cfg.ai.profiles.iter().enumerate() {
+            if self.ai_model_states[i].models.is_empty() && !self.ai_model_states[i].loading {
+                if p.free_only && !p.cached_free_models.is_empty() {
+                    self.ai_model_states[i].models = p.cached_free_models.clone();
+                    self.ai_model_states[i].loaded_mode = Some(ModelListMode::FreeOnly);
+                } else if !p.free_only && !p.cached_available_models.is_empty() {
+                    self.ai_model_states[i].models = p.cached_available_models.clone();
+                    self.ai_model_states[i].loaded_mode = Some(ModelListMode::AvailableOnly);
+                }
+            }
+        }
+        if let AiMissionTarget::Specific(idx) = self.ai_mission_target {
+            if idx >= n {
+                self.ai_mission_target = AiMissionTarget::AutoFailover;
+            }
+        }
+    }
+
+    /// Build an `AppConfig` scoped to the currently chosen AI mission target
+    /// (`AutoFailover` across all enabled profiles, or a single specific AI API profile).
+    pub(super) fn cfg_for_ai_mission(&self) -> AppConfig {
+        let mut cfg = self.cfg.clone();
+        cfg.ai.ensure_profiles();
+        if let AiMissionTarget::Specific(idx) = self.ai_mission_target {
+            if let Some(mut chosen) = cfg.ai.profiles.get(idx).cloned() {
+                chosen.enabled = true;
+                cfg.ai.profiles = vec![chosen];
+                cfg.ai.sync_legacy_from_profiles();
+            }
+        }
+        cfg
+    }
+
+    pub(super) fn ai_mission_label(&self) -> String {
+        match self.ai_mission_target {
+            AiMissionTarget::AutoFailover => {
+                let chain = self.cfg.ai.active_chain();
+                let n = chain.len();
+                let all_free = !chain.is_empty() && chain.iter().all(|p| p.free_only);
+                if n > 1 {
+                    if all_free {
+                        format!("Auto Failover ({n} FREE)")
+                    } else {
+                        format!("Auto Failover ({n} APIs)")
+                    }
+                } else {
+                    let p = self.cfg.ai.primary_profile();
+                    let free_tag = if p.free_only { " [FREE]" } else { "" };
+                    format!("Auto: {}{free_tag}", p.display_label(0))
+                }
+            }
+            AiMissionTarget::Specific(idx) => {
+                if let Some(p) = self.cfg.ai.profiles.get(idx) {
+                    let m = if p.model.trim().is_empty() {
+                        "auto fallback"
+                    } else {
+                        p.model.trim()
+                    };
+                    let free_tag = if p.free_only { " [FREE]" } else { "" };
+                    format!("#{} {}{free_tag} ({m})", idx + 1, p.display_label(idx))
+                } else {
+                    "Auto Failover".into()
+                }
+            }
+        }
+    }
+
+    /// Reusable dropdown letting the user choose WHICH AI API runs the next AI mission
+    /// (Auto Failover across all enabled APIs, or any individual configured AI API).
+    pub(super) fn ui_ai_mission_picker(&mut self, ui: &mut egui::Ui, id_salt: &str, width: f32) {
+        self.sync_ai_ui_vecs();
+        let selected = self.ai_mission_label();
+        let enabled_cnt = self.cfg.ai.active_chain().len();
+        let auto_lbl = if enabled_cnt > 1 {
+            format!("⚡ Auto Failover (All {enabled_cnt} Enabled APIs)")
+        } else {
+            "⚡ Auto Failover (Default Chain)".into()
+        };
+        let profiles_snap: Vec<(usize, String, String, bool, bool)> = self
+            .cfg
+            .ai
+            .profiles
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let lbl = p.display_label(i);
+                let mdl = if p.model.trim().is_empty() {
+                    "auto fallback".to_string()
+                } else {
+                    p.model.trim().to_string()
+                };
+                (i, lbl, mdl, p.has_credentials_or_local(), p.free_only)
+            })
+            .collect();
+
+        egui::ComboBox::from_id_salt(id_salt)
+            .width(width)
+            .selected_text(RichText::new(selected).font(FontId::monospace(10.5)))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut self.ai_mission_target,
+                    AiMissionTarget::AutoFailover,
+                    auto_lbl,
+                );
+                ui.separator();
+                for (i, lbl, mdl, ready, free_only) in profiles_snap {
+                    let free_tag = if free_only { " [FREE ONLY]" } else { "" };
+                    let key_tag = if ready { "" } else { " [no key]" };
+                    let text = format!("#{} {}{} — {}{}", i + 1, lbl, free_tag, mdl, key_tag);
+                    ui.selectable_value(
+                        &mut self.ai_mission_target,
+                        AiMissionTarget::Specific(i),
+                        text,
+                    );
+                }
+            })
+            .response
+            .on_hover_text(
+                "Choose which AI API to use for this AI mission.\n\
+                 • Auto Failover: tries all enabled AI APIs in priority order.\n\
+                 • Specific API (#1, #2, …): runs ONLY that chosen AI API for this task.",
+            );
+    }
+
+    fn fetch_models_for_profile(&mut self, idx: usize, mode: ModelListMode) {
+        self.sync_ai_ui_vecs();
+        let Some(profile) = self.cfg.ai.profiles.get(idx).cloned() else {
+            return;
+        };
+        if self.ai_model_states[idx].loading {
+            return;
+        }
+        self.ai_model_states[idx].loading = true;
+        self.ai_model_states[idx].error = None;
+        let tx = self.tx.clone();
+        let timeout_secs = self.cfg.ai.timeout_secs;
+        self.rt.spawn(async move {
+            let res = fetch_models_filtered(&profile, mode, timeout_secs)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(GuiEvent::AiModelsLoaded(idx, mode, res));
+        });
+    }
+
+    fn test_ai_profile(&mut self, idx: usize) {
+        self.sync_ai_ui_vecs();
+        let Some(profile) = self.cfg.ai.profiles.get(idx).cloned() else {
+            return;
+        };
+        if self.ai_test_states[idx].testing {
+            return;
+        }
+        self.ai_test_states[idx].testing = true;
+        self.ai_test_states[idx].ok = None;
+        self.ai_test_states[idx].message = "Testing live AI response...".into();
+        let tx = self.tx.clone();
+        let timeout_secs = self.cfg.ai.timeout_secs;
+        self.rt.spawn(async move {
+            let res = test_ai_api_profile(&profile, timeout_secs).await;
+            let _ = tx.send(GuiEvent::AiApiTested(idx, res));
+        });
+    }
+
+    fn test_all_ai_profiles(&mut self) {
+        self.sync_ai_ui_vecs();
+        for idx in 0..self.cfg.ai.profiles.len() {
+            if self.cfg.ai.profiles[idx].enabled {
+                self.test_ai_profile(idx);
+            }
+        }
+    }
+
+    fn test_scanner_profile(&mut self, idx: usize, provider: ScannerProvider) {
+        if idx >= self.scanner_test_states.len() || self.scanner_test_states[idx].testing {
+            return;
+        }
+        self.scanner_test_states[idx].testing = true;
+        self.scanner_test_states[idx].ok = None;
+        self.scanner_test_states[idx].message = "Testing connection...".into();
+        let profile = self.cfg.scanners.get(provider).clone();
+        let fallback_mb_key = self.cfg.scanners.malwarebazaar.api_key.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = test_scanner_api(provider, &profile, &fallback_mb_key).await;
+            let _ = tx.send(GuiEvent::ScannerApiTested(idx, res));
+        });
+    }
+
+    fn test_all_enabled_scanners(&mut self) {
+        for (idx, provider) in ScannerProvider::ALL.into_iter().enumerate() {
+            if self.cfg.scanners.get(provider).enabled {
+                self.test_scanner_profile(idx, provider);
+            }
         }
     }
 
@@ -405,17 +802,265 @@ impl CyberScannerApp {
         control
     }
 
-    fn start_scan(&mut self, filepath: PathBuf, force_rescan: bool) {
+    pub(super) fn start_scan(&mut self, filepath: PathBuf, force_rescan: bool) {
+        self.start_or_resume_scan(filepath, force_rescan, None);
+    }
+
+    pub(super) fn retry_failed_scan(&mut self, filepath: PathBuf, existing_report_dir: Option<PathBuf>) {
+        let seed = existing_report_dir.map(|report_dir| ResumeSeed {
+            report_dir,
+            existing_local: None,
+            existing_results: Vec::new(),
+            planned_providers: self.cfg.scanners.enabled_providers(),
+            planned_local_enabled: self.cfg.preferences.enable_local_pe_yarax,
+            allow_upload: !self.opt_no_upload,
+            deep: self.opt_deep,
+        });
+        self.start_or_resume_scan(filepath, false, seed);
+    }
+
+    pub(super) fn resume_scan(&mut self, scan: CompletedScan) {
         if self.scan_control.is_some() {
             self.set_toast("A scan is already running...", NEON_AMBER);
             return;
         }
-        if self.cfg.scanners.enabled_providers().is_empty()
-            && !self.cfg.preferences.enable_local_pe_yarax
-        {
+        let filepath = match scan
+            .filepath
+            .clone()
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                scan.resume_state
+                    .as_ref()
+                    .map(|rs| PathBuf::from(&rs.filepath))
+                    .filter(|p| p.is_file())
+            })
+            .or_else(|| {
+                let p = PathBuf::from(&scan.local.file_path);
+                p.is_file().then_some(p)
+            }) {
+            Some(fp) => fp,
+            None => match rfd::FileDialog::new()
+                .set_title(format!("Locate '{}' to resume scan", scan.local.file_name))
+                .pick_file()
+            {
+                Some(fp) => fp,
+                None => {
+                    self.set_toast("Source file not found — cannot resume scan.", NEON_AMBER);
+                    return;
+                }
+            },
+        };
+
+        let rs = scan.resume_state.clone().unwrap_or_default();
+        let planned_providers = if rs.planned_providers.is_empty() {
+            let from_bundle: Vec<ScannerProvider> =
+                scan.bundle.results.iter().map(|r| r.provider).collect();
+            if from_bundle.is_empty() {
+                self.cfg.scanners.enabled_providers()
+            } else {
+                from_bundle
+            }
+        } else {
+            rs.planned_providers
+        };
+        let planned_local_enabled = if scan.resume_state.is_some() {
+            rs.planned_local_enabled
+        } else {
+            scan.local_enabled || self.cfg.preferences.enable_local_pe_yarax
+        };
+        let local_completed = if scan.resume_state.is_some() {
+            rs.local_completed
+        } else {
+            scan.local_enabled && (scan.local.yarax.available || scan.local.pe_analysis.is_some())
+        };
+        let existing_local = if local_completed {
+            Some((scan.local.clone(), scan.local_elapsed_ms))
+        } else {
+            None
+        };
+        // Keep every scanner that already succeeded (intel.is_some()) or was explicitly skipped by user.
+        // Re-run every scanner that was cancelled, failed, or hadn't started yet!
+        let existing_results: Vec<ScannerRunResult> = scan
+            .bundle
+            .results
+            .iter()
+            .filter(|r| r.intel.is_some() || r.was_skipped())
+            .cloned()
+            .collect();
+
+        let seed = ResumeSeed {
+            report_dir: scan.report_dir.clone(),
+            existing_local,
+            existing_results,
+            planned_providers,
+            planned_local_enabled,
+            allow_upload: if scan.resume_state.is_some() {
+                rs.allow_upload
+            } else {
+                !self.opt_no_upload
+            },
+            deep: if scan.resume_state.is_some() {
+                rs.deep_vt
+            } else {
+                self.opt_deep
+            },
+        };
+        self.start_or_resume_scan(filepath, rs.force_rescan, Some(seed));
+    }
+
+    pub(super) fn retry_ai_analysis(&mut self) {
+        if self.scan_control.is_some() {
+            self.set_toast("A scan is already running...", NEON_AMBER);
+            return;
+        }
+        let Some(cur) = self.current.clone() else {
+            return;
+        };
+        self.ai_retrying = true;
+        self.last_error = None;
+        self.toast = None;
+
+        let tx = self.tx.clone();
+        let cfg = self.cfg_for_ai_mission();
+        let reports_dir = self.paths.reports_dir.clone();
+        let control = self.begin_scan_control();
+
+        self.rt.spawn(async move {
+            let mut analyst = match AiAnalyst::new(cfg.ai.timeout_secs) {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = tx.send(GuiEvent::AiRetryFailed(format!("AI client init failed: {e:#}")));
+                    return;
+                }
+            };
+            let ai_res = control
+                .run(analyst.analyze(&cfg, &cur.local, &cur.bundle, |msg| {
+                    let _ = tx.send(GuiEvent::Log(format!("AI RETRY :: {msg}")));
+                }))
+                .await;
+            let Some(ai_res) = ai_res else {
+                let _ = tx.send(GuiEvent::ScanStopped("AI retry cancelled".into()));
+                return;
+            };
+            match ai_res {
+                Ok((analysis, model_used, _)) => {
+                    let ai_provider = if analyst.active_provider_label.is_empty() {
+                        cfg.ai.primary_profile().display_label(0)
+                    } else {
+                        analyst.active_provider_label.clone()
+                    };
+                    let mut rs = cur.resume_state.clone().unwrap_or_default();
+                    rs.ai_completed = true;
+                    rs.failure_reason = None;
+                    let existing_dir = (!cur.report_dir.as_os_str().is_empty())
+                        .then_some(cur.report_dir.as_path());
+                    match save_reports_with_status(
+                        existing_dir,
+                        &reports_dir,
+                        &cur.local,
+                        &cur.bundle,
+                        &analysis,
+                        &ai_provider,
+                        &model_used,
+                        cfg.preferences.save_to_desktop,
+                        ScanRecordStatus::Completed,
+                        Some(&rs),
+                    ) {
+                        Ok(saved) => {
+                            let _ = tx.send(GuiEvent::AiRetryDone {
+                                analysis,
+                                ai_provider,
+                                model_used,
+                                report_dir: saved.dir,
+                                html_path: saved.html,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(GuiEvent::AiRetryFailed(format!(
+                                "AI succeeded but failed saving report: {e:#}"
+                            )));
+                        }
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("AI analysis error: {e:#}");
+                    let mut rs = cur.resume_state.clone().unwrap_or_default();
+                    rs.ai_completed = false;
+                    rs.failure_reason = Some(msg.clone());
+                    let existing_dir = (!cur.report_dir.as_os_str().is_empty())
+                        .then_some(cur.report_dir.as_path());
+                    let fallback = build_incomplete_analysis(&cur.local, &cur.bundle, "ai_failed", &msg);
+                    let _ = save_reports_with_status(
+                        existing_dir,
+                        &reports_dir,
+                        &cur.local,
+                        &cur.bundle,
+                        &fallback,
+                        &cur.ai_provider,
+                        &cur.model_used,
+                        false,
+                        ScanRecordStatus::AiFailed,
+                        Some(&rs),
+                    );
+                    let _ = tx.send(GuiEvent::AiRetryFailed(msg));
+                }
+            }
+        });
+    }
+
+    fn start_or_resume_scan(
+        &mut self,
+        filepath: PathBuf,
+        force_rescan: bool,
+        resume_seed: Option<ResumeSeed>,
+    ) {
+        if self.scan_control.is_some() {
+            self.set_toast("A scan is already running...", NEON_AMBER);
+            return;
+        }
+        let is_resume = resume_seed.as_ref().is_some_and(|s| {
+            s.existing_local.is_some() || !s.existing_results.is_empty()
+        });
+        let planned_providers = resume_seed
+            .as_ref()
+            .map(|s| s.planned_providers.clone())
+            .unwrap_or_else(|| self.cfg.scanners.enabled_providers());
+        let planned_local_enabled = resume_seed
+            .as_ref()
+            .map(|s| s.planned_local_enabled)
+            .unwrap_or(self.cfg.preferences.enable_local_pe_yarax);
+        let allow_upload = resume_seed
+            .as_ref()
+            .map(|s| s.allow_upload)
+            .unwrap_or(!self.opt_no_upload);
+        let deep = resume_seed
+            .as_ref()
+            .map(|s| s.deep)
+            .unwrap_or(self.opt_deep);
+
+        if planned_providers.is_empty() && !planned_local_enabled {
             self.set_toast("Enable at least one scanner in the sidebar first!", NEON_RED);
             return;
         }
+
+        let existing_local = resume_seed.as_ref().and_then(|s| s.existing_local.clone());
+        let existing_results = resume_seed
+            .as_ref()
+            .map(|s| s.existing_results.clone())
+            .unwrap_or_default();
+        let existing_report_dir = resume_seed
+            .as_ref()
+            .map(|s| s.report_dir.clone())
+            .filter(|d| !d.as_os_str().is_empty());
+
+        let completed_provider_set: HashSet<ScannerProvider> =
+            existing_results.iter().map(|r| r.provider).collect();
+        let remaining_providers: Vec<ScannerProvider> = planned_providers
+            .iter()
+            .copied()
+            .filter(|p| !completed_provider_set.contains(p))
+            .collect();
+        let run_local_now = planned_local_enabled && existing_local.is_none();
 
         self.page = SidebarPage::Dashboard;
         self.result_tab = ResultTab::Summary;
@@ -423,58 +1068,233 @@ impl CyberScannerApp {
         self.scan_phase = 1;
         self.scan_started_at = Some(Instant::now());
         self.target_path_label = filepath.display().to_string();
-        self.signal_scan = signal::ScanDetails::new(&filepath, &self.cfg, !self.opt_no_upload);
-        self.scan_status = "Initializing native static, PE & YARA-X engine...".into();
+        self.signal_scan = signal::ScanDetails::from_targets(
+            &filepath,
+            &planned_providers,
+            planned_local_enabled,
+            allow_upload,
+        );
+        self.scan_status = if is_resume {
+            format!(
+                "Resuming scan ({} already finished, {} remaining)...",
+                existing_results.len() + usize::from(existing_local.is_some()),
+                remaining_providers.len() + usize::from(run_local_now)
+            )
+        } else {
+            "Initializing native static, PE & YARA-X engine...".into()
+        };
         self.last_error = None;
-        self.live_local = None;
-        self.live_results.clear();
+        self.last_failed_target = None;
+        self.last_failed_report_dir = None;
+        self.live_local = existing_local.as_ref().map(|(l, ms)| (l.clone(), true, *ms));
+        self.live_results = existing_results.clone();
         self.live_scanner_ai.clear();
         self.ai_summarizing_targets.clear();
         self.live_finish_order.clear();
+        if existing_local.is_some() {
+            self.live_finish_order.push(ScanTarget::LocalStatic);
+        }
+        for r in &existing_results {
+            if !r.was_skipped() {
+                self.live_finish_order.push(ScanTarget::Provider(r.provider));
+            }
+        }
         self.live_inspect = None;
         self.live_logs.clear();
         self.last_scan_elapsed_secs = 0;
         self.last_scan_outcomes.clear();
         self.chat_history.clear();
+        self.chat_last_error = None;
+        self.chat_failed_question = None;
         self.push_log(format!(
-            "TARGET LOCKED :: {} | SCANNERS: {}",
+            "{} :: {} | SCANNERS: {}",
+            if is_resume { "RESUMING SCAN" } else { "TARGET LOCKED" },
             filepath
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| filepath.display().to_string()),
-            self.cfg.enabled_scanner_summary()
+            planned_providers
+                .iter()
+                .map(|p| p.short_label())
+                .collect::<Vec<_>>()
+                .join(" + ")
         ));
 
         let tx = self.tx.clone();
-        let cfg = self.cfg.clone();
+        let cfg = self.cfg_for_ai_mission();
         let rules_dir = self.paths.rules_dir.clone();
         let reports_dir = self.paths.reports_dir.clone();
-        let allow_upload = !self.opt_no_upload;
-        let deep = self.opt_deep;
         let control = self.begin_scan_control();
+
+        // Pre-record already completed outcomes so progress bar & status reflect resumed work immediately!
+        if existing_local.is_some() {
+            control.record_outcome(ScanTarget::LocalStatic, ScanOutcome::Complete);
+        }
+        for r in &existing_results {
+            let outcome = if r.was_skipped() {
+                ScanOutcome::Skipped
+            } else if r.analysis_limit().is_some() {
+                ScanOutcome::Limited
+            } else {
+                ScanOutcome::Complete
+            };
+            control.record_outcome(ScanTarget::Provider(r.provider), outcome);
+        }
 
         self.rt.spawn(async move {
             let log = |m: String| {
                 let _ = tx.send(GuiEvent::Log(m));
             };
-            let stopped = || {
-                let _ = tx.send(GuiEvent::ScanStopped("Scan cancelled".into()));
+            let fname_str = filepath
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| filepath.display().to_string());
+            let report_dir = match existing_report_dir {
+                Some(d) => {
+                    let _ = fs::create_dir_all(&d);
+                    d
+                }
+                None => allocate_report_dir(&reports_dir, &fname_str)
+                    .unwrap_or_else(|_| reports_dir.join("scan_partial")),
             };
+
+            let build_merged_bundle = |sha: &str, finished_new: &[ScannerRunResult]| -> MultiScanBundle {
+                let mut by_provider: HashMap<ScannerProvider, ScannerRunResult> = HashMap::new();
+                for r in &existing_results {
+                    by_provider.insert(r.provider, r.clone());
+                }
+                for r in finished_new {
+                    by_provider.insert(r.provider, r.clone());
+                }
+                let mut ordered = Vec::with_capacity(planned_providers.len());
+                for &p in &planned_providers {
+                    if let Some(r) = by_provider.remove(&p) {
+                        ordered.push(r);
+                    } else {
+                        ordered.push(ScannerRunResult {
+                            provider: p,
+                            provider_name: p.display_name().to_string(),
+                            short_label: p.short_label().to_string(),
+                            intel: None,
+                            error: Some(SCANNER_CANCELLED.into()),
+                            elapsed_ms: 0,
+                        });
+                    }
+                }
+                MultiScanBundle {
+                    sha256: sha.to_string(),
+                    results: ordered,
+                }
+            };
+
+            let save_and_emit_partial = |local_opt: Option<(LocalStaticReport, bool, u64)>,
+                                         sha: &str,
+                                         size_bytes: u64,
+                                         finished_new: &[ScannerRunResult],
+                                         status: ScanRecordStatus,
+                                         reason: &str,
+                                         banner_err: Option<String>| {
+                let (local_rep, local_done, local_ms) = match local_opt {
+                    Some((l, done, ms)) => (l, done, ms),
+                    None => (
+                        minimal_local_report(&filepath, sha, size_bytes, status.badge_label()),
+                        false,
+                        0,
+                    ),
+                };
+                let bundle = build_merged_bundle(sha, finished_new);
+                let tag = match status {
+                    ScanRecordStatus::Cancelled => "cancelled",
+                    ScanRecordStatus::AiFailed => "ai_failed",
+                    ScanRecordStatus::Failed => "failed",
+                    _ => "incomplete",
+                };
+                let analysis = build_incomplete_analysis(&local_rep, &bundle, tag, reason);
+                let rs = ScanResumeState {
+                    filepath: filepath.display().to_string(),
+                    planned_providers: planned_providers.clone(),
+                    planned_local_enabled,
+                    local_completed: local_done,
+                    allow_upload,
+                    deep_vt: deep,
+                    force_rescan,
+                    failure_reason: Some(reason.to_string()),
+                    ai_completed: false,
+                    batch_id: None,
+                };
+                let ai_label = cfg.ai.primary_profile().display_label(0);
+                let saved = save_reports_with_status(
+                    Some(&report_dir),
+                    &reports_dir,
+                    &local_rep,
+                    &bundle,
+                    &analysis,
+                    &ai_label,
+                    if status == ScanRecordStatus::AiFailed { "failed" } else { "pending" },
+                    false,
+                    status,
+                    Some(&rs),
+                );
+                let (dir_out, html_out) = match saved {
+                    Ok(s) => (s.dir, s.html),
+                    Err(_) => (report_dir.clone(), report_dir.join("report.html")),
+                };
+                let compact = build_compact_telemetry(&local_rep, &bundle);
+                let _ = tx.send(GuiEvent::ScanPartialSaved(
+                    Box::new(CompletedScan {
+                        filepath: Some(filepath.clone()),
+                        local: local_rep,
+                        local_enabled: planned_local_enabled,
+                        local_elapsed_ms: local_ms,
+                        bundle,
+                        analysis,
+                        ai_provider: ai_label,
+                        model_used: if status == ScanRecordStatus::AiFailed {
+                            "failed".into()
+                        } else {
+                            "pending".into()
+                        },
+                        compact_telemetry: compact,
+                        report_dir: dir_out,
+                        html_path: html_out,
+                        scan_status: status,
+                        resume_state: Some(rs),
+                    }),
+                    banner_err,
+                ));
+            };
+
             if !control.ready().await {
-                stopped();
+                save_and_emit_partial(
+                    existing_local.as_ref().map(|(l, ms)| (l.clone(), true, *ms)),
+                    "",
+                    0,
+                    &[],
+                    ScanRecordStatus::Cancelled,
+                    "Stopped by user before scanning started.",
+                    None,
+                );
                 return;
             }
 
-            // Compute SHA-256 + file size first (~20ms) so Local PE/YARA-X AND every cloud/offline
-            // scanner can start at the exact same time in parallel!
-            let local_enabled = cfg.preferences.enable_local_pe_yarax;
             let _ = tx.send(GuiEvent::Phase(
                 2,
-                format!(
-                    "Running ALL scanners in parallel ({}{})...",
-                    if local_enabled { "Local PE & YARA-X + " } else { "" },
-                    cfg.enabled_scanner_summary()
-                ),
+                if is_resume {
+                    format!(
+                        "Resuming remaining scanners ({} left)...",
+                        remaining_providers.len() + usize::from(run_local_now)
+                    )
+                } else {
+                    format!(
+                        "Running ALL scanners in parallel ({}{})...",
+                        if planned_local_enabled { "Local PE & YARA-X + " } else { "" },
+                        planned_providers
+                            .iter()
+                            .map(|p| p.short_label())
+                            .collect::<Vec<_>>()
+                            .join(" + ")
+                    )
+                },
             ));
 
             let fp_hash = filepath.clone();
@@ -484,34 +1304,104 @@ impl CyberScannerApp {
                 }))
                 .await;
             let Some(hash_join) = hash_res else {
-                stopped();
+                save_and_emit_partial(
+                    existing_local.as_ref().map(|(l, ms)| (l.clone(), true, *ms)),
+                    "",
+                    0,
+                    &[],
+                    ScanRecordStatus::Cancelled,
+                    "Stopped while computing file hash.",
+                    None,
+                );
                 return;
             };
             let (sha256, size_bytes) = match hash_join {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(e)) => {
-                    let _ = tx.send(GuiEvent::ScanFailed(format!("Failed reading file: {e:#}")));
+                    let msg = format!("Failed reading file: {e:#}");
+                    save_and_emit_partial(
+                        existing_local.as_ref().map(|(l, ms)| (l.clone(), true, *ms)),
+                        "",
+                        0,
+                        &[],
+                        ScanRecordStatus::Failed,
+                        &msg,
+                        Some(msg.clone()),
+                    );
                     return;
                 }
                 Err(e) => {
-                    let _ = tx.send(GuiEvent::ScanFailed(format!("Hash task failed: {e:#}")));
+                    let msg = format!("Hash task failed: {e:#}");
+                    save_and_emit_partial(
+                        existing_local.as_ref().map(|(l, ms)| (l.clone(), true, *ms)),
+                        "",
+                        0,
+                        &[],
+                        ScanRecordStatus::Failed,
+                        &msg,
+                        Some(msg.clone()),
+                    );
                     return;
                 }
             };
             log(format!(
-                "HASH READY :: SHA-256 {}... — launching ALL scanners concurrently!",
-                &sha256[..16.min(sha256.len())]
+                "HASH READY :: SHA-256 {}... — launching {} scanners concurrently!",
+                &sha256[..16.min(sha256.len())],
+                remaining_providers.len() + usize::from(run_local_now)
             ));
 
-            // Launch Local PE & YARA-X AND all enabled cloud/offline scanners AT THE SAME TIME!
-            // Zero AI API calls run during scanning — AI runs ONCE at the end for the unified Summary
-            // (or on-demand when the user clicks "✦ AI" on any individual scanner).
+            // Save an initial InProgress checkpoint so even an unexpected app crash shows up in History!
+            {
+                let init_local = existing_local
+                    .as_ref()
+                    .map(|(l, _)| l.clone())
+                    .unwrap_or_else(|| minimal_local_report(&filepath, &sha256, size_bytes, "In progress"));
+                let init_bundle = build_merged_bundle(&sha256, &[]);
+                let init_analysis = build_incomplete_analysis(
+                    &init_local,
+                    &init_bundle,
+                    "incomplete",
+                    "Scan was interrupted before completing.",
+                );
+                let init_rs = ScanResumeState {
+                    filepath: filepath.display().to_string(),
+                    planned_providers: planned_providers.clone(),
+                    planned_local_enabled,
+                    local_completed: existing_local.is_some(),
+                    allow_upload,
+                    deep_vt: deep,
+                    force_rescan,
+                    failure_reason: None,
+                    ai_completed: false,
+                    batch_id: None,
+                };
+                let _ = save_reports_with_status(
+                    Some(&report_dir),
+                    &reports_dir,
+                    &init_local,
+                    &init_bundle,
+                    &init_analysis,
+                    &cfg.ai.primary_profile().display_label(0),
+                    "in_progress",
+                    false,
+                    ScanRecordStatus::InProgress,
+                    Some(&init_rs),
+                );
+            }
+
+            let collected_new: Arc<std::sync::Mutex<Vec<ScannerRunResult>>> =
+                Arc::new(std::sync::Mutex::new(Vec::new()));
+
             let tx_local = tx.clone();
             let fp_local = filepath.clone();
             let ctrl_local = control.clone();
+            let existing_local_clone = existing_local.clone();
             let local_fut = async move {
+                if let Some((prev_local, prev_ms)) = existing_local_clone {
+                    return (Ok((prev_local, true)), prev_ms);
+                }
                 let local_start = Instant::now();
-                let res = scan_local(fp_local, rules_dir, local_enabled, ctrl_local).await;
+                let res = scan_local(fp_local, rules_dir, planned_local_enabled, ctrl_local).await;
                 let elapsed_ms = local_start.elapsed().as_millis() as u64;
                 if let Ok((ref local, ran_deep)) = res {
                     let _ = tx_local.send(GuiEvent::LiveLocalDone(
@@ -530,8 +1420,9 @@ impl CyberScannerApp {
                 (res, elapsed_ms)
             };
 
+            let collected_for_cb = collected_new.clone();
             let multi_fut = async {
-                if cfg.scanners.enabled_providers().is_empty() {
+                if remaining_providers.is_empty() {
                     Ok(MultiScanBundle {
                         sha256: sha256.clone(),
                         results: vec![],
@@ -539,8 +1430,9 @@ impl CyberScannerApp {
                 } else {
                     let tx_cb = tx.clone();
                     let tx_res = tx.clone();
-                    collect_multi_scan_intelligence(
+                    collect_selected_scan_intelligence(
                         &cfg,
+                        remaining_providers.clone(),
                         &filepath,
                         &sha256,
                         size_bytes,
@@ -551,6 +1443,9 @@ impl CyberScannerApp {
                             let _ = tx_cb.send(GuiEvent::Phase(2, msg));
                         }),
                         Some(Arc::new(move |run: ScannerRunResult| {
+                            if let Ok(mut guard) = collected_for_cb.lock() {
+                                guard.push(run.clone());
+                            }
                             let _ = tx_res.send(GuiEvent::LiveScannerDone(Box::new(run)));
                         })),
                         Some(&control),
@@ -561,30 +1456,71 @@ impl CyberScannerApp {
 
             let ((local_res, local_elapsed_ms), bundle_res) = tokio::join!(local_fut, multi_fut);
 
+            let finished_new_snapshot: Vec<ScannerRunResult> = match &bundle_res {
+                Ok(b) => b.results.clone(),
+                Err(_) => collected_new
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default(),
+            };
+            let local_opt_so_far = local_res
+                .as_ref()
+                .ok()
+                .map(|(l, ran)| (l.clone(), *ran, local_elapsed_ms));
+
             if !control.ready().await {
-                stopped();
+                save_and_emit_partial(
+                    local_opt_so_far,
+                    &sha256,
+                    size_bytes,
+                    &finished_new_snapshot,
+                    ScanRecordStatus::Cancelled,
+                    "Scan cancelled by user. Partial results were saved — click Resume to continue.",
+                    None,
+                );
                 return;
             }
-            let (local, local_enabled) = match local_res {
+
+            let (local, local_completed) = match local_res {
                 Ok(l) => l,
                 Err(e) => {
-                    let _ = tx.send(GuiEvent::ScanFailed(format!("Local triage failed: {e:#}")));
+                    let msg = format!("Local triage failed: {e:#}");
+                    save_and_emit_partial(
+                        None,
+                        &sha256,
+                        size_bytes,
+                        &finished_new_snapshot,
+                        ScanRecordStatus::Failed,
+                        &msg,
+                        Some(msg.clone()),
+                    );
                     return;
                 }
             };
-            let mut bundle = match bundle_res {
+            let new_bundle = match bundle_res {
                 Ok(b) => b,
                 Err(e) => {
-                    let _ = tx.send(GuiEvent::ScanFailed(format!("Multi-scanner error: {e:#}")));
+                    let msg = format!("Multi-scanner error: {e:#}");
+                    save_and_emit_partial(
+                        Some((local, local_completed, local_elapsed_ms)),
+                        &sha256,
+                        size_bytes,
+                        &finished_new_snapshot,
+                        ScanRecordStatus::Failed,
+                        &msg,
+                        Some(msg.clone()),
+                    );
                     return;
                 }
             };
-            if !local_enabled && bundle.results.iter().all(ScannerRunResult::was_skipped) {
+
+            let mut bundle = build_merged_bundle(&sha256, &new_bundle.results);
+            if !local_completed && bundle.results.iter().all(ScannerRunResult::was_skipped) {
                 let _ = tx.send(GuiEvent::ScanStopped("All enabled scanners were skipped".into()));
                 return;
             }
 
-            // IOC Pivoting: query discovered external IPs, domains, and URLs against ThreatFox, URLhaus & OTX
+            // IOC Pivoting
             let tx_piv = tx.clone();
             let pivot_opt = control
                 .run(pivot_iocs_for_bundle(&cfg, &local, &mut bundle, |msg| {
@@ -593,7 +1529,15 @@ impl CyberScannerApp {
                 }))
                 .await;
             let Some(pivoted_providers) = pivot_opt else {
-                stopped();
+                save_and_emit_partial(
+                    Some((local, local_completed, local_elapsed_ms)),
+                    &sha256,
+                    size_bytes,
+                    &bundle.results,
+                    ScanRecordStatus::Cancelled,
+                    "Scan cancelled during IOC pivoting. All scanner telemetry was saved — click Resume to finish AI synthesis.",
+                    None,
+                );
                 return;
             };
             for p in pivoted_providers {
@@ -611,18 +1555,30 @@ impl CyberScannerApp {
                 comb.total()
             ));
 
-            // Phase 3: Single Unified Cross-Scanner AI Summary (uses full primary model, temperature 0.0)
+            // Phase 3: Unified Cross-Scanner AI Summary (with automatic multi-API failover!)
+            let active_ai_count = cfg.ai.active_chain().len();
+            let primary_label = cfg.ai.primary_profile().display_label(0);
             let _ = tx.send(GuiEvent::Phase(
                 3,
-                format!(
-                    "Synthesizing all scanner results with {}...",
-                    cfg.ai.provider.display_name()
-                ),
+                if active_ai_count > 1 {
+                    format!("Synthesizing results with {primary_label} (+{} backup APIs)...", active_ai_count - 1)
+                } else {
+                    format!("Synthesizing all scanner results with {primary_label}...")
+                },
             ));
             let mut analyst = match AiAnalyst::new(cfg.ai.timeout_secs) {
                 Ok(a) => a,
                 Err(e) => {
-                    let _ = tx.send(GuiEvent::ScanFailed(format!("AI client init failed: {e:#}")));
+                    let msg = format!("AI client init failed: {e:#}");
+                    save_and_emit_partial(
+                        Some((local, local_completed, local_elapsed_ms)),
+                        &sha256,
+                        size_bytes,
+                        &bundle.results,
+                        ScanRecordStatus::AiFailed,
+                        &msg,
+                        Some(msg.clone()),
+                    );
                     return;
                 }
             };
@@ -632,31 +1588,74 @@ impl CyberScannerApp {
                 }))
                 .await;
             let Some(ai_res) = ai_res else {
-                stopped();
+                save_and_emit_partial(
+                    Some((local, local_completed, local_elapsed_ms)),
+                    &sha256,
+                    size_bytes,
+                    &bundle.results,
+                    ScanRecordStatus::Cancelled,
+                    "Scan cancelled during AI synthesis. All scanner results were saved — click Resume to run AI synthesis.",
+                    None,
+                );
                 return;
             };
 
             let (analysis, model_used, compact_telemetry) = match ai_res {
                 Ok(r) => r,
                 Err(e) => {
-                    let _ = tx.send(GuiEvent::ScanFailed(format!("AI analysis error: {e:#}")));
+                    let msg = format!("AI analysis error: {e:#}");
+                    save_and_emit_partial(
+                        Some((local, local_completed, local_elapsed_ms)),
+                        &sha256,
+                        size_bytes,
+                        &bundle.results,
+                        ScanRecordStatus::AiFailed,
+                        &msg,
+                        Some(msg.clone()),
+                    );
                     return;
                 }
             };
+            let ai_provider = if analyst.active_provider_label.is_empty() {
+                primary_label
+            } else {
+                analyst.active_provider_label.clone()
+            };
             log(format!(
-                "PHASE 3 OK :: Verdict={} | Risk={}/100 | NonCrack={} | Model={}",
+                "PHASE 3 OK :: Verdict={} | Risk={}/100 | NonCrack={} | AI={} / {}",
                 analysis.verdict,
                 analysis.risk_score,
                 analysis.has_non_crack_behavior,
+                ai_provider,
                 model_used
             ));
 
             if !control.ready().await {
-                stopped();
+                save_and_emit_partial(
+                    Some((local, local_completed, local_elapsed_ms)),
+                    &sha256,
+                    size_bytes,
+                    &bundle.results,
+                    ScanRecordStatus::Cancelled,
+                    "Scan cancelled before final save.",
+                    None,
+                );
                 return;
             }
-            let ai_provider = cfg.ai.provider.as_str().to_string();
-            let saved = match save_reports(
+            let done_rs = ScanResumeState {
+                filepath: filepath.display().to_string(),
+                planned_providers,
+                planned_local_enabled,
+                local_completed,
+                allow_upload,
+                deep_vt: deep,
+                force_rescan,
+                failure_reason: None,
+                ai_completed: true,
+                batch_id: None,
+            };
+            let saved = match save_reports_with_status(
+                Some(&report_dir),
                 &reports_dir,
                 &local,
                 &bundle,
@@ -664,10 +1663,16 @@ impl CyberScannerApp {
                 &ai_provider,
                 &model_used,
                 cfg.preferences.save_to_desktop,
+                ScanRecordStatus::Completed,
+                Some(&done_rs),
             ) {
                 Ok(s) => s,
                 Err(e) => {
-                    let _ = tx.send(GuiEvent::ScanFailed(format!("Failed saving reports: {e:#}")));
+                    let _ = tx.send(GuiEvent::ScanFailed(
+                        format!("Failed saving reports: {e:#}"),
+                        Some(filepath),
+                        Some(report_dir),
+                    ));
                     return;
                 }
             };
@@ -679,7 +1684,7 @@ impl CyberScannerApp {
             let _ = tx.send(GuiEvent::ScanDone(Box::new(CompletedScan {
                 filepath: Some(filepath),
                 local,
-                local_enabled,
+                local_enabled: local_completed,
                 local_elapsed_ms,
                 bundle,
                 analysis,
@@ -688,12 +1693,14 @@ impl CyberScannerApp {
                 compact_telemetry,
                 report_dir: saved.dir,
                 html_path: saved.html,
+                scan_status: ScanRecordStatus::Completed,
+                resume_state: Some(done_rs),
             })));
         });
     }
 
     /// Re-scan the current file using ONLY one specific scanner tab (updates that tab + refreshes Summary).
-    fn start_single_scanner_scan(&mut self, idx: usize, provider: ScannerProvider) {
+    pub(super) fn start_single_scanner_scan(&mut self, idx: usize, provider: ScannerProvider) {
         if self.scan_control.is_some() {
             self.set_toast("A scan is already running...", NEON_AMBER);
             return;
@@ -727,7 +1734,7 @@ impl CyberScannerApp {
         self.toast = None;
 
         let tx = self.tx.clone();
-        let cfg = self.cfg.clone();
+        let cfg = self.cfg_for_ai_mission();
         let reports_dir = self.paths.reports_dir.clone();
         let allow_upload = !self.opt_no_upload;
         let deep = self.opt_deep;
@@ -783,6 +1790,7 @@ impl CyberScannerApp {
                 "[{short}] Complete — refreshing AI Summary..."
             )));
             let mut new_analysis = None;
+            let mut new_provider = None;
             let mut new_model = None;
             let mut new_dir = None;
             let mut new_html = None;
@@ -802,8 +1810,15 @@ impl CyberScannerApp {
                         let _ = tx.send(GuiEvent::ScanStopped("Scan cancelled".into()));
                         return;
                     }
-                    let ai_provider = cfg.ai.provider.as_str().to_string();
-                    if let Ok(saved) = save_reports(
+                    let ai_provider = if analyst.active_provider_label.is_empty() {
+                        cfg.ai.primary_profile().display_label(0)
+                    } else {
+                        analyst.active_provider_label.clone()
+                    };
+                    let existing_dir = (!cur.report_dir.as_os_str().is_empty())
+                        .then_some(cur.report_dir.as_path());
+                    if let Ok(saved) = save_reports_with_status(
+                        existing_dir,
                         &reports_dir,
                         &cur.local,
                         &updated_bundle,
@@ -811,11 +1826,14 @@ impl CyberScannerApp {
                         &ai_provider,
                         &mdl,
                         cfg.preferences.save_to_desktop,
+                        ScanRecordStatus::Completed,
+                        cur.resume_state.as_ref(),
                     ) {
                         new_dir = Some(saved.dir);
                         new_html = Some(saved.html);
                     }
                     new_analysis = Some(an);
+                    new_provider = Some(ai_provider);
                     new_model = Some(mdl);
                 }
             }
@@ -824,6 +1842,7 @@ impl CyberScannerApp {
                 idx,
                 result: sr,
                 analysis: new_analysis,
+                ai_provider: new_provider,
                 model_used: new_model,
                 compact_telemetry: compact,
                 report_dir: new_dir,
@@ -837,7 +1856,7 @@ impl CyberScannerApp {
         if self.ai_summarizing_targets.contains(&target) {
             return;
         }
-        let cfg = self.cfg.clone();
+        let cfg = self.cfg_for_ai_mission();
         let tx = self.tx.clone();
         match target {
             ScanTarget::LocalStatic => {
@@ -978,33 +1997,39 @@ impl CyberScannerApp {
             return;
         };
         self.chat_waiting = true;
+        self.chat_last_error = None;
+        self.chat_failed_question = None;
         self.chat_input.clear();
 
         let tx = self.tx.clone();
-        let cfg = self.cfg.clone();
+        let cfg = self.cfg_for_ai_mission();
         let compact = cur.compact_telemetry.clone();
         let init_analysis = cur.analysis.clone();
         let hist = self.chat_history.clone();
-        let active_model = cur.model_used.clone();
 
         self.rt.spawn(async move {
             match AiAnalyst::new(cfg.ai.timeout_secs) {
                 Ok(mut analyst) => {
-                    analyst.active_model = active_model;
                     match analyst
                         .ask_followup(&cfg, &q, &compact, &init_analysis, &hist)
                         .await
                     {
                         Ok(reply) => {
-                            let _ = tx.send(GuiEvent::ChatReply(q, reply));
+                            let prov = if analyst.active_provider_label.is_empty() {
+                                cfg.ai.primary_profile().display_label(0)
+                            } else {
+                                analyst.active_provider_label.clone()
+                            };
+                            let mdl = analyst.active_model.clone();
+                            let _ = tx.send(GuiEvent::ChatReply(q, reply, prov, mdl));
                         }
                         Err(e) => {
-                            let _ = tx.send(GuiEvent::ChatFailed(format!("{e:#}")));
+                            let _ = tx.send(GuiEvent::ChatFailed(q, format!("{e:#}")));
                         }
                     }
                 }
                 Err(e) => {
-                    let _ = tx.send(GuiEvent::ChatFailed(format!("{e:#}")));
+                    let _ = tx.send(GuiEvent::ChatFailed(q, format!("{e:#}")));
                 }
             }
         });
@@ -1056,7 +2081,10 @@ impl CyberScannerApp {
                         let mut m = HashMap::new();
                         m.insert(target, sum);
                         merge_live_scanner_summaries(&mut cur.analysis, &m);
-                        let _ = save_reports(
+                        let existing_dir = (!cur.report_dir.as_os_str().is_empty())
+                            .then_some(cur.report_dir.as_path());
+                        let _ = save_reports_with_status(
+                            existing_dir,
                             &self.paths.reports_dir,
                             &cur.local,
                             &cur.bundle,
@@ -1064,6 +2092,8 @@ impl CyberScannerApp {
                             &cur.ai_provider,
                             &cur.model_used,
                             false,
+                            cur.scan_status,
+                            cur.resume_state.as_ref(),
                         );
                     }
                     self.set_toast(format!("AI Summary ready for {}", target.label()), NEON_GREEN);
@@ -1084,6 +2114,7 @@ impl CyberScannerApp {
                         merge_live_scanner_summaries(&mut done.analysis, &self.live_scanner_ai);
                     }
                     self.scanning = false;
+                    self.ai_retrying = false;
                     self.scan_control = None;
                     self.scan_phase = 3;
                     self.live_local = None;
@@ -1091,13 +2122,57 @@ impl CyberScannerApp {
                     self.live_scanner_ai.clear();
                     self.live_finish_order.clear();
                     self.live_inspect = None;
+                    self.last_error = None;
+                    self.last_failed_target = None;
+                    self.last_failed_report_dir = None;
                     self.current = Some(*done);
                     self.result_tab = ResultTab::Summary;
                     self.history_items = load_scan_history(&self.paths.reports_dir);
                     self.set_toast("SCAN COMPLETE — SUMMARY READY (Scan Status tab kept open)", NEON_GREEN);
                 }
-                GuiEvent::ScanFailed(err) => {
+                GuiEvent::ScanPartialSaved(partial, banner_err) => {
+                    if let Some(started) = self.scan_started_at {
+                        self.last_scan_elapsed_secs = started.elapsed().as_secs();
+                    }
+                    if let Some(ref ctrl) = self.scan_control {
+                        self.last_scan_outcomes = ctrl.outcomes().into_iter().collect();
+                    }
+                    let status = partial.scan_status;
                     self.scanning = false;
+                    self.ai_retrying = false;
+                    self.scan_control = None;
+                    self.live_local = None;
+                    self.live_results.clear();
+                    self.live_finish_order.clear();
+                    self.live_scanner_ai.clear();
+                    self.ai_summarizing_targets.clear();
+                    self.live_inspect = None;
+                    self.last_failed_target = partial.filepath.clone();
+                    self.last_failed_report_dir = Some(partial.report_dir.clone());
+                    self.last_error = banner_err.clone();
+                    self.current = Some(*partial);
+                    self.result_tab = if status == ScanRecordStatus::Cancelled {
+                        ResultTab::ScanStatus
+                    } else {
+                        ResultTab::Summary
+                    };
+                    self.history_items = load_scan_history(&self.paths.reports_dir);
+                    if let Some(ref err) = banner_err {
+                        self.push_log(format!("ERROR :: {err}"));
+                        self.set_toast(
+                            "SCAN SAVED WITH ERROR — VIEW RESULTS OR CLICK RETRY",
+                            NEON_RED,
+                        );
+                    } else {
+                        self.set_toast(
+                            "SCAN CANCELLED — PARTIAL RESULTS SAVED (VIEW OR RESUME ANYTIME)",
+                            NEON_AMBER,
+                        );
+                    }
+                }
+                GuiEvent::ScanFailed(err, target_fp, report_dir) => {
+                    self.scanning = false;
+                    self.ai_retrying = false;
                     self.scan_control = None;
                     self.live_local = None;
                     self.live_results.clear();
@@ -1106,11 +2181,15 @@ impl CyberScannerApp {
                     self.ai_summarizing_targets.clear();
                     self.live_inspect = None;
                     self.last_error = Some(err.clone());
+                    self.last_failed_target = target_fp;
+                    self.last_failed_report_dir = report_dir;
+                    self.history_items = load_scan_history(&self.paths.reports_dir);
                     self.push_log(format!("ERROR :: {err}"));
-                    self.set_toast("SCAN FAILED — CHECK ERROR / API CONFIG", NEON_RED);
+                    self.set_toast("SCAN FAILED — CLICK RETRY OR CHECK API CONFIG", NEON_RED);
                 }
                 GuiEvent::ScanStopped(message) => {
                     self.scanning = false;
+                    self.ai_retrying = false;
                     self.single_scanning = None;
                     self.scan_control = None;
                     self.live_local = None;
@@ -1121,6 +2200,142 @@ impl CyberScannerApp {
                     self.live_inspect = None;
                     self.set_toast(message, NEON_AMBER);
                 }
+                GuiEvent::AiRetryDone {
+                    analysis,
+                    ai_provider,
+                    model_used,
+                    report_dir,
+                    html_path,
+                } => {
+                    self.ai_retrying = false;
+                    self.scan_control = None;
+                    self.last_error = None;
+                    if let Some(ref mut cur) = self.current {
+                        cur.analysis = analysis;
+                        cur.ai_provider = ai_provider;
+                        cur.model_used = model_used;
+                        cur.report_dir = report_dir;
+                        cur.html_path = html_path;
+                        cur.scan_status = ScanRecordStatus::Completed;
+                        if let Some(ref mut rs) = cur.resume_state {
+                            rs.ai_completed = true;
+                            rs.failure_reason = None;
+                        }
+                        if let Some(b_idx) = self.batch_active_idx {
+                            if let Some(item) = self.batch_items.get_mut(b_idx) {
+                                item.status = BatchItemStatus::Done(Box::new(cur.clone()));
+                            }
+                        }
+                    }
+                    self.persist_current_batch_audit();
+                    self.history_items = load_scan_history(&self.paths.reports_dir);
+                    self.result_tab = ResultTab::Summary;
+                    self.set_toast("AI analysis complete — Summary updated!", NEON_GREEN);
+                }
+                GuiEvent::AiRetryFailed(err) => {
+                    self.ai_retrying = false;
+                    self.scan_control = None;
+                    self.last_error = Some(err.clone());
+                    if let Some(ref mut cur) = self.current {
+                        cur.scan_status = ScanRecordStatus::AiFailed;
+                        if let Some(ref mut rs) = cur.resume_state {
+                            rs.failure_reason = Some(err.clone());
+                        }
+                    }
+                    self.history_items = load_scan_history(&self.paths.reports_dir);
+                    self.set_toast("AI retry failed — check error or add a backup AI API", NEON_RED);
+                }
+                GuiEvent::AiModelsLoaded(idx, mode, res) => {
+                    self.sync_ai_ui_vecs();
+                    if let Some(st) = self.ai_model_states.get_mut(idx) {
+                        st.loading = false;
+                        match res {
+                            Ok(models) => {
+                                let count = models.len();
+                                st.models = models.clone();
+                                st.loaded_mode = Some(mode);
+                                st.error = None;
+                                if let Some(prof) = self.cfg.ai.profiles.get_mut(idx) {
+                                    match mode {
+                                        ModelListMode::FreeOnly => {
+                                            prof.cached_free_models = models;
+                                            if prof.free_only
+                                                && !prof.model.trim().is_empty()
+                                                && !is_model_allowed_in_free_mode(prof, &prof.model)
+                                            {
+                                                prof.model.clear();
+                                            }
+                                        }
+                                        ModelListMode::AvailableOnly => {
+                                            prof.cached_available_models = models;
+                                        }
+                                    }
+                                    self.cfg.ai.sync_legacy_from_profiles();
+                                    let _ = save_config(&self.paths.config_path, &self.cfg);
+                                }
+                                let mode_lbl = match mode {
+                                    ModelListMode::AvailableOnly => "available",
+                                    ModelListMode::FreeOnly => "free ($0)",
+                                };
+                                self.set_toast(
+                                    format!(
+                                        "Loaded {count} {mode_lbl} models for AI API #{}",
+                                        idx + 1
+                                    ),
+                                    NEON_GREEN,
+                                );
+                            }
+                            Err(e) => {
+                                st.error = Some(e.clone());
+                                self.set_toast(format!("Failed loading models: {e}"), NEON_RED);
+                            }
+                        }
+                    }
+                }
+                GuiEvent::AiApiTested(idx, res) => {
+                    self.sync_ai_ui_vecs();
+                    let label = self
+                        .cfg
+                        .ai
+                        .profiles
+                        .get(idx)
+                        .map(|p| p.display_label(idx))
+                        .unwrap_or_else(|| format!("AI API #{}", idx + 1));
+                    if let Some(st) = self.ai_test_states.get_mut(idx) {
+                        st.testing = false;
+                        st.ok = Some(res.ok);
+                        st.elapsed_ms = res.elapsed_ms;
+                        st.message = res.message.clone();
+                    }
+                    if res.ok {
+                        self.set_toast(
+                            format!("✔ {label} OK ({}ms) — {}", res.elapsed_ms, res.model_tested),
+                            NEON_GREEN,
+                        );
+                    } else {
+                        self.set_toast(format!("✖ {label} test failed: {}", res.message), NEON_RED);
+                    }
+                }
+                GuiEvent::ScannerApiTested(idx, res) => {
+                    if let Some(st) = self.scanner_test_states.get_mut(idx) {
+                        st.testing = false;
+                        st.ok = Some(res.ok);
+                        st.elapsed_ms = res.elapsed_ms;
+                        st.message = res.message.clone();
+                    }
+                    let label = ScannerProvider::ALL
+                        .get(idx)
+                        .map(|p| p.short_label())
+                        .unwrap_or("Scanner");
+                    if res.ok {
+                        self.set_toast(
+                            format!("✔ {label} OK ({}ms) — {}", res.elapsed_ms, res.message),
+                            NEON_GREEN,
+                        );
+                    } else {
+                        self.set_toast(format!("✖ {label} test failed: {}", res.message), NEON_RED);
+                    }
+                }
                 GuiEvent::SingleStatus(msg) => {
                     if let Some((idx, _, started_at)) = self.single_scanning {
                         self.single_scanning = Some((idx, msg, started_at));
@@ -1130,6 +2345,7 @@ impl CyberScannerApp {
                     idx,
                     result,
                     analysis,
+                    ai_provider,
                     model_used,
                     compact_telemetry,
                     report_dir,
@@ -1145,6 +2361,10 @@ impl CyberScannerApp {
                         cur.compact_telemetry = compact_telemetry;
                         if let Some(an) = analysis {
                             cur.analysis = an;
+                            cur.scan_status = ScanRecordStatus::Completed;
+                        }
+                        if let Some(prov) = ai_provider {
+                            cur.ai_provider = prov;
                         }
                         if let Some(mdl) = model_used {
                             cur.model_used = mdl;
@@ -1179,33 +2399,43 @@ impl CyberScannerApp {
                     if let Some(item) = self.batch_items.get_mut(idx) {
                         item.status = BatchItemStatus::Done(done.clone());
                     }
-                    if self.current.is_none() {
+                    if self.current.is_none() || self.batch_active_idx == Some(idx) {
                         self.current = Some(*done);
                         self.batch_active_idx = Some(idx);
                         self.result_tab = ResultTab::Summary;
                     }
+                    self.persist_current_batch_audit();
                     self.history_items = load_scan_history(&self.paths.reports_dir);
                 }
-                GuiEvent::BatchItemFailed(idx, err) => {
+                GuiEvent::BatchItemAiFailed(idx, partial, err) => {
                     if let Some(item) = self.batch_items.get_mut(idx) {
-                        item.status = BatchItemStatus::Failed(err);
+                        item.status = BatchItemStatus::AiFailed(partial.clone(), err);
                     }
+                    if self.current.is_none() || self.batch_active_idx == Some(idx) {
+                        self.current = Some(*partial);
+                        self.batch_active_idx = Some(idx);
+                    }
+                    self.persist_current_batch_audit();
+                    self.history_items = load_scan_history(&self.paths.reports_dir);
+                }
+                GuiEvent::BatchItemFailed(idx, err, report_dir) => {
+                    if let Some(item) = self.batch_items.get_mut(idx) {
+                        item.status = BatchItemStatus::Failed(err, report_dir);
+                    }
+                    self.persist_current_batch_audit();
+                    self.history_items = load_scan_history(&self.paths.reports_dir);
                 }
                 GuiEvent::BatchItemSkipped(idx) => {
                     if let Some(item) = self.batch_items.get_mut(idx) {
                         item.status = BatchItemStatus::Skipped;
                     }
+                    self.persist_current_batch_audit();
                 }
                 GuiEvent::BatchAllDone => {
                     self.batch_running = false;
                     let cancelled = self.scan_control.take().is_some_and(|control| {
                         control.state() == ScanState::Cancelled
                     });
-                    let done_n = self
-                        .batch_items
-                        .iter()
-                        .filter(|i| matches!(i.status, BatchItemStatus::Done(_)))
-                        .count();
                     if cancelled {
                         for item in &mut self.batch_items {
                             if matches!(item.status, BatchItemStatus::Queued | BatchItemStatus::Scanning) {
@@ -1213,16 +2443,46 @@ impl CyberScannerApp {
                             }
                         }
                     }
-                    let outcome = if cancelled { "cancelled" } else { "complete" };
-                    self.batch_status = format!("Folder audit {outcome} ({done_n}/{} scanned)", self.batch_items.len());
-                    self.set_toast(self.batch_status.clone(), if cancelled { NEON_AMBER } else { NEON_GREEN });
+                    let done_n = self
+                        .batch_items
+                        .iter()
+                        .filter(|i| matches!(i.status, BatchItemStatus::Done(_)))
+                        .count();
+                    let failed_n = self
+                        .batch_items
+                        .iter()
+                        .filter(|i| matches!(i.status, BatchItemStatus::Failed(_, _) | BatchItemStatus::AiFailed(_, _)))
+                        .count();
+                    let outcome = if cancelled {
+                        "cancelled — click Resume Audit to continue"
+                    } else if failed_n > 0 {
+                        "finished with errors — click Retry Failed"
+                    } else {
+                        "complete"
+                    };
+                    self.batch_status = format!(
+                        "Folder audit {outcome} ({done_n}/{} done{})",
+                        self.batch_items.len(),
+                        if failed_n > 0 { format!(", {failed_n} failed") } else { String::new() }
+                    );
+                    self.persist_current_batch_audit();
+                    self.history_items = load_scan_history(&self.paths.reports_dir);
+                    self.set_toast(
+                        self.batch_status.clone(),
+                        if cancelled || failed_n > 0 { NEON_AMBER } else { NEON_GREEN },
+                    );
                 }
-                GuiEvent::ChatReply(q, a) => {
+                GuiEvent::ChatReply(q, a, prov, mdl) => {
                     self.chat_waiting = false;
+                    self.chat_last_error = None;
+                    self.chat_failed_question = None;
+                    self.chat_last_engine = Some(format!("{prov} / {mdl}"));
                     self.chat_history.push((q, a));
                 }
-                GuiEvent::ChatFailed(e) => {
+                GuiEvent::ChatFailed(q, e) => {
                     self.chat_waiting = false;
+                    self.chat_last_error = Some(e.clone());
+                    self.chat_failed_question = Some(q);
                     self.set_toast(format!("AI Chat error: {e}"), NEON_RED);
                 }
             }
@@ -1335,6 +2595,150 @@ impl CyberScannerApp {
         }
     }
 
+    fn persist_current_batch_audit(&self) {
+        let Some(ref batch_dir) = self.batch_dir else {
+            return;
+        };
+        if self.batch_items.is_empty() {
+            return;
+        }
+        let any_scanning = self.batch_running;
+        let any_cancelled = self
+            .batch_items
+            .iter()
+            .any(|i| matches!(i.status, BatchItemStatus::Cancelled | BatchItemStatus::Queued));
+        let any_failed = self.batch_items.iter().any(|i| {
+            matches!(
+                i.status,
+                BatchItemStatus::Failed(_, _) | BatchItemStatus::AiFailed(_, _)
+            )
+        });
+        let any_done = self
+            .batch_items
+            .iter()
+            .any(|i| matches!(i.status, BatchItemStatus::Done(_)));
+
+        let status = if any_scanning {
+            ScanRecordStatus::InProgress
+        } else if any_cancelled {
+            ScanRecordStatus::Cancelled
+        } else if any_failed {
+            if any_done {
+                ScanRecordStatus::Incomplete
+            } else {
+                ScanRecordStatus::Failed
+            }
+        } else {
+            ScanRecordStatus::Completed
+        };
+
+        let items: Vec<SavedBatchItem> = self
+            .batch_items
+            .iter()
+            .map(|item| {
+                let rel_report_name = |dir: &Path| -> Option<String> {
+                    dir.file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .or_else(|| Some(dir.display().to_string()))
+                };
+                match &item.status {
+                    BatchItemStatus::Queued => SavedBatchItem {
+                        path: item.path.display().to_string(),
+                        rel_label: item.rel_label.clone(),
+                        status: BatchItemPersistedStatus::Queued,
+                        report_dir: None,
+                        verdict: None,
+                        risk_score: None,
+                        error: None,
+                    },
+                    BatchItemStatus::Scanning => SavedBatchItem {
+                        path: item.path.display().to_string(),
+                        rel_label: item.rel_label.clone(),
+                        status: BatchItemPersistedStatus::Scanning,
+                        report_dir: None,
+                        verdict: None,
+                        risk_score: None,
+                        error: None,
+                    },
+                    BatchItemStatus::Cancelled => SavedBatchItem {
+                        path: item.path.display().to_string(),
+                        rel_label: item.rel_label.clone(),
+                        status: BatchItemPersistedStatus::Cancelled,
+                        report_dir: None,
+                        verdict: None,
+                        risk_score: None,
+                        error: None,
+                    },
+                    BatchItemStatus::Skipped => SavedBatchItem {
+                        path: item.path.display().to_string(),
+                        rel_label: item.rel_label.clone(),
+                        status: BatchItemPersistedStatus::Skipped,
+                        report_dir: None,
+                        verdict: None,
+                        risk_score: None,
+                        error: None,
+                    },
+                    BatchItemStatus::Done(comp) => SavedBatchItem {
+                        path: item.path.display().to_string(),
+                        rel_label: item.rel_label.clone(),
+                        status: BatchItemPersistedStatus::Done,
+                        report_dir: rel_report_name(&comp.report_dir),
+                        verdict: Some(comp.analysis.verdict.clone()),
+                        risk_score: Some(comp.analysis.risk_score),
+                        error: None,
+                    },
+                    BatchItemStatus::AiFailed(comp, err) => SavedBatchItem {
+                        path: item.path.display().to_string(),
+                        rel_label: item.rel_label.clone(),
+                        status: BatchItemPersistedStatus::AiFailed,
+                        report_dir: rel_report_name(&comp.report_dir),
+                        verdict: Some("AI_FAILED".into()),
+                        risk_score: Some(comp.analysis.risk_score),
+                        error: Some(err.clone()),
+                    },
+                    BatchItemStatus::Failed(err, dir_opt) => SavedBatchItem {
+                        path: item.path.display().to_string(),
+                        rel_label: item.rel_label.clone(),
+                        status: BatchItemPersistedStatus::Failed,
+                        report_dir: dir_opt.as_deref().and_then(rel_report_name),
+                        verdict: None,
+                        risk_score: None,
+                        error: Some(err.clone()),
+                    },
+                }
+            })
+            .collect();
+
+        let id = batch_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "folder_audit".into());
+        let audit = SavedBatchAudit {
+            id,
+            folder_name: self
+                .batch_folder_name
+                .clone()
+                .unwrap_or_else(|| "Folder".into()),
+            folder_path: self
+                .batch_folder_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            started_at: if self.batch_started_at_iso.is_empty() {
+                Local::now().to_rfc3339()
+            } else {
+                self.batch_started_at_iso.clone()
+            },
+            updated_at: Local::now().to_rfc3339(),
+            status,
+            scanners_label: self.cfg.enabled_scanner_summary(),
+            allow_upload: self.batch_allow_upload,
+            deep_vt: self.batch_deep,
+            items,
+        };
+        let _ = save_batch_audit(batch_dir, &audit);
+    }
+
     fn start_folder_scan(&mut self, folder: PathBuf) {
         if self.scan_control.is_some() {
             self.set_toast("A scan or folder audit is already running...", NEON_AMBER);
@@ -1361,7 +2765,14 @@ impl CyberScannerApp {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| folder.display().to_string());
 
+        let batch_dir = allocate_batch_dir(&self.paths.reports_dir, &folder_name)
+            .unwrap_or_else(|_| self.paths.reports_dir.join("folder_audit"));
+        self.batch_dir = Some(batch_dir);
         self.batch_folder_name = Some(folder_name.clone());
+        self.batch_folder_path = Some(folder);
+        self.batch_started_at_iso = Local::now().to_rfc3339();
+        self.batch_allow_upload = !self.opt_no_upload;
+        self.batch_deep = self.opt_deep;
         self.batch_items = targets
             .iter()
             .map(|(p, rel)| BatchItem {
@@ -1370,35 +2781,118 @@ impl CyberScannerApp {
                 status: BatchItemStatus::Queued,
             })
             .collect();
-        self.batch_running = true;
-        self.batch_started_at = Some(Instant::now());
         self.batch_active_idx = None;
-        self.batch_status = format!("Queued {} files from {folder_name}...", self.batch_items.len());
         self.current = None;
         self.last_error = None;
         self.page = SidebarPage::Dashboard;
         self.result_tab = ResultTab::Summary;
 
-        let cfg = self.cfg.clone();
+        let all_indices: Vec<usize> = (0..self.batch_items.len()).collect();
+        self.run_batch_indices(all_indices);
+    }
+
+    fn resume_folder_audit(&mut self) {
+        let indices: Vec<usize> = self
+            .batch_items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| {
+                matches!(item.status, BatchItemStatus::Cancelled | BatchItemStatus::Queued).then_some(i)
+            })
+            .collect();
+        if indices.is_empty() {
+            self.set_toast("No cancelled or queued files left to resume.", NEON_AMBER);
+            return;
+        }
+        self.run_batch_indices(indices);
+    }
+
+    fn retry_failed_batch_items(&mut self) {
+        let indices: Vec<usize> = self
+            .batch_items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| {
+                matches!(
+                    item.status,
+                    BatchItemStatus::Failed(_, _) | BatchItemStatus::AiFailed(_, _)
+                )
+                .then_some(i)
+            })
+            .collect();
+        if indices.is_empty() {
+            self.set_toast("No failed files to retry in this folder audit.", NEON_AMBER);
+            return;
+        }
+        self.run_batch_indices(indices);
+    }
+
+    fn retry_single_batch_item(&mut self, idx: usize) {
+        if idx < self.batch_items.len() {
+            self.run_batch_indices(vec![idx]);
+        }
+    }
+
+    fn run_batch_indices(&mut self, indices: Vec<usize>) {
+        if self.scan_control.is_some() {
+            self.set_toast("A scan or folder audit is already running...", NEON_AMBER);
+            return;
+        }
+        if indices.is_empty() {
+            return;
+        }
+
+        // Capture any preserved AI-failed partial scans BEFORE marking them Queued, so we can smart-retry AI only!
+        let mut work_items: Vec<(usize, PathBuf, String, Option<CompletedScan>)> = Vec::new();
+        for idx in indices {
+            if let Some(item) = self.batch_items.get_mut(idx) {
+                let ai_retry_seed = match &item.status {
+                    BatchItemStatus::AiFailed(comp, _) => Some((**comp).clone()),
+                    _ => None,
+                };
+                item.status = BatchItemStatus::Queued;
+                work_items.push((idx, item.path.clone(), item.rel_label.clone(), ai_retry_seed));
+            }
+        }
+
+        let folder_name = self
+            .batch_folder_name
+            .clone()
+            .unwrap_or_else(|| "Folder".into());
+        self.batch_running = true;
+        self.batch_started_at = Some(Instant::now());
+        self.batch_status = format!("Processing {} files from {folder_name}...", work_items.len());
+        self.persist_current_batch_audit();
+        self.history_items = load_scan_history(&self.paths.reports_dir);
+
+        let cfg = self.cfg_for_ai_mission();
         let rules_dir = self.paths.rules_dir.clone();
         let reports_dir = self.paths.reports_dir.clone();
-        let allow_upload = !self.opt_no_upload;
-        let deep = self.opt_deep;
+        let allow_upload = self.batch_allow_upload;
+        let deep = self.batch_deep;
+        let batch_id = self
+            .batch_dir
+            .as_ref()
+            .and_then(|d| d.file_name())
+            .map(|n| n.to_string_lossy().to_string());
         let tx = self.tx.clone();
         let control = self.begin_scan_control();
 
         self.rt.spawn(async move {
             let local_enabled = cfg.preferences.enable_local_pe_yarax;
+            let planned_providers = cfg.scanners.enabled_providers();
             let sem = Arc::new(tokio::sync::Semaphore::new(3));
             let mut join_set = tokio::task::JoinSet::new();
 
-            for (idx, (filepath, rel_label)) in targets.into_iter().enumerate() {
+            for (idx, filepath, rel_label, ai_retry_seed) in work_items {
                 let sem_c = sem.clone();
                 let cfg_c = cfg.clone();
                 let rules_c = rules_dir.clone();
                 let reports_c = reports_dir.clone();
                 let tx_c = tx.clone();
                 let ctrl_c = control.clone();
+                let planned_c = planned_providers.clone();
+                let batch_id_c = batch_id.clone();
 
                 join_set.spawn(async move {
                     let Ok(_permit) = sem_c.acquire_owned().await else {
@@ -1408,6 +2902,80 @@ impl CyberScannerApp {
                         return;
                     }
                     let _ = tx_c.send(GuiEvent::BatchItemStarted(idx, rel_label.clone()));
+
+                    // Fast smart-retry path: if all scanners already succeeded previously and only AI failed,
+                    // re-run ONLY AI synthesis on the saved telemetry!
+                    if let Some(prev) = ai_retry_seed {
+                        let mut analyst = match AiAnalyst::new(cfg_c.ai.timeout_secs) {
+                            Ok(a) => a,
+                            Err(e) => {
+                                let _ = tx_c.send(GuiEvent::BatchItemAiFailed(
+                                    idx,
+                                    Box::new(prev),
+                                    format!("AI init error: {e:#}"),
+                                ));
+                                return;
+                            }
+                        };
+                        let outcome = ctrl_c
+                            .run(analyst.analyze(&cfg_c, &prev.local, &prev.bundle, |_| {}))
+                            .await;
+                        match outcome {
+                            None => return,
+                            Some(Ok((analysis, model_used, compact_telemetry))) => {
+                                let ai_provider = if analyst.active_provider_label.is_empty() {
+                                    cfg_c.ai.primary_profile().display_label(0)
+                                } else {
+                                    analyst.active_provider_label.clone()
+                                };
+                                let mut rs = prev.resume_state.clone().unwrap_or_default();
+                                rs.ai_completed = true;
+                                rs.failure_reason = None;
+                                let existing_dir = (!prev.report_dir.as_os_str().is_empty())
+                                    .then_some(prev.report_dir.as_path());
+                                if let Ok(saved) = save_reports_with_status(
+                                    existing_dir,
+                                    &reports_c,
+                                    &prev.local,
+                                    &prev.bundle,
+                                    &analysis,
+                                    &ai_provider,
+                                    &model_used,
+                                    false,
+                                    ScanRecordStatus::Completed,
+                                    Some(&rs),
+                                ) {
+                                    let _ = tx_c.send(GuiEvent::BatchItemDone(
+                                        idx,
+                                        Box::new(CompletedScan {
+                                            filepath: prev.filepath,
+                                            local: prev.local,
+                                            local_enabled: prev.local_enabled,
+                                            local_elapsed_ms: prev.local_elapsed_ms,
+                                            bundle: prev.bundle,
+                                            analysis,
+                                            ai_provider,
+                                            model_used,
+                                            compact_telemetry,
+                                            report_dir: saved.dir,
+                                            html_path: saved.html,
+                                            scan_status: ScanRecordStatus::Completed,
+                                            resume_state: Some(rs),
+                                        }),
+                                    ));
+                                }
+                                return;
+                            }
+                            Some(Err(e)) => {
+                                let _ = tx_c.send(GuiEvent::BatchItemAiFailed(
+                                    idx,
+                                    Box::new(prev),
+                                    format!("AI error: {e:#}"),
+                                ));
+                                return;
+                            }
+                        }
+                    }
 
                     let fp_hash = filepath.clone();
                     let hash_res = ctrl_c
@@ -1419,16 +2987,23 @@ impl CyberScannerApp {
                         None => return,
                         Some(Ok(Ok(pair))) => pair,
                         Some(Ok(Err(e))) => {
-                            let _ = tx_c.send(GuiEvent::BatchItemFailed(idx, format!("Read error: {e:#}")));
+                            let _ = tx_c.send(GuiEvent::BatchItemFailed(
+                                idx,
+                                format!("Read error: {e:#}"),
+                                None,
+                            ));
                             return;
                         }
                         Some(Err(e)) => {
-                            let _ = tx_c.send(GuiEvent::BatchItemFailed(idx, format!("Hash error: {e:#}")));
+                            let _ = tx_c.send(GuiEvent::BatchItemFailed(
+                                idx,
+                                format!("Hash error: {e:#}"),
+                                None,
+                            ));
                             return;
                         }
                     };
 
-                    // Run Local PE/YARA-X + all enabled cloud/offline scanners AT THE SAME TIME per file!
                     let fp_local = filepath.clone();
                     let ctrl_local = ctrl_c.clone();
                     let local_fut = async move {
@@ -1450,15 +3025,16 @@ impl CyberScannerApp {
                     };
 
                     let multi_fut = async {
-                        if cfg_c.scanners.enabled_providers().is_empty() {
+                        if planned_c.is_empty() {
                             Some(Ok(MultiScanBundle {
                                 sha256: sha256.clone(),
                                 results: vec![],
                             }))
                         } else {
                             ctrl_c
-                                .run(collect_multi_scan_intelligence(
+                                .run(collect_selected_scan_intelligence(
                                     &cfg_c,
+                                    planned_c.clone(),
                                     &filepath,
                                     &sha256,
                                     size_bytes,
@@ -1481,11 +3057,19 @@ impl CyberScannerApp {
                     let (local, local_ran) = match local_join {
                         Ok(Ok(r)) => r,
                         Ok(Err(e)) => {
-                            let _ = tx_c.send(GuiEvent::BatchItemFailed(idx, format!("Static error: {e:#}")));
+                            let _ = tx_c.send(GuiEvent::BatchItemFailed(
+                                idx,
+                                format!("Static error: {e:#}"),
+                                None,
+                            ));
                             return;
                         }
                         Err(e) => {
-                            let _ = tx_c.send(GuiEvent::BatchItemFailed(idx, format!("Static join error: {e:#}")));
+                            let _ = tx_c.send(GuiEvent::BatchItemFailed(
+                                idx,
+                                format!("Static join error: {e:#}"),
+                                None,
+                            ));
                             return;
                         }
                     };
@@ -1493,7 +3077,11 @@ impl CyberScannerApp {
                         None => return,
                         Some(Ok(b)) => b,
                         Some(Err(e)) => {
-                            let _ = tx_c.send(GuiEvent::BatchItemFailed(idx, format!("Scanner error: {e:#}")));
+                            let _ = tx_c.send(GuiEvent::BatchItemFailed(
+                                idx,
+                                format!("Scanner error: {e:#}"),
+                                None,
+                            ));
                             return;
                         }
                     };
@@ -1509,19 +3097,75 @@ impl CyberScannerApp {
                     {
                         return;
                     }
+
+                    let save_ai_failed = |err_msg: String| {
+                        let fallback =
+                            build_incomplete_analysis(&local, &bundle, "ai_failed", &err_msg);
+                        let rs = ScanResumeState {
+                            filepath: filepath.display().to_string(),
+                            planned_providers: planned_c.clone(),
+                            planned_local_enabled: local_enabled,
+                            local_completed: local_ran,
+                            allow_upload,
+                            deep_vt: deep,
+                            force_rescan: false,
+                            failure_reason: Some(err_msg.clone()),
+                            ai_completed: false,
+                            batch_id: batch_id_c.clone(),
+                        };
+                        let ai_label = cfg_c.ai.primary_profile().display_label(0);
+                        let (dir_out, html_out) = match save_reports_with_status(
+                            None,
+                            &reports_c,
+                            &local,
+                            &bundle,
+                            &fallback,
+                            &ai_label,
+                            "failed",
+                            false,
+                            ScanRecordStatus::AiFailed,
+                            Some(&rs),
+                        ) {
+                            Ok(s) => (s.dir, s.html),
+                            Err(_) => (PathBuf::new(), PathBuf::new()),
+                        };
+                        let compact = build_compact_telemetry(&local, &bundle);
+                        let _ = tx_c.send(GuiEvent::BatchItemAiFailed(
+                            idx,
+                            Box::new(CompletedScan {
+                                filepath: Some(filepath.clone()),
+                                local: local.clone(),
+                                local_enabled: local_ran,
+                                local_elapsed_ms,
+                                bundle: bundle.clone(),
+                                analysis: fallback,
+                                ai_provider: ai_label,
+                                model_used: "failed".into(),
+                                compact_telemetry: compact,
+                                report_dir: dir_out,
+                                html_path: html_out,
+                                scan_status: ScanRecordStatus::AiFailed,
+                                resume_state: Some(rs),
+                            }),
+                            err_msg,
+                        ));
+                    };
+
                     let mut analyst = match AiAnalyst::new(cfg_c.ai.timeout_secs) {
                         Ok(a) => a,
                         Err(e) => {
-                            let _ = tx_c.send(GuiEvent::BatchItemFailed(idx, format!("AI init error: {e:#}")));
+                            save_ai_failed(format!("AI init error: {e:#}"));
                             return;
                         }
                     };
-                    let outcome = ctrl_c.run(analyst.analyze(&cfg_c, &local, &bundle, |_| {})).await;
+                    let outcome = ctrl_c
+                        .run(analyst.analyze(&cfg_c, &local, &bundle, |_| {}))
+                        .await;
                     let (analysis, model_used, compact_telemetry) = match outcome {
                         None => return,
                         Some(Ok(r)) => r,
                         Some(Err(e)) => {
-                            let _ = tx_c.send(GuiEvent::BatchItemFailed(idx, format!("AI error: {e:#}")));
+                            save_ai_failed(format!("AI error: {e:#}"));
                             return;
                         }
                     };
@@ -1529,8 +3173,25 @@ impl CyberScannerApp {
                     if !ctrl_c.ready().await {
                         return;
                     }
-                    let ai_provider = cfg_c.ai.provider.as_str().to_string();
-                    let saved = match save_reports(
+                    let ai_provider = if analyst.active_provider_label.is_empty() {
+                        cfg_c.ai.primary_profile().display_label(0)
+                    } else {
+                        analyst.active_provider_label.clone()
+                    };
+                    let done_rs = ScanResumeState {
+                        filepath: filepath.display().to_string(),
+                        planned_providers: planned_c,
+                        planned_local_enabled: local_enabled,
+                        local_completed: local_ran,
+                        allow_upload,
+                        deep_vt: deep,
+                        force_rescan: false,
+                        failure_reason: None,
+                        ai_completed: true,
+                        batch_id: batch_id_c,
+                    };
+                    let saved = match save_reports_with_status(
+                        None,
                         &reports_c,
                         &local,
                         &bundle,
@@ -1538,10 +3199,16 @@ impl CyberScannerApp {
                         &ai_provider,
                         &model_used,
                         false,
+                        ScanRecordStatus::Completed,
+                        Some(&done_rs),
                     ) {
                         Ok(s) => s,
                         Err(e) => {
-                            let _ = tx_c.send(GuiEvent::BatchItemFailed(idx, format!("Report error: {e:#}")));
+                            let _ = tx_c.send(GuiEvent::BatchItemFailed(
+                                idx,
+                                format!("Report error: {e:#}"),
+                                None,
+                            ));
                             return;
                         }
                     };
@@ -1560,6 +3227,8 @@ impl CyberScannerApp {
                             compact_telemetry,
                             report_dir: saved.dir,
                             html_path: saved.html,
+                            scan_status: ScanRecordStatus::Completed,
+                            resume_state: Some(done_rs),
                         }),
                     ));
                 });
@@ -1570,80 +3239,237 @@ impl CyberScannerApp {
         });
     }
 
-    fn load_history_into_hud(&mut self, entry: &HistoryEntry) {
+    fn load_file_report_from_dir(dir: &Path) -> Option<CompletedScan> {
+        let json_path = dir.join("vt_full_report.json");
+        let html_path = dir.join("report.html");
+        let raw = fs::read_to_string(&json_path).ok()?;
+        let v: Value = serde_json::from_str(&raw).ok()?;
+
+        let local = v
+            .get("local_static")
+            .and_then(|x| serde_json::from_value::<LocalStaticReport>(x.clone()).ok())?;
+        let bundle = v
+            .get("multi_scanner")
+            .and_then(|x| serde_json::from_value::<MultiScanBundle>(x.clone()).ok())
+            .or_else(|| {
+                let single = v.get("cloud_scanner").and_then(|x| {
+                    serde_json::from_value::<crate::scanner::ScanIntelligence>(x.clone()).ok()
+                })?;
+                Some(MultiScanBundle {
+                    sha256: single.sha256.clone(),
+                    results: vec![ScannerRunResult {
+                        provider: ScannerProvider::Virustotal,
+                        provider_name: single.provider.clone(),
+                        short_label: single.provider.clone(),
+                        intel: Some(single),
+                        error: None,
+                        elapsed_ms: 0,
+                    }],
+                })
+            })?;
+
+        let mut scan_status: ScanRecordStatus = v
+            .get("scan_status")
+            .and_then(|x| serde_json::from_value(x.clone()).ok())
+            .unwrap_or(ScanRecordStatus::Completed);
+        if scan_status == ScanRecordStatus::InProgress {
+            scan_status = ScanRecordStatus::Incomplete;
+        }
+        let resume_state: Option<ScanResumeState> = v
+            .get("resume_state")
+            .and_then(|x| serde_json::from_value(x.clone()).ok());
+
+        let analysis = v
+            .get("ai_analysis")
+            .and_then(|x| serde_json::from_value::<ThreatAnalysisResult>(x.clone()).ok())
+            .unwrap_or_else(|| {
+                let reason = resume_state
+                    .as_ref()
+                    .and_then(|r| r.failure_reason.as_deref())
+                    .unwrap_or("Saved without completed AI analysis.");
+                build_incomplete_analysis(&local, &bundle, "incomplete", reason)
+            });
+
+        let ai_provider = v
+            .get("ai_provider")
+            .and_then(|x| x.as_str())
+            .unwrap_or("gemini")
+            .to_string();
+        let model_used = v
+            .get("ai_model")
+            .and_then(|x| x.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let compact_telemetry = build_compact_telemetry(&local, &bundle);
+        let fp = resume_state
+            .as_ref()
+            .map(|r| PathBuf::from(&r.filepath))
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| PathBuf::from(&local.file_path));
+        let local_enabled = resume_state
+            .as_ref()
+            .map(|r| r.planned_local_enabled)
+            .unwrap_or_else(|| local.yarax.available || local.pe_analysis.is_some());
+
+        Some(CompletedScan {
+            filepath: if fp.is_file() { Some(fp) } else { None },
+            local,
+            local_enabled,
+            local_elapsed_ms: 0,
+            bundle,
+            analysis,
+            ai_provider,
+            model_used,
+            compact_telemetry,
+            report_dir: dir.to_path_buf(),
+            html_path,
+            scan_status,
+            resume_state,
+        })
+    }
+
+    fn load_history_file_into_hud(&mut self, dir: &Path, html_path: &Path, label: &str) -> Option<CompletedScan> {
         if self.single_scanning.is_some() {
             self.set_toast("Finish or cancel the current scan before opening a saved result", NEON_AMBER);
+            return None;
+        }
+        match Self::load_file_report_from_dir(dir) {
+            Some(scan) => {
+                let status = scan.scan_status;
+                self.last_error = if status.is_failed() {
+                    scan.resume_state
+                        .as_ref()
+                        .and_then(|rs| rs.failure_reason.clone())
+                } else {
+                    None
+                };
+                self.last_failed_target = scan.filepath.clone();
+                self.last_failed_report_dir = Some(scan.report_dir.clone());
+                self.current = Some(scan.clone());
+                self.chat_history.clear();
+                self.chat_last_error = None;
+                self.chat_failed_question = None;
+                self.page = SidebarPage::Dashboard;
+                self.result_tab = if status.can_resume() {
+                    ResultTab::ScanStatus
+                } else {
+                    ResultTab::Summary
+                };
+                self.set_toast(format!("Loaded {label} ({})", status.badge_label()), NEON_CYAN);
+                Some(scan)
+            }
+            None => {
+                if html_path.is_file() {
+                    self.set_toast("Opening legacy HTML report", NEON_AMBER);
+                    let _ = open::that(html_path);
+                } else {
+                    self.set_toast("Failed to read report JSON", NEON_RED);
+                }
+                None
+            }
+        }
+    }
+
+    fn load_folder_audit_from_history(
+        &mut self,
+        dir: &Path,
+        audit: &SavedBatchAudit,
+        auto_action: Option<&str>,
+    ) {
+        if self.scan_control.is_some() {
+            self.set_toast("Finish or cancel the active scan before opening a folder audit", NEON_AMBER);
             return;
         }
-        match fs::read_to_string(&entry.json_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        {
-            Some(v) => {
-                let local = v
-                    .get("local_static")
-                    .and_then(|x| serde_json::from_value::<LocalStaticReport>(x.clone()).ok());
-                let analysis = v
-                    .get("ai_analysis")
-                    .and_then(|x| serde_json::from_value::<ThreatAnalysisResult>(x.clone()).ok());
-                // Support both new multi_scanner bundle and legacy single cloud_scanner reports
-                let bundle = v
-                    .get("multi_scanner")
-                    .and_then(|x| serde_json::from_value::<MultiScanBundle>(x.clone()).ok())
-                    .or_else(|| {
-                        let single = v.get("cloud_scanner").and_then(|x| {
-                            serde_json::from_value::<crate::scanner::ScanIntelligence>(x.clone()).ok()
-                        })?;
-                        Some(MultiScanBundle {
-                            sha256: single.sha256.clone(),
-                            results: vec![ScannerRunResult {
-                                provider: ScannerProvider::Virustotal,
-                                provider_name: single.provider.clone(),
-                                short_label: single.provider.clone(),
-                                intel: Some(single),
-                                error: None,
-                                elapsed_ms: 0,
-                            }],
-                        })
-                    });
+        self.batch_dir = Some(dir.to_path_buf());
+        self.batch_folder_name = Some(audit.folder_name.clone());
+        self.batch_folder_path = (!audit.folder_path.is_empty()).then(|| PathBuf::from(&audit.folder_path));
+        self.batch_started_at_iso = audit.started_at.clone();
+        self.batch_allow_upload = audit.allow_upload;
+        self.batch_deep = audit.deep_vt;
+        self.batch_running = false;
+        self.batch_active_idx = None;
+        self.last_error = None;
 
-                if let (Some(local), Some(bundle), Some(analysis)) = (local, bundle, analysis) {
-                    let ai_provider = v
-                        .get("ai_provider")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("gemini")
-                        .to_string();
-                    let model_used = v
-                        .get("ai_model")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("unknown")
-                        .to_string();
-                    let compact_telemetry = build_compact_telemetry(&local, &bundle);
-                    let fp = PathBuf::from(&local.file_path);
-                    let local_enabled = local.yarax.available || local.pe_analysis.is_some();
-                    self.current = Some(CompletedScan {
-                        filepath: if fp.is_file() { Some(fp) } else { None },
-                        local,
-                        local_enabled,
-                        local_elapsed_ms: 0,
-                        bundle,
-                        analysis,
-                        ai_provider,
-                        model_used,
-                        compact_telemetry,
-                        report_dir: entry.dir.clone(),
-                        html_path: entry.html_path.clone(),
-                    });
-                    self.chat_history.clear();
-                    self.page = SidebarPage::Dashboard;
-                    self.result_tab = ResultTab::Summary;
-                    self.set_toast(format!("Loaded {}", entry.file_name), NEON_CYAN);
+        let mut loaded_items = Vec::with_capacity(audit.items.len());
+        let mut first_viewable: Option<(usize, CompletedScan)> = None;
+
+        for (idx, si) in audit.items.iter().enumerate() {
+            let resolve_report_dir = |rd: &str| -> PathBuf {
+                let p = PathBuf::from(rd);
+                if p.is_dir() {
+                    p
                 } else {
-                    self.set_toast("Opening legacy HTML report", NEON_AMBER);
-                    let _ = open::that(&entry.html_path);
+                    self.paths.reports_dir.join(rd)
                 }
-            }
-            None => self.set_toast("Failed to read report JSON", NEON_RED),
+            };
+            let status = match si.status {
+                BatchItemPersistedStatus::Done => {
+                    if let Some(ref rd) = si.report_dir {
+                        let rdir = resolve_report_dir(rd);
+                        if let Some(comp) = Self::load_file_report_from_dir(&rdir) {
+                            if first_viewable.is_none() {
+                                first_viewable = Some((idx, comp.clone()));
+                            }
+                            BatchItemStatus::Done(Box::new(comp))
+                        } else {
+                            BatchItemStatus::Failed("Saved report folder no longer exists".into(), None)
+                        }
+                    } else {
+                        BatchItemStatus::Failed("Missing report link".into(), None)
+                    }
+                }
+                BatchItemPersistedStatus::AiFailed => {
+                    let err = si.error.clone().unwrap_or_else(|| "AI analysis failed".into());
+                    if let Some(ref rd) = si.report_dir {
+                        let rdir = resolve_report_dir(rd);
+                        if let Some(comp) = Self::load_file_report_from_dir(&rdir) {
+                            if first_viewable.is_none() {
+                                first_viewable = Some((idx, comp.clone()));
+                            }
+                            BatchItemStatus::AiFailed(Box::new(comp), err)
+                        } else {
+                            BatchItemStatus::Failed(err, Some(rdir))
+                        }
+                    } else {
+                        BatchItemStatus::Failed(err, None)
+                    }
+                }
+                BatchItemPersistedStatus::Failed => {
+                    let err = si.error.clone().unwrap_or_else(|| "Scan failed".into());
+                    let rdir = si.report_dir.as_deref().map(resolve_report_dir);
+                    BatchItemStatus::Failed(err, rdir)
+                }
+                BatchItemPersistedStatus::Skipped => BatchItemStatus::Skipped,
+                BatchItemPersistedStatus::Cancelled
+                | BatchItemPersistedStatus::Queued
+                | BatchItemPersistedStatus::Scanning => BatchItemStatus::Cancelled,
+            };
+            loaded_items.push(BatchItem {
+                path: PathBuf::from(&si.path),
+                rel_label: si.rel_label.clone(),
+                status,
+            });
+        }
+
+        self.batch_items = loaded_items;
+        if let Some((i, comp)) = first_viewable {
+            self.current = Some(comp);
+            self.batch_active_idx = Some(i);
+            self.result_tab = ResultTab::Summary;
+        } else {
+            self.current = None;
+        }
+        self.batch_status = format!(
+            "Loaded folder audit '{}' ({})",
+            audit.folder_name,
+            audit.status.badge_label()
+        );
+        self.page = SidebarPage::Dashboard;
+
+        match auto_action {
+            Some("resume") => self.resume_folder_audit(),
+            Some("retry_failed") => self.retry_failed_batch_items(),
+            _ => self.set_toast(self.batch_status.clone(), NEON_CYAN),
         }
     }
 }
@@ -1691,10 +3517,14 @@ impl eframe::App for CyberScannerApp {
         }
 
         if self.scanning
+            || self.ai_retrying
             || self.batch_running
             || self.single_scanning.is_some()
             || self.chat_waiting
             || !self.ai_summarizing_targets.is_empty()
+            || self.ai_model_states.iter().any(|s| s.loading)
+            || self.ai_test_states.iter().any(|s| s.testing)
+            || self.scanner_test_states.iter().any(|s| s.testing)
         {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
@@ -2062,24 +3892,57 @@ impl eframe::App for CyberScannerApp {
                             .corner_radius(CornerRadius::same(pal.control_radius))
                             .inner_margin(Margin::same(8))
                             .show(ui, |ui| {
-                                ui.set_width((ui.available_width() - 4.0).max(140.0));
+                                let w = (ui.available_width() - 4.0).max(140.0);
+                                ui.set_width(w);
+                                let chain = self.cfg.ai.active_chain();
+                                let primary = self.cfg.ai.primary_profile();
                                 ui.label(
-                                    RichText::new("AI ENGINE")
+                                    RichText::new("AI FOR NEXT MISSION")
                                         .font(FontId::monospace(9.5))
                                         .color(pal.muted),
                                 );
-                                ui.label(
-                                    RichText::new(self.cfg.ai.provider.as_str().to_uppercase())
-                                        .font(FontId::monospace(12.0))
-                                        .color(theme_col)
-                                        .strong(),
-                                );
-                                let m = if self.cfg.ai.model.trim().is_empty() {
-                                    "auto fallback"
-                                } else {
-                                    self.cfg.ai.model.trim()
-                                };
-                                ui.label(RichText::new(m).font(FontId::monospace(10.0)).color(pal.muted));
+                                self.ui_ai_mission_picker(ui, "sidebar_ai_mission_cb", (w - 8.0).max(120.0));
+                                ui.add_space(2.0);
+                                match self.ai_mission_target {
+                                    AiMissionTarget::AutoFailover => {
+                                        if chain.len() > 1 {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Failover: {} + {} backup(s)",
+                                                    primary.display_label(0),
+                                                    chain.len() - 1
+                                                ))
+                                                .font(FontId::monospace(9.5))
+                                                .color(pal.good),
+                                            );
+                                        } else {
+                                            let m = if primary.model.trim().is_empty() {
+                                                "auto fallback"
+                                            } else {
+                                                primary.model.trim()
+                                            };
+                                            ui.label(
+                                                RichText::new(format!("{} · {m}", primary.display_label(0)))
+                                                    .font(FontId::monospace(9.5))
+                                                    .color(pal.muted),
+                                            );
+                                        }
+                                    }
+                                    AiMissionTarget::Specific(i) => {
+                                        if let Some(p) = self.cfg.ai.profiles.get(i) {
+                                            let mode_tag = if p.free_only { " · FREE ONLY" } else { "" };
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Pinned API #{} ({}{mode_tag})",
+                                                    i + 1,
+                                                    p.provider.as_str()
+                                                ))
+                                                .font(FontId::monospace(9.5))
+                                                .color(if p.free_only { pal.good } else { theme_col }),
+                                            );
+                                        }
+                                    }
+                                }
                             });
                     });
             });
@@ -2116,7 +3979,26 @@ impl eframe::App for CyberScannerApp {
             )
             .show(ctx, |ui| {
                 if let Some(control) = self.scan_control.as_ref().filter(|_| !show_signal_scan) {
-                    scan_controls(ui, control, &active_scanners, signal);
+                    ui.horizontal_wrapped(|ui| {
+                        let ctx_lbl = if self.batch_running {
+                            format!(
+                                "Folder audit ({}):",
+                                self.batch_folder_name.as_deref().unwrap_or("active")
+                            )
+                        } else if self.ai_retrying {
+                            "Retrying AI synthesis:".into()
+                        } else if self.single_scanning.is_some() {
+                            "Single-scanner run:".into()
+                        } else {
+                            "Background scan:".into()
+                        };
+                        ui.label(
+                            RichText::new(ctx_lbl)
+                                .font(FontId::monospace(10.5))
+                                .color(pal.muted),
+                        );
+                        scan_controls(ui, control, &active_scanners, signal);
+                    });
                 }
                 ui.horizontal(|ui| {
                     if let Some((ref msg, col, _)) = self.toast {
@@ -2124,6 +4006,13 @@ impl eframe::App for CyberScannerApp {
                             RichText::new(format!("▸ {msg}"))
                                 .font(FontId::monospace(11.5))
                                 .color(col)
+                                .strong(),
+                        );
+                    } else if self.ai_retrying {
+                        ui.label(
+                            RichText::new("▸ RETRYING AI SYNTHESIS :: Querying configured AI API chain...")
+                                .font(FontId::monospace(11.5))
+                                .color(NEON_PURPLE)
                                 .strong(),
                         );
                     } else if self.scanning {
@@ -2219,7 +4108,7 @@ impl eframe::App for CyberScannerApp {
                 screen.center(),
                 egui::Align2::CENTER_CENTER,
                 format!(
-                    "◈ DROP FILE OR FOLDER TO SCAN WITH: {} ◈",
+                    "◆ DROP FILE OR FOLDER TO SCAN WITH: {} ◆",
                     self.cfg.enabled_scanner_summary().to_uppercase()
                 ),
                 FontId::new(20.0, FontFamily::Monospace),
@@ -2252,8 +4141,25 @@ impl CyberScannerApp {
         }
 
         if let Some(err) = self.last_error.clone() {
+            let can_retry_ai = self
+                .current
+                .as_ref()
+                .is_some_and(|c| c.scan_status == ScanRecordStatus::AiFailed)
+                && self.scan_control.is_none();
+            let retry_fp = self
+                .last_failed_target
+                .clone()
+                .or_else(|| self.current.as_ref().and_then(|c| c.filepath.clone()))
+                .filter(|p| p.is_file());
+            let retry_dir = self
+                .last_failed_report_dir
+                .clone()
+                .or_else(|| self.current.as_ref().map(|c| c.report_dir.clone()));
+
+            let mut do_retry_ai = false;
+            let mut do_retry_full = false;
             cyber_card(ui, NEON_RED, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new("✖ SCAN ERROR")
                             .font(FontId::monospace(13.5))
@@ -2267,12 +4173,60 @@ impl CyberScannerApp {
                         if ui.button("DISMISS").clicked() {
                             self.last_error = None;
                         }
+                        if let Some(_) = &retry_fp {
+                            let busy = self.scan_control.is_some();
+                            let btn = egui::Button::new(
+                                RichText::new("↻ RETRY SCAN")
+                                    .font(FontId::monospace(11.0))
+                                    .color(if busy { TEXT_MUTED } else { NEON_AMBER })
+                                    .strong(),
+                            );
+                            if ui.add_enabled(!busy, btn).clicked() {
+                                do_retry_full = true;
+                            }
+                        }
+                        if can_retry_ai {
+                            let btn = egui::Button::new(
+                                RichText::new(if self.ai_retrying {
+                                    "⏳ RETRYING AI..."
+                                } else {
+                                    "↻ RETRY AI ONLY"
+                                })
+                                .font(FontId::monospace(11.0))
+                                .color(BG_VOID)
+                                .strong(),
+                            )
+                            .fill(NEON_GREEN);
+                            if ui
+                                .add_enabled(!self.ai_retrying, btn)
+                                .on_hover_text(
+                                    "Re-run ONLY AI analysis on the preserved scanner telemetry using the selected AI API.",
+                                )
+                                .clicked()
+                            {
+                                do_retry_ai = true;
+                            }
+                            self.ui_ai_mission_picker(ui, "err_banner_ai_picker", 190.0);
+                        }
                     });
                 });
                 ui.add_space(4.0);
-                ui.label(RichText::new(err).font(FontId::monospace(12.0)));
+                ScrollArea::vertical()
+                    .id_salt("scan_error_scroll")
+                    .max_height(150.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(err).font(FontId::monospace(11.8)));
+                    });
             });
             ui.add_space(12.0);
+            if do_retry_ai {
+                self.retry_ai_analysis();
+            } else if do_retry_full {
+                if let Some(fp) = retry_fp {
+                    self.retry_failed_scan(fp, retry_dir);
+                }
+            }
         }
 
         // ── DROP-A-FOLDER MULTI-FILE AUDIT QUEUE TABLE (shown whenever a folder audit is active or completed) ──
@@ -2285,7 +4239,7 @@ impl CyberScannerApp {
             if !self.batch_items.is_empty() {
                 cyber_card(ui, NEON_CYAN, |ui| {
                     ui.label(
-                        RichText::new("◈ Folder audit is scanning the first file — full results & tabs will appear here automatically as each file finishes.")
+                        RichText::new("◆ Folder audit is ready — click any scanned file above or wait for the first result to appear here.")
                             .font(FontId::monospace(12.0))
                             .color(NEON_CYAN),
                     );
@@ -2298,6 +4252,128 @@ impl CyberScannerApp {
             return;
         };
 
+        // ── INCOMPLETE / CANCELLED / FAILED SCAN ACTION BANNER ──
+        if !cur.scan_status.is_complete() {
+            let busy = self.scan_control.is_some();
+            let banner_col = if cur.scan_status.is_failed() {
+                NEON_RED
+            } else {
+                NEON_AMBER
+            };
+            let finished_cnt = cur
+                .bundle
+                .results
+                .iter()
+                .filter(|r| r.intel.is_some() || r.was_skipped())
+                .count()
+                + usize::from(
+                    cur.resume_state
+                        .as_ref()
+                        .map(|rs| rs.local_completed)
+                        .unwrap_or(cur.local.yarax.available || cur.local.pe_analysis.is_some()),
+                );
+            let total_cnt = cur.bundle.results.len() + usize::from(cur.local_enabled);
+            let mut action: Option<&str> = None;
+
+            cyber_card(ui, banner_col, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    neon_badge(ui, cur.scan_status.badge_label(), banner_col);
+                    let msg = match cur.scan_status {
+                        ScanRecordStatus::Cancelled | ScanRecordStatus::Incomplete | ScanRecordStatus::InProgress => {
+                            format!(
+                                "Viewing incomplete scan ({finished_cnt}/{total_cnt} scanners finished). Resume from where it stopped or inspect finished tabs below."
+                            )
+                        }
+                        ScanRecordStatus::AiFailed => {
+                            format!(
+                                "All scanners finished ({finished_cnt}/{total_cnt}), but AI synthesis failed. Inspect tabs below or click Retry AI Only."
+                            )
+                        }
+                        ScanRecordStatus::Failed => {
+                            let reason = cur
+                                .resume_state
+                                .as_ref()
+                                .and_then(|r| r.failure_reason.as_deref())
+                                .unwrap_or("Scan failed.");
+                            format!("Scan failed: {reason}")
+                        }
+                        ScanRecordStatus::Completed => String::new(),
+                    };
+                    ui.label(RichText::new(msg).font(FontId::monospace(11.5)).color(TEXT_BRIGHT));
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(ref fp) = cur.filepath {
+                            if fp.is_file()
+                                && ui
+                                    .add_enabled(
+                                        !busy,
+                                        egui::Button::new(
+                                            RichText::new("↻ RETRY FULL SCAN")
+                                                .font(FontId::monospace(10.8))
+                                                .color(NEON_AMBER),
+                                        ),
+                                    )
+                                    .clicked()
+                            {
+                                action = Some("retry_full");
+                            }
+                        }
+                        if cur.scan_status == ScanRecordStatus::AiFailed {
+                            let btn = egui::Button::new(
+                                RichText::new(if self.ai_retrying {
+                                    "⏳ RETRYING AI..."
+                                } else {
+                                    "↻ RETRY AI ONLY"
+                                })
+                                .font(FontId::monospace(10.8))
+                                .color(BG_VOID)
+                                .strong(),
+                            )
+                            .fill(NEON_GREEN);
+                            if ui.add_enabled(!busy, btn).clicked() {
+                                action = Some("retry_ai");
+                            }
+                        }
+                        if cur.scan_status.can_resume() {
+                            let btn = egui::Button::new(
+                                RichText::new("▶ RESUME SCAN")
+                                    .font(FontId::monospace(10.8))
+                                    .color(BG_VOID)
+                                    .strong(),
+                            )
+                            .fill(NEON_CYAN);
+                            if ui
+                                .add_enabled(!busy, btn)
+                                .on_hover_text("Continue from where this scan stopped — keeps all already-completed scanners.")
+                                .clicked()
+                            {
+                                action = Some("resume");
+                            }
+                        }
+                        self.ui_ai_mission_picker(ui, "incomplete_banner_ai_picker", 185.0);
+                    });
+                });
+            });
+            ui.add_space(8.0);
+
+            match action {
+                Some("resume") => {
+                    self.resume_scan(cur);
+                    return;
+                }
+                Some("retry_ai") => {
+                    self.retry_ai_analysis();
+                }
+                Some("retry_full") => {
+                    if let Some(fp) = cur.filepath.clone() {
+                        self.retry_failed_scan(fp, Some(cur.report_dir.clone()));
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+
         // ── ORGANIZED TOP RESULT TAB STRIP: [SUMMARY] + [EACH SCANNER] + [LOCAL PE & YARA-X] ──
         let tab_pal = styles::current(ui);
         Frame::new()
@@ -2308,12 +4384,26 @@ impl CyberScannerApp {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let total_scanners = cur.bundle.results.len() + if cur.local_enabled { 1 } else { 0 };
+                    let done_scanners = cur
+                        .bundle
+                        .results
+                        .iter()
+                        .filter(|r| !r.was_cancelled())
+                        .count()
+                        + usize::from(
+                            cur.local_enabled
+                                && cur
+                                    .resume_state
+                                    .as_ref()
+                                    .map(|rs| rs.local_completed)
+                                    .unwrap_or(true),
+                        );
                     result_tab_btn(
                         ui,
-                        &format!("◈ SCAN STATUS ({total_scanners}/{total_scanners})"),
-                        NEON_CYAN,
+                        &format!("◆ SCAN STATUS ({done_scanners}/{total_scanners})"),
+                        if cur.scan_status.is_complete() { NEON_CYAN } else { NEON_AMBER },
                         self.result_tab == ResultTab::ScanStatus,
-                        "View the completed scanning page (timings, scan modes, log, and on-demand per-scanner AI buttons).",
+                        "View the scanning status page (timings, scan modes, log, resume/retry, and per-scanner AI buttons).",
                         &mut self.result_tab,
                         ResultTab::ScanStatus,
                     );
@@ -2321,7 +4411,7 @@ impl CyberScannerApp {
                     let sum_col = summary_tab_color(&cur.analysis);
                     result_tab_btn(
                         ui,
-                        "◈ SUMMARY (ALL)",
+                        "◆ SUMMARY (ALL)",
                         sum_col,
                         self.result_tab == ResultTab::Summary,
                         "Unified overview combining all scanners, local checks, Plain-English summary, and Crack-vs-Malware verdict.",
@@ -2374,7 +4464,8 @@ impl CyberScannerApp {
         });
     }
 
-    /// Drop-a-Folder Multi-File Verdict Table — click any completed row to open its full multi-scanner tabs!
+    /// Drop-a-Folder Multi-File Verdict Table — click any completed/partial row to open its full multi-scanner tabs,
+    /// resume cancelled files, or retry failed items!
     fn ui_batch_queue_card(&mut self, ui: &mut egui::Ui) {
         let theme_col = theme_accent(&self.cfg.ui.accent_theme);
         let folder = self.batch_folder_name.clone().unwrap_or_else(|| "Folder".into());
@@ -2387,7 +4478,17 @@ impl CyberScannerApp {
         let failed_n = self
             .batch_items
             .iter()
-            .filter(|i| matches!(i.status, BatchItemStatus::Failed(_)))
+            .filter(|i| {
+                matches!(
+                    i.status,
+                    BatchItemStatus::Failed(_, _) | BatchItemStatus::AiFailed(_, _)
+                )
+            })
+            .count();
+        let resumable_n = self
+            .batch_items
+            .iter()
+            .filter(|i| matches!(i.status, BatchItemStatus::Cancelled | BatchItemStatus::Queued))
             .count();
         let mal_n = self
             .batch_items
@@ -2401,49 +4502,98 @@ impl CyberScannerApp {
             NEON_RED
         } else if self.batch_running {
             NEON_PURPLE
+        } else if failed_n > 0 || resumable_n > 0 {
+            NEON_AMBER
         } else {
             theme_col
         };
 
         let mut select_idx: Option<usize> = None;
+        let mut retry_idx: Option<usize> = None;
+        let mut do_resume_batch = false;
+        let mut do_retry_failed = false;
         let mut clear_queue = false;
+        let busy = self.scan_control.is_some();
 
         cyber_card(ui, accent, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 section_heading(
                     ui,
                     &format!(
-                        "FOLDER AUDIT QUEUE :: {} ({}/{} DONE{}{})",
+                        "FOLDER AUDIT QUEUE :: {} ({}/{} DONE{}{}{})",
                         folder.to_uppercase(),
                         done_n,
                         total,
-                        if failed_n > 0 { format!(", {failed_n} ERR") } else { String::new() },
+                        if failed_n > 0 { format!(", {failed_n} FAILED") } else { String::new() },
+                        if resumable_n > 0 && !self.batch_running {
+                            format!(", {resumable_n} STOPPED")
+                        } else {
+                            String::new()
+                        },
                         if mal_n > 0 { format!(" | {mal_n} MALICIOUS!") } else { String::new() },
                     ),
                     accent,
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if !self.batch_running && ui
-                        .small_button(RichText::new("✖ CLEAR QUEUE").font(FontId::monospace(10.5)).color(TEXT_MUTED))
-                        .clicked()
+                    if !self.batch_running
+                        && ui
+                            .small_button(RichText::new("✖ CLEAR").font(FontId::monospace(10.2)).color(TEXT_MUTED))
+                            .clicked()
                     {
                         clear_queue = true;
+                    }
+                    if !self.batch_running && failed_n > 0 {
+                        let btn = egui::Button::new(
+                            RichText::new(format!("↻ RETRY FAILED ({failed_n})"))
+                                .font(FontId::monospace(10.5))
+                                .color(BG_VOID)
+                                .strong(),
+                        )
+                        .fill(NEON_AMBER)
+                        .small();
+                        if ui
+                            .add_enabled(!busy, btn)
+                            .on_hover_text("Retry all failed files (AI-failed items only re-run AI without re-scanning!).")
+                            .clicked()
+                        {
+                            do_retry_failed = true;
+                        }
+                    }
+                    if !self.batch_running && resumable_n > 0 {
+                        let btn = egui::Button::new(
+                            RichText::new(format!("▶ RESUME AUDIT ({resumable_n} LEFT)"))
+                                .font(FontId::monospace(10.5))
+                                .color(BG_VOID)
+                                .strong(),
+                        )
+                        .fill(NEON_CYAN)
+                        .small();
+                        if ui
+                            .add_enabled(!busy, btn)
+                            .on_hover_text("Resume scanning the cancelled/remaining files in this folder right where it stopped.")
+                            .clicked()
+                        {
+                            do_resume_batch = true;
+                        }
+                    }
+                    if !self.batch_running && (failed_n > 0 || resumable_n > 0) {
+                        self.ui_ai_mission_picker(ui, "batch_header_ai_picker", 175.0);
                     }
                 });
             });
 
-            if self.batch_running && !self.batch_status.is_empty() {
+            if !self.batch_status.is_empty() {
                 ui.label(
                     RichText::new(&self.batch_status)
                         .font(FontId::monospace(10.8))
-                        .color(NEON_CYAN),
+                        .color(if self.batch_running { NEON_CYAN } else { TEXT_MUTED }),
                 );
                 ui.add_space(3.0);
             }
 
             ScrollArea::vertical()
                 .id_salt("batch_queue_table_scroll")
-                .max_height(175.0)
+                .max_height(190.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     for (idx, item) in self.batch_items.iter().enumerate() {
@@ -2483,27 +4633,99 @@ impl CyberScannerApp {
                                                 neon_badge(ui, "SCANNING...", NEON_CYAN);
                                             }
                                             BatchItemStatus::Cancelled => {
-                                                neon_badge(ui, "CANCELLED", TEXT_MUTED);
+                                                if !busy
+                                                    && ui
+                                                        .small_button(
+                                                            RichText::new("▶ RESUME")
+                                                                .font(FontId::monospace(10.0))
+                                                                .color(NEON_CYAN),
+                                                        )
+                                                        .clicked()
+                                                {
+                                                    retry_idx = Some(idx);
+                                                }
+                                                neon_badge(ui, "CANCELLED", NEON_AMBER);
                                             }
                                             BatchItemStatus::Skipped => {
                                                 neon_badge(ui, "SKIPPED", TEXT_MUTED);
                                             }
-                                            BatchItemStatus::Failed(err) => {
-                                                neon_badge(ui, "ERR", NEON_AMBER);
+                                            BatchItemStatus::AiFailed(_comp, err) => {
+                                                let btn_lbl = if is_selected { "VIEWING" } else { "VIEW" };
+                                                if ui
+                                                    .add_enabled(
+                                                        self.single_scanning.is_none(),
+                                                        egui::Button::new(
+                                                            RichText::new(btn_lbl)
+                                                                .font(FontId::monospace(10.0))
+                                                                .color(if is_selected { NEON_GREEN } else { theme_col }),
+                                                        )
+                                                        .small(),
+                                                    )
+                                                    .on_hover_text("View captured scanner results for this file.")
+                                                    .clicked()
+                                                {
+                                                    select_idx = Some(idx);
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        !busy,
+                                                        egui::Button::new(
+                                                            RichText::new("↻ RETRY AI")
+                                                                .font(FontId::monospace(10.0))
+                                                                .color(NEON_AMBER)
+                                                                .strong(),
+                                                        )
+                                                        .small(),
+                                                    )
+                                                    .on_hover_text(format!("Retry AI analysis only. Last error: {err}"))
+                                                    .clicked()
+                                                {
+                                                    retry_idx = Some(idx);
+                                                }
+                                                neon_badge(ui, "AI FAILED", NEON_RED);
                                                 ui.label(
-                                                    RichText::new(err.chars().take(48).collect::<String>())
-                                                        .font(FontId::monospace(10.0))
+                                                    RichText::new(err.chars().take(42).collect::<String>())
+                                                        .font(FontId::monospace(9.8))
                                                         .color(NEON_AMBER),
-                                                );
+                                                )
+                                                .on_hover_text(err);
+                                            }
+                                            BatchItemStatus::Failed(err, _) => {
+                                                if ui
+                                                    .add_enabled(
+                                                        !busy,
+                                                        egui::Button::new(
+                                                            RichText::new("↻ RETRY")
+                                                                .font(FontId::monospace(10.0))
+                                                                .color(NEON_AMBER)
+                                                                .strong(),
+                                                        )
+                                                        .small(),
+                                                    )
+                                                    .on_hover_text(format!("Retry scanning this file. Error: {err}"))
+                                                    .clicked()
+                                                {
+                                                    retry_idx = Some(idx);
+                                                }
+                                                neon_badge(ui, "FAILED", NEON_RED);
+                                                ui.label(
+                                                    RichText::new(err.chars().take(44).collect::<String>())
+                                                        .font(FontId::monospace(9.8))
+                                                        .color(NEON_AMBER),
+                                                )
+                                                .on_hover_text(err);
                                             }
                                             BatchItemStatus::Done(comp) => {
                                                 let btn_lbl = if is_selected { "VIEWING" } else { "OPEN →" };
                                                 if ui
                                                     .add_enabled(
                                                         self.single_scanning.is_none(),
-                                                        egui::Button::new(RichText::new(btn_lbl)
-                                                            .font(FontId::monospace(10.2))
-                                                            .color(if is_selected { NEON_GREEN } else { theme_col })).small(),
+                                                        egui::Button::new(
+                                                            RichText::new(btn_lbl)
+                                                                .font(FontId::monospace(10.2))
+                                                                .color(if is_selected { NEON_GREEN } else { theme_col }),
+                                                        )
+                                                        .small(),
                                                     )
                                                     .clicked()
                                                 {
@@ -2534,16 +4756,36 @@ impl CyberScannerApp {
         });
 
         if let Some(i) = select_idx {
-            if let Some(BatchItemStatus::Done(comp)) = self.batch_items.get(i).map(|b| b.status.clone()) {
-                self.current = Some(*comp);
-                self.batch_active_idx = Some(i);
-                self.result_tab = ResultTab::Summary;
-                self.chat_history.clear();
+            match self.batch_items.get(i).map(|b| b.status.clone()) {
+                Some(BatchItemStatus::Done(comp)) => {
+                    self.current = Some(*comp);
+                    self.batch_active_idx = Some(i);
+                    self.last_error = None;
+                    self.result_tab = ResultTab::Summary;
+                    self.chat_history.clear();
+                }
+                Some(BatchItemStatus::AiFailed(comp, err)) => {
+                    self.current = Some(*comp);
+                    self.batch_active_idx = Some(i);
+                    self.last_error = Some(err);
+                    self.result_tab = ResultTab::Summary;
+                    self.chat_history.clear();
+                }
+                _ => {}
             }
         }
+        if do_resume_batch {
+            self.resume_folder_audit();
+        } else if do_retry_failed {
+            self.retry_failed_batch_items();
+        } else if let Some(i) = retry_idx {
+            self.retry_single_batch_item(i);
+        }
         if clear_queue {
+            self.batch_dir = None;
             self.batch_items.clear();
             self.batch_folder_name = None;
+            self.batch_folder_path = None;
             self.batch_active_idx = None;
             self.batch_status.clear();
         }
@@ -2658,7 +4900,7 @@ impl CyberScannerApp {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .button(RichText::new("◈ HTML DASHBOARD").font(FontId::monospace(11.0)).color(theme_col))
+                    .button(RichText::new("◆ HTML DASHBOARD").font(FontId::monospace(11.0)).color(theme_col))
                     .on_hover_text("Open the standalone Cyber-SOC report.html in your browser.")
                     .clicked()
                 {
@@ -3601,7 +5843,7 @@ impl CyberScannerApp {
                     } else if scanner_ai.is_some() {
                         "↻ AI SUMMARY".to_string()
                     } else {
-                        "✦ AI SUMMARY".to_string()
+                        "⚡ AI SUMMARY".to_string()
                     };
                     let sum_btn = egui::Button::new(
                         RichText::new(sum_lbl)
@@ -3621,6 +5863,7 @@ impl CyberScannerApp {
                     {
                         self.request_scanner_ai_summary(this_target);
                     }
+                    self.ui_ai_mission_picker(ui, &format!("scanner_tab_ai_{idx}"), 160.0);
 
                     // Ask AI specifically about THIS scanner's results!
                     let ai_ready = self.current.is_some() && !self.chat_waiting;
@@ -3802,7 +6045,7 @@ impl CyberScannerApp {
                                 ui.add_space(4.0);
                                 if ui
                                     .button(
-                                        RichText::new(format!("✦ SUMMARIZE {} WITH AI NOW", sr.short_label.to_uppercase()))
+                                        RichText::new(format!("⚡ SUMMARIZE {} WITH AI NOW", sr.short_label.to_uppercase()))
                                             .font(FontId::monospace(10.8))
                                             .color(pal.accent)
                                             .strong(),
@@ -4998,7 +7241,7 @@ impl CyberScannerApp {
                     } else if has_local_ai {
                         "↻ AI SUMMARY"
                     } else {
-                        "✦ AI SUMMARY"
+                        "⚡ AI SUMMARY"
                     };
                     let local_sum_btn = egui::Button::new(
                         RichText::new(local_sum_lbl)
@@ -5017,6 +7260,7 @@ impl CyberScannerApp {
                     {
                         self.request_scanner_ai_summary(ScanTarget::LocalStatic);
                     }
+                    self.ui_ai_mission_picker(ui, "local_static_ai_picker", 160.0);
                     let ai_ready = allow_ai && !self.chat_waiting;
                     let ask_btn = egui::Button::new(
                         RichText::new("◆ ASK AI FOR LOCAL PE & YARA-X")
@@ -5107,7 +7351,7 @@ impl CyberScannerApp {
                             ui.add_space(4.0);
                             if ui
                                 .button(
-                                    RichText::new("✦ SUMMARIZE LOCAL PE & YARA-X WITH AI NOW")
+                                    RichText::new("⚡ SUMMARIZE LOCAL PE & YARA-X WITH AI NOW")
                                         .font(FontId::monospace(10.8))
                                         .color(pal.accent)
                                         .strong(),
@@ -5420,7 +7664,7 @@ impl CyberScannerApp {
                     ui.vertical_centered(|ui| {
                         ui.add_space(18.0);
                         ui.label(
-                            RichText::new("◈ MULTI-SCANNER CYBER THREAT ANALYZER ◈")
+                            RichText::new("◆ MULTI-SCANNER CYBER THREAT ANALYZER ◆")
                                 .font(FontId::new(17.5, FontFamily::Monospace))
                                 .color(NEON_CYAN)
                                 .strong(),
@@ -5479,7 +7723,18 @@ impl CyberScannerApp {
                                 self.page = SidebarPage::ApiConfig;
                             }
                         });
-                        ui.add_space(20.0);
+                        ui.add_space(16.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space((ui.available_width() - 320.0).max(0.0) / 2.0);
+                            ui.label(
+                                RichText::new("AI FOR THIS SCAN:")
+                                    .font(FontId::monospace(10.5))
+                                    .color(NEON_PURPLE)
+                                    .strong(),
+                            );
+                            self.ui_ai_mission_picker(ui, "empty_dropzone_ai_picker", 210.0);
+                        });
+                        ui.add_space(10.0);
                         ui.label(
                             RichText::new(format!(
                                 "ENABLED SCANNERS: {}",
@@ -5527,7 +7782,7 @@ impl CyberScannerApp {
                         ui.add_space(12.0);
                         ui.vertical(|ui| {
                             ui.label(
-                                RichText::new("◈ MULTI-SCANNER TELEMETRY ACTIVE")
+                                RichText::new("◆ MULTI-SCANNER TELEMETRY ACTIVE")
                                     .font(FontId::new(16.0, FontFamily::Monospace))
                                     .color(NEON_CYAN)
                                     .strong(),
@@ -5605,18 +7860,48 @@ impl CyberScannerApp {
             return;
         };
 
+        let active_chain = self.cfg.ai.active_chain();
+        let active_primary = self.cfg.ai.primary_profile();
+        let active_engine_summary = if let Some(ref eng) = self.chat_last_engine {
+            format!("Last reply: {eng}")
+        } else if active_chain.len() > 1 {
+            format!(
+                "Active AI: {} (+{} backup APIs)",
+                active_primary.display_label(0),
+                active_chain.len() - 1
+            )
+        } else {
+            format!(
+                "Active AI: {} / {}",
+                active_primary.display_label(0),
+                if active_primary.model.trim().is_empty() {
+                    active_primary.provider.default_model()
+                } else {
+                    active_primary.model.trim()
+                }
+            )
+        };
+
         cyber_card(ui, NEON_PURPLE, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!("✦ AI FORENSIC CHAT :: {}", cur.local.file_name))
+                    RichText::new(format!("⚡ AI FORENSIC CHAT :: {}", cur.local.file_name))
                         .font(FontId::monospace(14.0))
                         .color(NEON_PURPLE)
                         .strong(),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.ui_ai_mission_picker(ui, "ai_chat_mission_picker", 210.0);
                     ui.label(
-                        RichText::new(format!("{} / {}", cur.ai_provider, cur.model_used))
-                            .font(FontId::monospace(11.0))
+                        RichText::new("Use AI:")
+                            .font(FontId::monospace(10.5))
+                            .color(NEON_PURPLE)
+                            .strong(),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(&active_engine_summary)
+                            .font(FontId::monospace(10.5))
                             .color(TEXT_MUTED),
                     );
                 });
@@ -5642,6 +7927,48 @@ impl CyberScannerApp {
             });
         });
 
+        if let Some(err) = self.chat_last_error.clone() {
+            ui.add_space(8.0);
+            let mut retry_q: Option<String> = None;
+            cyber_card(ui, NEON_RED, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("✖ AI CHAT ERROR")
+                            .font(FontId::monospace(12.0))
+                            .color(NEON_RED)
+                            .strong(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("DISMISS").clicked() {
+                            self.chat_last_error = None;
+                        }
+                        if ui.small_button("⚙ API & SCANNERS").clicked() {
+                            self.page = SidebarPage::ApiConfig;
+                        }
+                        if let Some(ref fq) = self.chat_failed_question {
+                            let btn = egui::Button::new(
+                                RichText::new("↻ RETRY QUESTION")
+                                    .font(FontId::monospace(10.5))
+                                    .color(BG_VOID)
+                                    .strong(),
+                            )
+                            .fill(NEON_GREEN)
+                            .small();
+                            if ui.add_enabled(!self.chat_waiting, btn).clicked() {
+                                retry_q = Some(fq.clone());
+                            }
+                            self.ui_ai_mission_picker(ui, "chat_err_ai_picker", 180.0);
+                        }
+                    });
+                });
+                ui.add_space(3.0);
+                ui.label(RichText::new(err).font(FontId::monospace(11.2)));
+            });
+            if let Some(q) = retry_q {
+                self.send_chat_question(q);
+            }
+        }
+
         ui.add_space(10.0);
 
         let chat_h = (ui.available_height() - 62.0).max(160.0);
@@ -5665,14 +7992,14 @@ impl CyberScannerApp {
                         }
                         for (q, a) in &self.chat_history {
                             Frame::new()
-                                        .fill(styles::current(ui).card_alt)
-                                        .stroke(Stroke::new(1.0_f32, styles::current(ui).accent))
-                                        .corner_radius(CornerRadius::same(styles::current(ui).control_radius))
-                                        .inner_margin(Margin::same(10))
-                                        .show(ui, |ui| {
-                                            ui.label(RichText::new("YOU").font(FontId::monospace(10.5)).color(styles::current(ui).accent).strong());
-                                            ui.label(RichText::new(q).size(13.0));
-                                        });
+                                .fill(styles::current(ui).card_alt)
+                                .stroke(Stroke::new(1.0_f32, styles::current(ui).accent))
+                                .corner_radius(CornerRadius::same(styles::current(ui).control_radius))
+                                .inner_margin(Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("YOU").font(FontId::monospace(10.5)).color(styles::current(ui).accent).strong());
+                                    ui.label(RichText::new(q).size(13.0));
+                                });
                             ui.add_space(4.0);
                             Frame::new()
                                 .fill(styles::current(ui).card)
@@ -5686,7 +8013,7 @@ impl CyberScannerApp {
                             ui.add_space(10.0);
                         }
                         if self.chat_waiting {
-                            ui.label(RichText::new("▸ Thinking with AI analyst...").font(FontId::monospace(12.0)).color(NEON_CYAN));
+                            ui.label(RichText::new("▸ Thinking with AI analyst (with automatic multi-API failover)...").font(FontId::monospace(12.0)).color(NEON_CYAN));
                         }
                     });
             });
@@ -5720,12 +8047,36 @@ impl CyberScannerApp {
     fn ui_api_config(&mut self, ui: &mut egui::Ui) {
         let theme_col = theme_accent(&self.cfg.ui.accent_theme);
         let mut api_changed = false;
+        let mut trigger_test_all_scanners = false;
         ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-            section_heading(
-                ui,
-                "MULTI-SCANNER API PROFILES (12 SCANNERS — CLICK ANY NAME TO OPEN ITS SITE)",
-                theme_col,
-            );
+            ui.horizontal_wrapped(|ui| {
+                section_heading(
+                    ui,
+                    "MULTI-SCANNER API PROFILES (12 SCANNERS — CLICK ANY NAME TO OPEN ITS SITE)",
+                    theme_col,
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let any_testing = self.scanner_test_states.iter().any(|s| s.testing);
+                    let btn = egui::Button::new(
+                        RichText::new(if any_testing {
+                            "⏳ TESTING SCANNERS..."
+                        } else {
+                            "⚡ TEST ENABLED SCANNERS"
+                        })
+                        .font(FontId::monospace(10.8))
+                        .color(if any_testing { TEXT_MUTED } else { BG_VOID })
+                        .strong(),
+                    )
+                    .fill(if any_testing { BG_PANEL_ALT } else { theme_col });
+                    if ui
+                        .add_enabled(!any_testing, btn)
+                        .on_hover_text("Test API connectivity & keys for all enabled cloud scanners and verify local offline tools.")
+                        .clicked()
+                    {
+                        trigger_test_all_scanners = true;
+                    }
+                });
+            });
             ui.add_space(4.0);
 
             let all = ScannerProvider::ALL;
@@ -5751,103 +8102,571 @@ impl CyberScannerApp {
 
             ui.add_space(4.0);
 
-            // AI Analyst Card
+            // Multi-AI Analyst Failover Chain Card
+            self.sync_ai_ui_vecs();
+            let mut move_up_idx: Option<usize> = None;
+            let mut move_down_idx: Option<usize> = None;
+            let mut remove_idx: Option<usize> = None;
+            let mut fetch_models_req: Option<(usize, ModelListMode)> = None;
+            let mut test_ai_idx: Option<usize> = None;
+            let mut test_all_ai = false;
+            let presets: &[(&str, AiProvider, &str, &str, Option<&str>)] = &[
+                ("Gemini Auto", AiProvider::Gemini, "", "", None),
+                ("OpenAI", AiProvider::OpenaiCompatible, "https://api.openai.com/v1", "", None),
+                ("OpenRouter", AiProvider::OpenaiCompatible, "https://openrouter.ai/api/v1", "", None),
+                ("Groq", AiProvider::OpenaiCompatible, "https://api.groq.com/openai/v1", "", None),
+                ("DeepSeek", AiProvider::OpenaiCompatible, "https://api.deepseek.com/v1", "", None),
+                ("LM Studio", AiProvider::OpenaiCompatible, "http://127.0.0.1:1234/v1", "", Some("lm-studio")),
+                ("Ollama", AiProvider::OpenaiCompatible, "http://127.0.0.1:11434/v1", "", Some("ollama")),
+                ("Claude", AiProvider::Anthropic, "", "", None),
+            ];
+
             cyber_card(ui, NEON_PURPLE, |ui| {
-                section_heading(ui, "AI ANALYST CONFIGURATION", NEON_PURPLE);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Quick Presets:").font(FontId::monospace(10.5)).color(TEXT_MUTED));
-                    let presets: &[(&str, AiProvider, &str, &str, Option<&str>)] = &[
-                        ("Gemini Auto", AiProvider::Gemini, "", "", None),
-                        ("OpenAI", AiProvider::OpenaiCompatible, "https://api.openai.com/v1", "gpt-4o-mini", None),
-                        ("OpenRouter", AiProvider::OpenaiCompatible, "https://openrouter.ai/api/v1", "google/gemini-2.5-flash", None),
-                        ("Groq", AiProvider::OpenaiCompatible, "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile", None),
-                        ("DeepSeek", AiProvider::OpenaiCompatible, "https://api.deepseek.com/v1", "deepseek-chat", None),
-                        ("LM Studio", AiProvider::OpenaiCompatible, "http://127.0.0.1:1234/v1", "local-model", Some("lm-studio")),
-                        ("Ollama", AiProvider::OpenaiCompatible, "http://127.0.0.1:11434/v1", "llama3.1", Some("ollama")),
-                        ("Claude", AiProvider::Anthropic, "", "claude-3-5-sonnet-latest", None),
-                    ];
+                    section_heading(
+                        ui,
+                        &format!(
+                            "AI ANALYST CONFIGURATION — MULTI-API FAILOVER CHAIN ({} CONFIGURED)",
+                            self.cfg.ai.profiles.len()
+                        ),
+                        NEON_PURPLE,
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let any_ai_testing = self.ai_test_states.iter().any(|s| s.testing);
+                        let btn = egui::Button::new(
+                            RichText::new(if any_ai_testing {
+                                "⏳ TESTING AI APIs..."
+                            } else {
+                                "⚡ TEST ALL AI APIs"
+                            })
+                            .font(FontId::monospace(10.8))
+                            .color(if any_ai_testing { TEXT_MUTED } else { BG_VOID })
+                            .strong(),
+                        )
+                        .fill(if any_ai_testing { BG_PANEL_ALT } else { NEON_GREEN });
+                        if ui
+                            .add_enabled(!any_ai_testing, btn)
+                            .on_hover_text("Send a minimal live probe to every enabled AI API to verify keys, credits/quota, and model access.")
+                            .clicked()
+                        {
+                            test_all_ai = true;
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new(
+                        "Add multiple AI APIs in priority order. Whenever an API hits rate limit, quota, billing, or auth error (HTTP 429/403/5xx), CrackOrTrap automatically continues to the next enabled API.",
+                    )
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(6.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Add Backup AI API:")
+                            .font(FontId::monospace(10.5))
+                            .color(NEON_GREEN)
+                            .strong(),
+                    );
                     for &(label, ref prov, url, model, opt_key) in presets {
-                        if ui.button(RichText::new(label).font(FontId::monospace(10.5)).color(theme_col)).clicked() {
-                            self.cfg.ai.provider = prov.clone();
-                            self.cfg.ai.base_url = url.to_string();
-                            self.cfg.ai.model = model.to_string();
-                            if let Some(k) = opt_key {
-                                self.cfg.ai.api_key = k.to_string();
-                            }
+                        if ui
+                            .button(
+                                RichText::new(format!("+ {label}"))
+                                    .font(FontId::monospace(10.5))
+                                    .color(theme_col),
+                            )
+                            .on_hover_text(format!("Append a new '{label}' AI API profile to the failover chain."))
+                            .clicked()
+                        {
+                            self.cfg.ai.profiles.push(AiApiProfile::new(
+                                label,
+                                prov.clone(),
+                                opt_key.unwrap_or(""),
+                                url,
+                                model,
+                            ));
+                            self.show_ai_keys.push(false);
+                            self.ai_model_states.push(AiModelFetchState::default());
+                            self.ai_test_states.push(ApiTestUiState::default());
                             api_changed = true;
-                            self.set_toast(format!("Preset '{label}' applied & saved"), NEON_GREEN);
+                            self.set_toast(
+                                format!("Added '{label}' as AI API #{} in failover chain", self.cfg.ai.profiles.len()),
+                                NEON_GREEN,
+                            );
                         }
                     }
                 });
+
                 ui.add_space(8.0);
-                ui.columns(2, |cols| {
-                    cols[0].label(RichText::new("AI Provider").font(FontId::monospace(10.5)).color(TEXT_MUTED));
-                    egui::ComboBox::from_id_salt("ai_prov_cb")
-                        .width(cols[0].available_width() - 8.0)
-                        .selected_text(self.cfg.ai.provider.display_name())
-                        .show_ui(&mut cols[0], |ui| {
-                            for p in [AiProvider::Gemini, AiProvider::OpenaiCompatible, AiProvider::Anthropic] {
-                                if ui.selectable_value(&mut self.cfg.ai.provider, p.clone(), p.display_name()).changed() {
-                                    self.cfg.ai.base_url.clear();
-                                    self.cfg.ai.model.clear();
+
+                let total_profiles = self.cfg.ai.profiles.len();
+                for idx in 0..total_profiles {
+                    let is_enabled = self.cfg.ai.profiles[idx].enabled;
+                    let is_ready = self.cfg.ai.profiles[idx].has_credentials_or_local();
+                    let card_accent = if !is_enabled {
+                        BORDER_DIM
+                    } else if is_ready {
+                        NEON_GREEN
+                    } else {
+                        NEON_AMBER
+                    };
+                    let role_badge = if idx == 0 {
+                        "#1 PRIMARY".to_string()
+                    } else {
+                        format!("#{} BACKUP", idx + 1)
+                    };
+                    let pal = styles::current(ui);
+
+                    Frame::new()
+                        .fill(pal.card_alt)
+                        .stroke(Stroke::new(1.0_f32, card_accent))
+                        .corner_radius(CornerRadius::same(pal.control_radius))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            // Profile Header Row: Enable + Priority + Name + Quick Preset + Test API + Up/Down/Delete
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.checkbox(&mut self.cfg.ai.profiles[idx].enabled, "").changed() {
                                     api_changed = true;
                                 }
-                            }
-                        });
-                    cols[0].add_space(6.0);
-                    cols[0].label(
-                        RichText::new(format!("Custom Base URL (blank = {})", self.cfg.ai.provider.default_base_url()))
-                            .font(FontId::monospace(10.0))
-                            .color(TEXT_MUTED),
-                    );
-                    if cols[0]
-                        .add(
-                            TextEdit::singleline(&mut self.cfg.ai.base_url)
-                                .hint_text(self.cfg.ai.provider.default_base_url())
-                                .desired_width(f32::INFINITY)
-                                .font(FontId::monospace(11.0)),
-                        )
-                        .changed()
-                    {
-                        api_changed = true;
-                    }
+                                neon_badge(ui, &role_badge, if idx == 0 { NEON_PURPLE } else { theme_col });
+                                ui.add(
+                                    TextEdit::singleline(&mut self.cfg.ai.profiles[idx].name)
+                                        .hint_text("Profile Name (e.g. Gemini Primary)")
+                                        .desired_width(175.0)
+                                        .font(FontId::monospace(11.0)),
+                                )
+                                .changed()
+                                .then(|| api_changed = true);
 
-                    cols[1].horizontal(|ui| {
-                        ui.label(RichText::new("AI API Key").font(FontId::monospace(10.5)).color(TEXT_MUTED));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.checkbox(&mut self.show_ai_key, RichText::new("Show").font(FontId::monospace(10.0)));
+                                egui::ComboBox::from_id_salt(format!("ai_preset_slot_{idx}"))
+                                    .width(120.0)
+                                    .selected_text("Apply Preset…")
+                                    .show_ui(ui, |ui| {
+                                        for &(label, ref prov, url, model, opt_key) in presets {
+                                            if ui.selectable_label(false, label).clicked() {
+                                                let p = &mut self.cfg.ai.profiles[idx];
+                                                p.name = label.to_string();
+                                                p.provider = prov.clone();
+                                                p.base_url = url.to_string();
+                                                p.model = model.to_string();
+                                                p.cached_free_models.clear();
+                                                p.cached_available_models.clear();
+                                                if let Some(k) = opt_key {
+                                                    p.api_key = k.to_string();
+                                                }
+                                                self.ai_model_states[idx] = AiModelFetchState::default();
+                                                self.ai_test_states[idx] = ApiTestUiState::default();
+                                                api_changed = true;
+                                            }
+                                        }
+                                    });
+
+                                if self.cfg.ai.profiles[idx].free_only {
+                                    let active_pill = egui::Button::new(
+                                        RichText::new("✔ FREE ONLY")
+                                            .font(FontId::monospace(9.8))
+                                            .color(BG_VOID)
+                                            .strong(),
+                                    )
+                                    .fill(NEON_GREEN)
+                                    .small();
+                                    if ui
+                                        .add(active_pill)
+                                        .on_hover_text("FREE ONLY mode is ACTIVE: scans, retries, summaries, and chat on this API use free ($0) models only. Click to disable.")
+                                        .clicked()
+                                    {
+                                        self.cfg.ai.profiles[idx].free_only = false;
+                                        api_changed = true;
+                                        self.set_toast(
+                                            format!(
+                                                "FREE ONLY disabled for '{}' — all available models allowed.",
+                                                self.cfg.ai.profiles[idx].display_label(idx)
+                                            ),
+                                            NEON_AMBER,
+                                        );
+                                    }
+                                }
+
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if total_profiles > 1
+                                        && ui
+                                            .small_button(RichText::new("✖").color(NEON_RED))
+                                            .on_hover_text("Remove this AI API profile")
+                                            .clicked()
+                                    {
+                                        remove_idx = Some(idx);
+                                    }
+                                    if idx + 1 < total_profiles
+                                        && ui
+                                            .small_button(RichText::new("↓").font(FontId::monospace(11.5)).color(TEXT_MUTED).strong())
+                                            .on_hover_text("Move lower in failover priority")
+                                            .clicked()
+                                    {
+                                        move_down_idx = Some(idx);
+                                    }
+                                    if idx > 0
+                                        && ui
+                                            .small_button(RichText::new("↑").font(FontId::monospace(11.5)).color(theme_col).strong())
+                                            .on_hover_text("Move higher in failover priority")
+                                            .clicked()
+                                    {
+                                        move_up_idx = Some(idx);
+                                    }
+                                    let testing = self.ai_test_states[idx].testing;
+                                    let test_btn = egui::Button::new(
+                                        RichText::new(if testing {
+                                            "⏳ TESTING..."
+                                        } else {
+                                            "⚡ TEST API"
+                                        })
+                                        .font(FontId::monospace(10.0))
+                                        .color(if testing { TEXT_MUTED } else { NEON_GREEN })
+                                        .strong(),
+                                    )
+                                    .small();
+                                    if ui
+                                        .add_enabled(!testing, test_btn)
+                                        .on_hover_text("Send a tiny live generation probe to verify key, quota/credits, URL, and model.")
+                                        .clicked()
+                                    {
+                                        test_ai_idx = Some(idx);
+                                    }
+                                });
+                            });
+
+                            // Inline live AI API Test Result Banner
+                            let tst = &self.ai_test_states[idx];
+                            if tst.testing || tst.ok.is_some() {
+                                ui.add_space(3.0);
+                                let (col, txt) = if tst.testing {
+                                    (NEON_CYAN, format!("⏳ {}", tst.message))
+                                } else if tst.ok == Some(true) {
+                                    (NEON_GREEN, format!("✔ {} ({}ms)", tst.message, tst.elapsed_ms))
+                                } else {
+                                    (NEON_RED, format!("✖ {} ({}ms)", tst.message, tst.elapsed_ms))
+                                };
+                                ui.label(RichText::new(txt).font(FontId::monospace(10.0)).color(col));
+                            }
+
+                            ui.add_space(6.0);
+                            ui.columns(2, |cols| {
+                                // Left Column: Provider + Base URL
+                                cols[0].label(
+                                    RichText::new("AI Provider")
+                                        .font(FontId::monospace(10.0))
+                                        .color(TEXT_MUTED),
+                                );
+                                egui::ComboBox::from_id_salt(format!("ai_prov_cb_{idx}"))
+                                    .width(cols[0].available_width() - 8.0)
+                                    .selected_text(self.cfg.ai.profiles[idx].provider.display_name())
+                                    .show_ui(&mut cols[0], |ui| {
+                                        for p in [
+                                            AiProvider::Gemini,
+                                            AiProvider::OpenaiCompatible,
+                                            AiProvider::Anthropic,
+                                        ] {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.cfg.ai.profiles[idx].provider,
+                                                    p.clone(),
+                                                    p.display_name(),
+                                                )
+                                                .changed()
+                                            {
+                                                self.cfg.ai.profiles[idx].base_url.clear();
+                                                self.cfg.ai.profiles[idx].model.clear();
+                                                self.cfg.ai.profiles[idx].cached_free_models.clear();
+                                                self.cfg.ai.profiles[idx].cached_available_models.clear();
+                                                self.ai_model_states[idx] = AiModelFetchState::default();
+                                                self.ai_test_states[idx] = ApiTestUiState::default();
+                                                api_changed = true;
+                                            }
+                                        }
+                                    });
+                                cols[0].add_space(6.0);
+                                let def_url = self.cfg.ai.profiles[idx].provider.default_base_url();
+                                cols[0].label(
+                                    RichText::new(format!("Custom Base URL (blank = {def_url})"))
+                                        .font(FontId::monospace(9.8))
+                                        .color(TEXT_MUTED),
+                                );
+                                if cols[0]
+                                    .add(
+                                        TextEdit::singleline(&mut self.cfg.ai.profiles[idx].base_url)
+                                            .hint_text(def_url)
+                                            .desired_width(f32::INFINITY)
+                                            .font(FontId::monospace(10.8)),
+                                    )
+                                    .changed()
+                                {
+                                    api_changed = true;
+                                }
+
+                                // Right Column: API Key + Model ID + Load Available / Load Free Models!
+                                cols[1].horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("AI API Key")
+                                            .font(FontId::monospace(10.0))
+                                            .color(TEXT_MUTED),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.checkbox(
+                                            &mut self.show_ai_keys[idx],
+                                            RichText::new("Show").font(FontId::monospace(9.8)),
+                                        );
+                                    });
+                                });
+                                if cols[1]
+                                    .add(
+                                        TextEdit::singleline(&mut self.cfg.ai.profiles[idx].api_key)
+                                            .password(!self.show_ai_keys[idx])
+                                            .desired_width(f32::INFINITY)
+                                            .font(FontId::monospace(10.8)),
+                                    )
+                                    .changed()
+                                {
+                                    api_changed = true;
+                                }
+                                cols[1].add_space(6.0);
+                                let def_model = self.cfg.ai.profiles[idx].default_fallback_hint();
+                                let prof_free_only = self.cfg.ai.profiles[idx].free_only;
+                                cols[1].horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("Model ID (blank = {def_model})"))
+                                            .font(FontId::monospace(9.8))
+                                            .color(TEXT_MUTED),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let loading = self.ai_model_states[idx].loading;
+                                        let free_btn = egui::Button::new(
+                                            RichText::new(if loading {
+                                                "⏳..."
+                                            } else if prof_free_only {
+                                                "✔ FREE ONLY"
+                                            } else {
+                                                "$0 FREE ONLY"
+                                            })
+                                            .font(FontId::monospace(9.6))
+                                            .color(if loading {
+                                                TEXT_MUTED
+                                            } else if prof_free_only {
+                                                BG_VOID
+                                            } else {
+                                                NEON_GREEN
+                                            })
+                                            .strong(),
+                                        )
+                                        .fill(if prof_free_only && !loading {
+                                            NEON_GREEN
+                                        } else {
+                                            pal.card_alt
+                                        })
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            if prof_free_only { NEON_GREEN } else { BORDER_DIM },
+                                        ))
+                                        .small();
+                                        if ui
+                                            .add_enabled(!loading, free_btn)
+                                            .on_hover_text(
+                                                "Activate FREE ONLY mode for this API: loads ONLY free ($0 / :free) models AND guarantees all scans, retries, summaries, and chat use free models only.",
+                                            )
+                                            .clicked()
+                                        {
+                                            let p = &mut self.cfg.ai.profiles[idx];
+                                            p.free_only = true;
+                                            if !p.model.trim().is_empty()
+                                                && !is_model_allowed_in_free_mode(p, &p.model)
+                                            {
+                                                p.model.clear();
+                                            }
+                                            api_changed = true;
+                                            fetch_models_req = Some((idx, ModelListMode::FreeOnly));
+                                        }
+
+                                        let avail_active = !prof_free_only;
+                                        let avail_btn = egui::Button::new(
+                                            RichText::new(if loading {
+                                                "⏳ LOADING..."
+                                            } else {
+                                                "↻ AVAILABLE"
+                                            })
+                                            .font(FontId::monospace(9.6))
+                                            .color(if loading {
+                                                TEXT_MUTED
+                                            } else if avail_active {
+                                                theme_col
+                                            } else {
+                                                TEXT_MUTED
+                                            })
+                                            .strong(),
+                                        )
+                                        .small();
+                                        if ui
+                                            .add_enabled(!loading, avail_btn)
+                                            .on_hover_text(
+                                                "Load all usable available chat models from this API (disables FREE ONLY restriction and hides embeddings, TTS, Whisper, image/video, and inactive models).",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.cfg.ai.profiles[idx].free_only = false;
+                                            api_changed = true;
+                                            fetch_models_req = Some((idx, ModelListMode::AvailableOnly));
+                                        }
+                                    });
+                                });
+                                if cols[1]
+                                    .add(
+                                        TextEdit::singleline(&mut self.cfg.ai.profiles[idx].model)
+                                            .hint_text(def_model)
+                                            .desired_width(f32::INFINITY)
+                                            .font(FontId::monospace(10.8)),
+                                    )
+                                    .changed()
+                                {
+                                    api_changed = true;
+                                }
+
+                                // Loaded Models Selector (populated by clicking ↻ AVAILABLE or $0 FREE ONLY)
+                                if let Some(ref err) = self.ai_model_states[idx].error {
+                                    cols[1].add_space(3.0);
+                                    cols[1].label(
+                                        RichText::new(format!("⚠ {err}"))
+                                            .font(FontId::monospace(9.8))
+                                            .color(NEON_AMBER),
+                                    );
+                                } else if !self.ai_model_states[idx].models.is_empty() {
+                                    cols[1].add_space(4.0);
+                                    let total_m = self.ai_model_states[idx].models.len();
+                                    let is_free_mode = self.cfg.ai.profiles[idx].free_only
+                                        || self.ai_model_states[idx].loaded_mode
+                                            == Some(ModelListMode::FreeOnly);
+                                    if total_m > 12 {
+                                        cols[1].add(
+                                            TextEdit::singleline(&mut self.ai_model_states[idx].filter)
+                                                .hint_text(format!("Filter {total_m} loaded models..."))
+                                                .desired_width(f32::INFINITY)
+                                                .font(FontId::monospace(10.0)),
+                                        );
+                                        cols[1].add_space(3.0);
+                                    }
+                                    let filter_low = self.ai_model_states[idx].filter.trim().to_lowercase();
+                                    let filtered_models: Vec<String> = self.ai_model_states[idx]
+                                        .models
+                                        .iter()
+                                        .filter(|m| filter_low.is_empty() || m.to_lowercase().contains(&filter_low))
+                                        .take(150)
+                                        .cloned()
+                                        .collect();
+                                    let fallback_opt_lbl = if is_free_mode {
+                                        "(auto fallback — free models only)"
+                                    } else {
+                                        "(auto fallback)"
+                                    };
+                                    let current_sel = if self.cfg.ai.profiles[idx].model.trim().is_empty() {
+                                        fallback_opt_lbl.to_string()
+                                    } else {
+                                        self.cfg.ai.profiles[idx].model.clone()
+                                    };
+                                    cols[1].horizontal(|ui| {
+                                        let (badge_txt, badge_col) = if is_free_mode {
+                                            (format!("{total_m} FREE"), NEON_GREEN)
+                                        } else {
+                                            (format!("{total_m} AVAIL"), theme_col)
+                                        };
+                                        neon_badge(ui, &badge_txt, badge_col);
+                                        egui::ComboBox::from_id_salt(format!("ai_loaded_models_cb_{idx}"))
+                                            .width((ui.available_width() - 4.0).max(150.0))
+                                            .selected_text(current_sel)
+                                            .show_ui(ui, |ui| {
+                                                if ui
+                                                    .selectable_label(
+                                                        self.cfg.ai.profiles[idx].model.trim().is_empty(),
+                                                        fallback_opt_lbl,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.cfg.ai.profiles[idx].model.clear();
+                                                    api_changed = true;
+                                                }
+                                                for m in &filtered_models {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut self.cfg.ai.profiles[idx].model,
+                                                            m.clone(),
+                                                            m,
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        api_changed = true;
+                                                    }
+                                                }
+                                            });
+                                    });
+                                }
+                            });
                         });
-                    });
-                    if cols[1]
-                        .add(
-                            TextEdit::singleline(&mut self.cfg.ai.api_key)
-                                .password(!self.show_ai_key)
-                                .desired_width(f32::INFINITY)
-                                .font(FontId::monospace(11.0)),
-                        )
-                        .changed()
-                    {
-                        api_changed = true;
-                    }
-                    cols[1].add_space(6.0);
-                    cols[1].label(
-                        RichText::new(format!("Model ID (blank = {})", self.cfg.ai.provider.default_model()))
-                            .font(FontId::monospace(10.0))
-                            .color(TEXT_MUTED),
-                    );
-                    if cols[1]
-                        .add(
-                            TextEdit::singleline(&mut self.cfg.ai.model)
-                                .hint_text(self.cfg.ai.provider.default_model())
-                                .desired_width(f32::INFINITY)
-                                .font(FontId::monospace(11.0)),
-                        )
-                        .changed()
-                    {
-                        api_changed = true;
-                    }
-                });
+                    ui.add_space(6.0);
+                }
             });
+
+            if let Some(i) = move_up_idx {
+                if i > 0 && i < self.cfg.ai.profiles.len() {
+                    self.cfg.ai.profiles.swap(i, i - 1);
+                    self.show_ai_keys.swap(i, i - 1);
+                    self.ai_model_states.swap(i, i - 1);
+                    self.ai_test_states.swap(i, i - 1);
+                    if self.ai_mission_target == AiMissionTarget::Specific(i) {
+                        self.ai_mission_target = AiMissionTarget::Specific(i - 1);
+                    } else if self.ai_mission_target == AiMissionTarget::Specific(i - 1) {
+                        self.ai_mission_target = AiMissionTarget::Specific(i);
+                    }
+                    api_changed = true;
+                }
+            } else if let Some(i) = move_down_idx {
+                if i + 1 < self.cfg.ai.profiles.len() {
+                    self.cfg.ai.profiles.swap(i, i + 1);
+                    self.show_ai_keys.swap(i, i + 1);
+                    self.ai_model_states.swap(i, i + 1);
+                    self.ai_test_states.swap(i, i + 1);
+                    if self.ai_mission_target == AiMissionTarget::Specific(i) {
+                        self.ai_mission_target = AiMissionTarget::Specific(i + 1);
+                    } else if self.ai_mission_target == AiMissionTarget::Specific(i + 1) {
+                        self.ai_mission_target = AiMissionTarget::Specific(i);
+                    }
+                    api_changed = true;
+                }
+            } else if let Some(i) = remove_idx {
+                if self.cfg.ai.profiles.len() > 1 && i < self.cfg.ai.profiles.len() {
+                    self.cfg.ai.profiles.remove(i);
+                    self.show_ai_keys.remove(i);
+                    self.ai_model_states.remove(i);
+                    self.ai_test_states.remove(i);
+                    if let AiMissionTarget::Specific(sel) = self.ai_mission_target {
+                        if sel == i {
+                            self.ai_mission_target = AiMissionTarget::AutoFailover;
+                        } else if sel > i {
+                            self.ai_mission_target = AiMissionTarget::Specific(sel - 1);
+                        }
+                    }
+                    api_changed = true;
+                }
+            }
+            if api_changed {
+                self.cfg.ai.sync_legacy_from_profiles();
+            }
+            if let Some((i, mode)) = fetch_models_req {
+                self.fetch_models_for_profile(i, mode);
+            }
+            if test_all_ai {
+                self.test_all_ai_profiles();
+            } else if let Some(i) = test_ai_idx {
+                self.test_ai_profile(i);
+            }
+            if trigger_test_all_scanners {
+                self.test_all_enabled_scanners();
+            }
 
             ui.add_space(10.0);
 
@@ -5941,7 +8760,9 @@ impl CyberScannerApp {
 
     fn ui_scanner_profile_card(&mut self, ui: &mut egui::Ui, provider: ScannerProvider, idx: usize) -> bool {
         let mut changed = false;
+        let mut trigger_test = false;
         let theme_col = theme_accent(&self.cfg.ui.accent_theme);
+        let test_state = self.scanner_test_states[idx].clone();
         let prof = self.cfg.scanners.get_mut(provider);
         let accent = if prof.enabled {
             if provider.is_local_only() {
@@ -5965,7 +8786,7 @@ impl CyberScannerApp {
         let portal_url = provider.api_portal_url();
         let tip = scanner_tooltip(provider);
 
-        cyber_card_sized(ui, accent, Some(195.0), |ui| {
+        cyber_card_sized(ui, accent, Some(212.0), |ui| {
             ui.horizontal(|ui| {
                 if ui.checkbox(&mut prof.enabled, "").on_hover_text(&tip).changed() {
                     changed = true;
@@ -6002,8 +8823,44 @@ impl CyberScannerApp {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     neon_badge(ui, if prof.enabled { "ON" } else { "OFF" }, if prof.enabled { accent } else { TEXT_MUTED });
+                    let test_lbl = if test_state.testing {
+                        "⏳..."
+                    } else if provider.is_local_only() {
+                        "⚡ TEST TOOL"
+                    } else {
+                        "⚡ TEST API"
+                    };
+                    let test_btn = egui::Button::new(
+                        RichText::new(test_lbl)
+                            .font(FontId::monospace(9.8))
+                            .color(if test_state.testing { TEXT_MUTED } else { NEON_GREEN })
+                            .strong(),
+                    )
+                    .small();
+                    if ui
+                        .add_enabled(!test_state.testing, test_btn)
+                        .on_hover_text(if provider.is_local_only() {
+                            "Check whether this offline scanner binary is available locally."
+                        } else {
+                            "Send a lightweight read-only request to test API connectivity and key validity."
+                        })
+                        .clicked()
+                    {
+                        trigger_test = true;
+                    }
                 });
             });
+
+            if test_state.testing || test_state.ok.is_some() {
+                let (col, txt) = if test_state.testing {
+                    (NEON_CYAN, format!("⏳ {}", test_state.message))
+                } else if test_state.ok == Some(true) {
+                    (NEON_GREEN, format!("✔ {} ({}ms)", test_state.message, test_state.elapsed_ms))
+                } else {
+                    (NEON_RED, format!("✖ {} ({}ms)", test_state.message, test_state.elapsed_ms))
+                };
+                ui.label(RichText::new(txt).font(FontId::monospace(9.8)).color(col));
+            }
 
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -6142,6 +8999,9 @@ impl CyberScannerApp {
                 changed = true;
             }
         });
+        if trigger_test {
+            self.test_scanner_profile(idx, provider);
+        }
         changed
     }
 
@@ -6420,6 +9280,7 @@ impl CyberScannerApp {
                 match import_encrypted_config(&path, "") {
                     Ok(new_cfg) => {
                         self.cfg = new_cfg;
+                        self.sync_ai_ui_vecs();
                         self.opt_no_upload = !self.cfg.preferences.allow_upload_by_default;
                         self.opt_deep = self.cfg.preferences.deep_vt_relationships;
                         apply_cyber_theme(ctx, &self.cfg.ui);
@@ -6565,6 +9426,7 @@ impl CyberScannerApp {
                                     match import_encrypted_config(src, &self.backup_pass) {
                                         Ok(new_cfg) => {
                                             self.cfg = new_cfg;
+                                            self.sync_ai_ui_vecs();
                                             self.opt_no_upload = !self.cfg.preferences.allow_upload_by_default;
                                             self.opt_deep = self.cfg.preferences.deep_vt_relationships;
                                             apply_cyber_theme(ctx, &self.cfg.ui);
@@ -6596,8 +9458,47 @@ impl CyberScannerApp {
 
     fn ui_history(&mut self, ui: &mut egui::Ui) {
         let theme_col = theme_accent(&self.cfg.ui.accent_theme);
-        ui.horizontal(|ui| {
-            section_heading(ui, &format!("SCAN HISTORY ({})", self.history_items.len()), theme_col);
+        let all_count = self.history_items.len();
+        let folders_count = self
+            .history_items
+            .iter()
+            .filter(|i| matches!(i.kind, HistoryKind::FolderAudit { .. }))
+            .count();
+        let completed_count = self
+            .history_items
+            .iter()
+            .filter(|i| match &i.kind {
+                HistoryKind::FileScan { scan_status, .. } => scan_status.is_complete(),
+                HistoryKind::FolderAudit { audit } => audit.status.is_complete(),
+            })
+            .count();
+        let incomplete_count = self
+            .history_items
+            .iter()
+            .filter(|i| match &i.kind {
+                HistoryKind::FileScan { scan_status, .. } => scan_status.can_resume(),
+                HistoryKind::FolderAudit { audit } => audit.status.can_resume(),
+            })
+            .count();
+        let failed_count = self
+            .history_items
+            .iter()
+            .filter(|i| match &i.kind {
+                HistoryKind::FileScan { scan_status, .. } => scan_status.is_failed(),
+                HistoryKind::FolderAudit { audit } => {
+                    audit.status.is_failed()
+                        || audit.items.iter().any(|x| {
+                            matches!(
+                                x.status,
+                                BatchItemPersistedStatus::Failed | BatchItemPersistedStatus::AiFailed
+                            )
+                        })
+                }
+            })
+            .count();
+
+        ui.horizontal_wrapped(|ui| {
+            section_heading(ui, &format!("SCAN HISTORY ({all_count})"), theme_col);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("↻ REFRESH").clicked() {
                     self.history_items = load_scan_history(&self.paths.reports_dir);
@@ -6609,36 +9510,375 @@ impl CyberScannerApp {
         });
         ui.add_space(6.0);
 
-        let items = self.history_items.clone();
+        // Filter strip + search bar
+        ui.horizontal_wrapped(|ui| {
+            for (filt, lbl, col) in [
+                (HistoryFilter::All, format!("ALL ({all_count})"), theme_col),
+                (HistoryFilter::Folders, format!("FOLDERS ({folders_count})"), NEON_PURPLE),
+                (HistoryFilter::Completed, format!("COMPLETED ({completed_count})"), NEON_GREEN),
+                (
+                    HistoryFilter::Incomplete,
+                    format!("INCOMPLETE / CANCELLED ({incomplete_count})"),
+                    NEON_AMBER,
+                ),
+                (HistoryFilter::Failed, format!("FAILED ({failed_count})"), NEON_RED),
+            ] {
+                if styled_tab_btn(
+                    ui,
+                    &lbl,
+                    col,
+                    self.history_filter == filt,
+                    "Filter scan history entries by type or completion state.",
+                ) {
+                    self.history_filter = filt;
+                }
+            }
+            ui.add_space(6.0);
+            ui.add(
+                TextEdit::singleline(&mut self.history_search)
+                    .hint_text("Search file or folder name...")
+                    .desired_width(210.0)
+                    .font(FontId::monospace(11.0)),
+            );
+        });
+        ui.add_space(8.0);
+
+        let search_low = self.history_search.trim().to_lowercase();
+        let items: Vec<HistoryEntry> = self
+            .history_items
+            .iter()
+            .filter(|i| {
+                let match_filter = match self.history_filter {
+                    HistoryFilter::All => true,
+                    HistoryFilter::Folders => matches!(i.kind, HistoryKind::FolderAudit { .. }),
+                    HistoryFilter::Completed => match &i.kind {
+                        HistoryKind::FileScan { scan_status, .. } => scan_status.is_complete(),
+                        HistoryKind::FolderAudit { audit } => audit.status.is_complete(),
+                    },
+                    HistoryFilter::Incomplete => match &i.kind {
+                        HistoryKind::FileScan { scan_status, .. } => scan_status.can_resume(),
+                        HistoryKind::FolderAudit { audit } => audit.status.can_resume(),
+                    },
+                    HistoryFilter::Failed => match &i.kind {
+                        HistoryKind::FileScan { scan_status, .. } => scan_status.is_failed(),
+                        HistoryKind::FolderAudit { audit } => {
+                            audit.status.is_failed()
+                                || audit.items.iter().any(|x| {
+                                    matches!(
+                                        x.status,
+                                        BatchItemPersistedStatus::Failed | BatchItemPersistedStatus::AiFailed
+                                    )
+                                })
+                        }
+                    },
+                };
+                let match_search = search_low.is_empty()
+                    || i.display_name.to_lowercase().contains(&search_low)
+                    || i.scanners_label.to_lowercase().contains(&search_low);
+                match_filter && match_search
+            })
+            .cloned()
+            .collect();
+
+        let busy = self.scan_control.is_some();
+
         ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             if items.is_empty() {
                 cyber_card(ui, BORDER_DIM, |ui| {
-                    ui.label(RichText::new("No saved scan reports yet.").color(TEXT_MUTED));
+                    ui.label(
+                        RichText::new("No matching scan reports or folder audits found.")
+                            .color(TEXT_MUTED),
+                    );
                 });
                 return;
             }
             for item in &items {
-                let (col, _) = verdict_color_title(&item.verdict);
-                cyber_card(ui, col, |ui| {
-                    ui.horizontal(|ui| {
-                        neon_badge(ui, &item.verdict, col);
-                        ui.label(RichText::new(format!("{}/100", item.risk_score)).font(FontId::monospace(11.5)).color(styles::adapt_semantic_color(col, styles::current(ui))).strong());
-                        ui.label(RichText::new(&item.file_name).font(FontId::monospace(12.5)).color(styles::current(ui).text_strong).strong());
-                        ui.label(RichText::new(&item.scanners_label).font(FontId::monospace(10.5)).color(theme_col));
-                        ui.label(RichText::new(&item.generated_at).font(FontId::monospace(10.5)).color(TEXT_MUTED));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("FOLDER").clicked() {
-                                let _ = open::that(&item.dir);
-                            }
-                            if ui.button("HTML").clicked() {
-                                let _ = open::that(&item.html_path);
-                            }
-                            if ui.button(RichText::new("LOAD IN HUD").color(theme_col)).clicked() {
-                                self.load_history_into_hud(item);
+                match &item.kind {
+                    HistoryKind::FolderAudit { audit } => {
+                        let done_n = audit
+                            .items
+                            .iter()
+                            .filter(|x| x.status == BatchItemPersistedStatus::Done)
+                            .count();
+                        let fail_n = audit
+                            .items
+                            .iter()
+                            .filter(|x| {
+                                matches!(
+                                    x.status,
+                                    BatchItemPersistedStatus::Failed | BatchItemPersistedStatus::AiFailed
+                                )
+                            })
+                            .count();
+                        let stop_n = audit
+                            .items
+                            .iter()
+                            .filter(|x| {
+                                matches!(
+                                    x.status,
+                                    BatchItemPersistedStatus::Cancelled
+                                        | BatchItemPersistedStatus::Queued
+                                        | BatchItemPersistedStatus::Scanning
+                                )
+                            })
+                            .count();
+                        let status_col = if audit.status.is_complete() {
+                            NEON_GREEN
+                        } else if audit.status.is_failed() {
+                            NEON_RED
+                        } else {
+                            NEON_AMBER
+                        };
+                        let mut open_action: Option<&str> = None;
+
+                        cyber_card(ui, NEON_PURPLE, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                neon_badge(ui, "FOLDER AUDIT", NEON_PURPLE);
+                                neon_badge(ui, audit.status.badge_label(), status_col);
+                                ui.label(
+                                    RichText::new(&item.display_name)
+                                        .font(FontId::monospace(12.5))
+                                        .color(styles::current(ui).text_strong)
+                                        .strong(),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{done_n}/{} done{}{}",
+                                        audit.items.len(),
+                                        if fail_n > 0 { format!(" · {fail_n} failed") } else { String::new() },
+                                        if stop_n > 0 { format!(" · {stop_n} stopped") } else { String::new() },
+                                    ))
+                                    .font(FontId::monospace(10.8))
+                                    .color(status_col),
+                                );
+                                ui.label(
+                                    RichText::new(&item.generated_at)
+                                        .font(FontId::monospace(10.2))
+                                        .color(TEXT_MUTED),
+                                );
+
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.button("FOLDER").clicked() {
+                                        let _ = open::that(&item.dir);
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !busy,
+                                            egui::Button::new(
+                                                RichText::new("VIEW AUDIT").color(theme_col),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        open_action = Some("view");
+                                    }
+                                    if fail_n > 0
+                                        && ui
+                                            .add_enabled(
+                                                !busy,
+                                                egui::Button::new(
+                                                    RichText::new("↻ RETRY FAILED")
+                                                        .color(NEON_AMBER)
+                                                        .strong(),
+                                                ),
+                                            )
+                                            .clicked()
+                                    {
+                                        open_action = Some("retry_failed");
+                                    }
+                                    if stop_n > 0
+                                        && ui
+                                            .add_enabled(
+                                                !busy,
+                                                egui::Button::new(
+                                                    RichText::new("▶ RESUME")
+                                                        .color(BG_VOID)
+                                                        .strong(),
+                                                )
+                                                .fill(NEON_CYAN),
+                                            )
+                                            .clicked()
+                                    {
+                                        open_action = Some("resume");
+                                    }
+                                });
+                            });
+                        });
+                        if let Some(act) = open_action {
+                            let auto = if act == "view" { None } else { Some(act) };
+                            self.load_folder_audit_from_history(&item.dir, audit, auto);
+                        }
+                    }
+                    HistoryKind::FileScan {
+                        html_path,
+                        verdict,
+                        risk_score,
+                        scan_status,
+                        completed_scanners,
+                        total_scanners,
+                        failure_reason,
+                        source_filepath,
+                        ..
+                    } => {
+                        let col = if scan_status.is_complete() {
+                            verdict_color_title(verdict).0
+                        } else if scan_status.is_failed() {
+                            NEON_RED
+                        } else {
+                            NEON_AMBER
+                        };
+                        let mut file_action: Option<&str> = None;
+
+                        cyber_card(ui, col, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if scan_status.is_complete() {
+                                    neon_badge(ui, verdict, col);
+                                    ui.label(
+                                        RichText::new(format!("{risk_score}/100"))
+                                            .font(FontId::monospace(11.5))
+                                            .color(styles::adapt_semantic_color(col, styles::current(ui)))
+                                            .strong(),
+                                    );
+                                } else {
+                                    neon_badge(ui, scan_status.badge_label(), col);
+                                    if *total_scanners > 0 {
+                                        ui.label(
+                                            RichText::new(format!("{completed_scanners}/{total_scanners} scanners"))
+                                                .font(FontId::monospace(10.5))
+                                                .color(col)
+                                                .strong(),
+                                        );
+                                    }
+                                }
+                                ui.label(
+                                    RichText::new(&item.display_name)
+                                        .font(FontId::monospace(12.5))
+                                        .color(styles::current(ui).text_strong)
+                                        .strong(),
+                                );
+                                if !item.scanners_label.is_empty() {
+                                    ui.label(
+                                        RichText::new(&item.scanners_label)
+                                            .font(FontId::monospace(10.2))
+                                            .color(theme_col),
+                                    );
+                                }
+                                ui.label(
+                                    RichText::new(&item.generated_at)
+                                        .font(FontId::monospace(10.2))
+                                        .color(TEXT_MUTED),
+                                );
+
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.button("FOLDER").clicked() {
+                                        let _ = open::that(&item.dir);
+                                    }
+                                    if html_path.is_file() && ui.button("HTML").clicked() {
+                                        let _ = open::that(html_path);
+                                    }
+                                    let view_lbl = if scan_status.is_complete() {
+                                        "LOAD IN HUD"
+                                    } else {
+                                        "VIEW"
+                                    };
+                                    if ui
+                                        .button(RichText::new(view_lbl).color(theme_col))
+                                        .clicked()
+                                    {
+                                        file_action = Some("view");
+                                    }
+                                    if *scan_status == ScanRecordStatus::AiFailed
+                                        && ui
+                                            .add_enabled(
+                                                !busy,
+                                                egui::Button::new(
+                                                    RichText::new("↻ RETRY AI")
+                                                        .color(BG_VOID)
+                                                        .strong(),
+                                                )
+                                                .fill(NEON_GREEN),
+                                            )
+                                            .clicked()
+                                    {
+                                        file_action = Some("retry_ai");
+                                    }
+                                    if scan_status.is_failed()
+                                        && source_filepath.as_ref().is_some_and(|p| p.is_file())
+                                        && ui
+                                            .add_enabled(
+                                                !busy,
+                                                egui::Button::new(
+                                                    RichText::new("↻ RETRY")
+                                                        .color(NEON_AMBER)
+                                                        .strong(),
+                                                ),
+                                            )
+                                            .clicked()
+                                    {
+                                        file_action = Some("retry_full");
+                                    }
+                                    if scan_status.can_resume()
+                                        && ui
+                                            .add_enabled(
+                                                !busy,
+                                                egui::Button::new(
+                                                    RichText::new("▶ RESUME")
+                                                        .color(BG_VOID)
+                                                        .strong(),
+                                                )
+                                                .fill(NEON_CYAN),
+                                            )
+                                            .clicked()
+                                    {
+                                        file_action = Some("resume");
+                                    }
+                                });
+                            });
+                            if let Some(ref reason) = failure_reason {
+                                if !scan_status.is_complete() && !reason.trim().is_empty() {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "↳ {}",
+                                            reason.chars().take(160).collect::<String>()
+                                        ))
+                                        .font(FontId::monospace(10.0))
+                                        .color(NEON_AMBER),
+                                    )
+                                    .on_hover_text(reason);
+                                }
                             }
                         });
-                    });
-                });
+
+                        match file_action {
+                            Some("view") => {
+                                self.load_history_file_into_hud(&item.dir, html_path, &item.display_name);
+                            }
+                            Some("resume") => {
+                                if let Some(scan) = self.load_history_file_into_hud(
+                                    &item.dir,
+                                    html_path,
+                                    &item.display_name,
+                                ) {
+                                    self.resume_scan(scan);
+                                }
+                            }
+                            Some("retry_ai") => {
+                                if self
+                                    .load_history_file_into_hud(&item.dir, html_path, &item.display_name)
+                                    .is_some()
+                                {
+                                    self.retry_ai_analysis();
+                                }
+                            }
+                            Some("retry_full") => {
+                                if let Some(fp) = source_filepath.clone() {
+                                    self.retry_failed_scan(fp, Some(item.dir.clone()));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 ui.add_space(6.0);
             }
         });
@@ -6751,6 +9991,9 @@ pub(super) fn scanner_tab_badge(
 ) -> (String, Color32) {
     if sr.was_skipped() {
         return (format!("{} · SKIPPED", sr.short_label.to_uppercase()), TEXT_MUTED);
+    }
+    if sr.was_cancelled() {
+        return (format!("{} · CANCELLED", sr.short_label.to_uppercase()), NEON_AMBER);
     }
     if sr.error.is_some() {
         return (format!("{} · ERR", sr.short_label.to_uppercase()), NEON_AMBER);
@@ -7595,17 +10838,53 @@ fn load_scan_history(reports_dir: &Path) -> Vec<HistoryEntry> {
         if !dir.is_dir() {
             continue;
         }
+        let folder_name = ent.file_name().to_string_lossy().to_string();
+
+        // 1. Folder Audit record (batch_audit.json)
+        let batch_path = dir.join("batch_audit.json");
+        if batch_path.is_file() {
+            if let Ok(raw) = fs::read_to_string(&batch_path) {
+                if let Ok(mut audit) = serde_json::from_str::<SavedBatchAudit>(&raw) {
+                    if audit.status == ScanRecordStatus::InProgress {
+                        audit.status = ScanRecordStatus::Incomplete;
+                    }
+                    let generated_at: String = audit.updated_at.chars().take(19).collect();
+                    let sort_key = if !audit.updated_at.is_empty() {
+                        audit.updated_at.clone()
+                    } else {
+                        folder_name.clone()
+                    };
+                    entries.push(HistoryEntry {
+                        folder_name,
+                        dir,
+                        display_name: audit.folder_name.clone(),
+                        scanners_label: audit.scanners_label.clone(),
+                        generated_at,
+                        sort_key,
+                        kind: HistoryKind::FolderAudit { audit },
+                    });
+                }
+            }
+            continue;
+        }
+
+        // 2. File Scan record (vt_full_report.json — completed, cancelled, incomplete, AI failed, or failed)
         let json_path = dir.join("vt_full_report.json");
         let html_path = dir.join("report.html");
         if !json_path.is_file() {
             continue;
         }
-        let folder_name = ent.file_name().to_string_lossy().to_string();
         let mut file_name = folder_name.clone();
         let mut verdict = "UNKNOWN".to_string();
         let mut risk_score = 0u8;
         let mut scanners_label = String::new();
         let mut generated_at = String::new();
+        let mut sort_key = folder_name.clone();
+        let mut scan_status = ScanRecordStatus::Completed;
+        let mut completed_scanners = 0usize;
+        let mut total_scanners = 0usize;
+        let mut failure_reason = None;
+        let mut source_filepath = None;
 
         if let Ok(raw) = fs::read_to_string(&json_path) {
             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
@@ -7618,11 +10897,59 @@ fn load_scan_history(reports_dir: &Path) -> Vec<HistoryEntry> {
                 if let Some(rs) = v.pointer("/ai_analysis/risk_score").and_then(|x| x.as_u64()) {
                     risk_score = rs as u8;
                 }
-                if let Some(sp) = v.get("scanner_providers").or_else(|| v.get("scanner_provider")).and_then(|x| x.as_str()) {
+                if let Some(sp) = v
+                    .get("scanner_providers")
+                    .or_else(|| v.get("scanner_provider"))
+                    .and_then(|x| x.as_str())
+                {
                     scanners_label = sp.to_string();
                 }
                 if let Some(ga) = v.get("generated_at").and_then(|x| x.as_str()) {
                     generated_at = ga.chars().take(19).collect();
+                    sort_key = ga.to_string();
+                }
+                if let Some(st) = v
+                    .get("scan_status")
+                    .and_then(|x| serde_json::from_value::<ScanRecordStatus>(x.clone()).ok())
+                {
+                    scan_status = if st == ScanRecordStatus::InProgress {
+                        ScanRecordStatus::Incomplete
+                    } else {
+                        st
+                    };
+                }
+                if let Some(rs) = v
+                    .get("resume_state")
+                    .and_then(|x| serde_json::from_value::<ScanResumeState>(x.clone()).ok())
+                {
+                    failure_reason = rs.failure_reason.clone();
+                    if !rs.filepath.is_empty() {
+                        source_filepath = Some(PathBuf::from(&rs.filepath));
+                    }
+                    total_scanners = rs.planned_providers.len() + usize::from(rs.planned_local_enabled);
+                    if rs.local_completed {
+                        completed_scanners += 1;
+                    }
+                }
+                if source_filepath.is_none() {
+                    if let Some(fp) = v.pointer("/local_static/file_path").and_then(|x| x.as_str()) {
+                        if !fp.is_empty() {
+                            source_filepath = Some(PathBuf::from(fp));
+                        }
+                    }
+                }
+                if let Some(results) = v.pointer("/multi_scanner/results").and_then(|x| x.as_array()) {
+                    if total_scanners == 0 {
+                        total_scanners = results.len();
+                    }
+                    let done_cloud = results
+                        .iter()
+                        .filter(|r| {
+                            r.get("intel").is_some_and(|i| !i.is_null())
+                                || r.get("error").and_then(|e| e.as_str()) == Some("Skipped by user")
+                        })
+                        .count();
+                    completed_scanners += done_cloud;
                 }
             }
         }
@@ -7630,17 +10957,24 @@ fn load_scan_history(reports_dir: &Path) -> Vec<HistoryEntry> {
         entries.push(HistoryEntry {
             folder_name,
             dir,
-            html_path,
-            json_path,
-            file_name,
-            verdict,
-            risk_score,
+            display_name: file_name,
             scanners_label,
             generated_at,
+            sort_key,
+            kind: HistoryKind::FileScan {
+                html_path,
+                verdict,
+                risk_score,
+                scan_status,
+                completed_scanners,
+                total_scanners,
+                failure_reason,
+                source_filepath,
+            },
         });
     }
-    entries.sort_by(|a, b| b.folder_name.cmp(&a.folder_name));
-    entries.truncate(30);
+    entries.sort_by(|a, b| b.sort_key.cmp(&a.sort_key).then_with(|| b.folder_name.cmp(&a.folder_name)));
+    entries.truncate(200);
     entries
 }
 

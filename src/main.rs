@@ -174,19 +174,34 @@ fn apply_cli_overrides(cfg: &mut AppConfig, cli: &Cli) {
             }
         }
     }
+    let mut ai_overridden = false;
     if let Some(ref p) = cli.ai_provider {
         if let Some(parsed) = AiProvider::from_str_loose(p) {
             cfg.ai.provider = parsed;
+            ai_overridden = true;
         }
     }
     if let Some(ref k) = cli.ai_key {
         cfg.ai.api_key = k.trim().to_string();
+        ai_overridden = true;
     }
     if let Some(ref u) = cli.ai_url {
         cfg.ai.base_url = u.trim().to_string();
+        ai_overridden = true;
     }
     if let Some(ref m) = cli.ai_model {
         cfg.ai.model = m.trim().to_string();
+        ai_overridden = true;
+    }
+    if ai_overridden {
+        cfg.ai.ensure_profiles();
+        if let Some(first) = cfg.ai.profiles.first_mut() {
+            first.enabled = true;
+            first.provider = cfg.ai.provider.clone();
+            first.api_key = cfg.ai.api_key.clone();
+            first.base_url = cfg.ai.base_url.clone();
+            first.model = cfg.ai.model.clone();
+        }
     }
 }
 
@@ -291,7 +306,11 @@ async fn scan_single_file_cli(
         .await?;
     sp3.finish_and_clear();
 
-    let ai_label = cfg.ai.provider.as_str().to_string();
+    let ai_label = if analyst.active_provider_label.is_empty() {
+        cfg.ai.provider.as_str().to_string()
+    } else {
+        analyst.active_provider_label.clone()
+    };
     render_terminal_report(&local, &bundle, &analysis, &ai_label, &model_used);
 
     let saved = save_reports(

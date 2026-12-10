@@ -1,8 +1,8 @@
 1 ICON "icon.ico"
 
 1 VERSIONINFO
-FILEVERSION 5,0,0,0
-PRODUCTVERSION 5,0,0,0
+FILEVERSION 5,1,0,0
+PRODUCTVERSION 5,1,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -15,11 +15,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "CrackOrTrap"
             VALUE "FileDescription", "CrackOrTrap - Malware vs. Crack Analyzer"
-            VALUE "FileVersion", "5.0.0.0"
+            VALUE "FileVersion", "5.1.0.0"
             VALUE "InternalName", "CrackOrTrap"
             VALUE "OriginalFilename", "CrackOrTrap.exe"
             VALUE "ProductName", "CrackOrTrap"
-            VALUE "ProductVersion", "5.0.0"
+            VALUE "ProductVersion", "5.1.0"
         END
     END
     BLOCK "VarFileInfo"

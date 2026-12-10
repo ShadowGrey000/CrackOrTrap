@@ -88,11 +88,32 @@ poll_interval_secs = 5
 rate_delay_secs = 0
 
 [ai]
+# Legacy single-provider fallback fields (automatically synced with the primary [[ai.profiles]] entry)
 provider = "gemini"
 api_key = "YOUR_AI_API_KEY"
 base_url = ""
 model = ""
 timeout_secs = 60
+
+# Ordered multi-AI failover chain: if #1 hits rate limits, quota, billing, or auth errors,
+# CrackOrTrap automatically continues to #2, #3, etc. Leave `model = ""` for (auto fallback).
+[[ai.profiles]]
+name = "Gemini Primary"
+enabled = true
+provider = "gemini"
+api_key = "YOUR_GEMINI_API_KEY"
+base_url = ""
+model = ""
+free_only = false
+
+[[ai.profiles]]
+name = "OpenRouter Free Backup"
+enabled = false
+provider = "openai_compatible"
+api_key = "YOUR_OPENROUTER_API_KEY"
+base_url = "https://openrouter.ai/api/v1"
+model = ""
+free_only = true
 
 [preferences]
 auto_open_html = false
