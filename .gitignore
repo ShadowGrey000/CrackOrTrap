@@ -9,7 +9,7 @@
 # Personal data, secrets, encrypted configs & backups (NEVER commit!)
 /personal/
 config.enc
-config.enc.tmp
+config.enc.*
 config.toml
 config.local.json
 *.vtbackup
@@ -29,6 +29,7 @@ config.local.json
 /tools/die/
 /rules/yara-forge-core.yar
 /rules/yara_forge_tmp/
+/rules/yara-compiled.*
 
 # OS & editor junk
 .DS_Store

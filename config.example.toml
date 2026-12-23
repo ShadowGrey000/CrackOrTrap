@@ -59,6 +59,9 @@ base_url = ""
 poll_interval_secs = 8
 rate_delay_secs = 0
 
+# Local engines also take a time limit per scan:
+#   offline_timeout_mode = "default" | "unlimited" | "custom"
+#   offline_timeout_secs = 600        # used by "custom"
 [scanners.windows_defender]
 enabled = true
 api_key = ""
@@ -121,14 +124,13 @@ save_to_desktop = false
 allow_upload_by_default = true
 enable_local_pe_yarax = true
 deep_vt_relationships = false
-offline_timeout_mode = "dynamic"
-offline_fixed_timeout_secs = 180
 single_scan_limit = "unlimited"
-single_scan_custom_secs = 300
+single_scan_custom_secs = 600
 
 [ui]
 ui_scale = 1.0
 font_size = 13.0
+# Style: signal, cyber_cyan, terminal, obsidian or daylight. Add an accent with "+", e.g. "signal+violet"
 accent_theme = "signal"
 show_cyber_grid = true
 compact_mode = false

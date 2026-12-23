@@ -289,9 +289,22 @@ impl AiProvider {
 
     pub fn default_model(&self) -> &'static str {
         match self {
-            Self::Gemini => "(auto fallback: gemini-3-flash-preview)",
+            Self::Gemini => "(auto fallback: gemini-3.8-flash)",
             Self::OpenaiCompatible => "(auto fallback: provider models)",
-            Self::Anthropic => "(auto fallback: claude-sonnet-4)",
+            Self::Anthropic => "(auto fallback: claude-sonnet-5-6)",
+        }
+    }
+
+    /// Base URL implied by a friendly provider name such as `groq` or `ollama` (empty = official default).
+    pub fn preset_base_url(name: &str) -> &'static str {
+        match name.trim().to_lowercase().as_str() {
+            "openai" => "https://api.openai.com/v1",
+            "openrouter" => "https://openrouter.ai/api/v1",
+            "groq" => "https://api.groq.com/openai/v1",
+            "deepseek" => "https://api.deepseek.com/v1",
+            "lmstudio" => "http://127.0.0.1:1234/v1",
+            "ollama" => "http://127.0.0.1:11434/v1",
+            _ => "",
         }
     }
 
@@ -592,19 +605,19 @@ impl AiApiProfile {
             }
         } else {
             match self.provider {
-                AiProvider::Gemini => "(auto fallback: gemini-3-flash-preview)",
-                AiProvider::Anthropic => "(auto fallback: claude-sonnet-4)",
+                AiProvider::Gemini => "(auto fallback: gemini-3.8-flash)",
+                AiProvider::Anthropic => "(auto fallback: claude-sonnet-5-6)",
                 AiProvider::OpenaiCompatible => {
                     if self.is_local_endpoint() {
                         "(auto fallback: local models)"
                     } else if url.contains("openrouter.ai") {
                         "(auto fallback: OpenRouter models)"
                     } else if url.contains("groq.com") {
-                        "(auto fallback: llama-3.3-70b-versatile)"
+                        "(auto fallback: openai/gpt-oss-120b)"
                     } else if url.contains("deepseek.com") {
-                        "(auto fallback: deepseek-chat)"
+                        "(auto fallback: deepseek-flash)"
                     } else if url.contains("openai.com") {
-                        "(auto fallback: gpt-4o-mini)"
+                        "(auto fallback: gpt-6-luna)"
                     } else {
                         "(auto fallback: provider models)"
                     }
@@ -725,6 +738,60 @@ impl AiSettings {
             }
             self.sync_legacy_from_profiles();
         }
+    }
+
+    /// Apply a provider / key / URL / model change to the AI API that is tried first.
+    ///
+    /// A different provider never inherits the current profile's key: an existing profile of that
+    /// provider is promoted to the front, otherwise a new one is added and the old one stays as backup.
+    pub fn override_primary(
+        &mut self,
+        provider: Option<&str>,
+        api_key: Option<&str>,
+        base_url: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<()> {
+        self.ensure_profiles();
+        let mut idx = self.profiles.iter().position(|p| p.enabled).unwrap_or(0);
+        if let Some(token) = provider {
+            let wanted = AiProvider::from_str_loose(token)
+                .ok_or_else(|| anyhow!("Unknown AI provider '{}'", token.trim()))?;
+            let preset_url = AiProvider::preset_base_url(token);
+            let matches = |p: &AiApiProfile| {
+                p.provider == wanted
+                    && (preset_url.is_empty()
+                        || p.effective_url().trim_end_matches("/v1")
+                            == preset_url.trim_end_matches("/v1"))
+            };
+            if !matches(&self.profiles[idx]) {
+                let mut chosen = match self.profiles.iter().position(matches) {
+                    Some(existing) => self.profiles.remove(existing),
+                    None => {
+                        let mut fresh = AiApiProfile::new("", wanted, "", preset_url, "");
+                        fresh.name = fresh.display_label(0);
+                        fresh
+                    }
+                };
+                chosen.enabled = true;
+                self.profiles.insert(0, chosen);
+                idx = 0;
+            }
+        }
+        let profile = &mut self.profiles[idx];
+        profile.enabled = true;
+        if let Some(key) = api_key {
+            profile.api_key = key.trim().to_string();
+        }
+        if let Some(url) = base_url {
+            profile.base_url = url.trim().to_string();
+            profile.cached_free_models.clear();
+            profile.cached_available_models.clear();
+        }
+        if let Some(model) = model {
+            profile.model = model.trim().to_string();
+        }
+        self.sync_legacy_from_profiles();
+        Ok(())
     }
 
     /// Mirror the first enabled profile (or profile #0) back into the legacy top-level fields.
@@ -1190,7 +1257,7 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 
 fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, dk_len: usize) -> Vec<u8> {
     let mut dk = Vec::with_capacity(dk_len);
-    let blocks = (dk_len + 31) / 32;
+    let blocks = dk_len.div_ceil(32);
     for block_idx in 1..=(blocks as u32) {
         let mut salt_blk = Vec::with_capacity(salt.len() + 4);
         salt_blk.extend_from_slice(salt);
@@ -1234,10 +1301,10 @@ fn xor_keystream(enc_key: &[u8; 32], nonce: &[u8; 16], data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Encrypt bytes into a portable password-protected `.vtbackup` blob (PBKDF2-HMAC-SHA256 + Encrypt-then-MAC).
+/// Encrypt bytes into a portable password-protected `.cotbackup` blob (PBKDF2-HMAC-SHA256 + Encrypt-then-MAC).
 pub fn encrypt_portable_backup(plain: &[u8], passphrase: &str) -> Result<Vec<u8>> {
-    if passphrase.len() < 4 {
-        return Err(anyhow!("Backup passphrase must be at least 4 characters."));
+    if passphrase.chars().count() < MIN_BACKUP_PASSPHRASE {
+        return Err(anyhow!("Backup passphrase must be at least {MIN_BACKUP_PASSPHRASE} characters."));
     }
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 16];
@@ -1273,7 +1340,7 @@ pub fn encrypt_portable_backup(plain: &[u8], passphrase: &str) -> Result<Vec<u8>
     Ok(blob)
 }
 
-/// Decrypt a portable password-protected `.vtbackup` blob (verifies HMAC-SHA256 tag before decrypting).
+/// Decrypt a portable password-protected `.cotbackup` blob (verifies HMAC-SHA256 tag before decrypting).
 pub fn decrypt_portable_backup(blob: &[u8], passphrase: &str) -> Result<Vec<u8>> {
     // Min size: 8 magic + 4 iters + 16 salt + 16 nonce + 32 tag = 76 bytes
     if blob.len() < 76 || &blob[..8] != BACKUP_ENC_MAGIC {
@@ -1304,6 +1371,9 @@ pub fn decrypt_portable_backup(blob: &[u8], passphrase: &str) -> Result<Vec<u8>>
     }
     Ok(xor_keystream(&enc_key, &nonce, ciphertext))
 }
+
+/// The backup holds every API key and leaves this PC, so very short passphrases are refused.
+pub const MIN_BACKUP_PASSPHRASE: usize = 8;
 
 /// Export ALL settings (including all Scanner API keys, AI key, preferences & UI settings) into an encrypted `.vtbackup` file.
 pub fn export_encrypted_config(dest_path: &Path, cfg: &AppConfig, passphrase: &str) -> Result<()> {
@@ -1337,12 +1407,7 @@ pub fn import_encrypted_config(src_path: &Path, passphrase: &str) -> Result<AppC
 
     let mut cfg = toml::from_str::<AppConfig>(&toml_str)
         .context("Decrypted settings data is not valid CrackOrTrap configuration")?;
-    cfg.ui.ui_scale = cfg.ui.ui_scale.clamp(0.75, 1.75);
-    cfg.ui.font_size = cfg.ui.font_size.clamp(10.0, 18.0);
-    cfg.ui.window_width = cfg.ui.window_width.clamp(960.0, 7680.0);
-    cfg.ui.window_height = cfg.ui.window_height.clamp(620.0, 4320.0);
-    cfg.preferences.single_scan_custom_secs = cfg.preferences.single_scan_custom_secs.clamp(10, 86400);
-    cfg.ai.ensure_profiles();
+    normalize_config(&mut cfg);
     Ok(cfg)
 }
 
@@ -1400,6 +1465,86 @@ impl AppPaths {
     }
 }
 
+/// Migrate legacy fields and clamp every user-editable number into its supported range.
+fn normalize_config(cfg: &mut AppConfig) {
+    if let Some(leg) = cfg.scanner.take() {
+        let prof = cfg.scanners.get_mut(leg.provider);
+        if prof.api_key.is_empty() && !leg.api_key.is_empty() {
+            prof.enabled = true;
+            prof.api_key = leg.api_key;
+            prof.base_url = leg.base_url;
+            prof.poll_interval_secs = leg.poll_interval_secs;
+            prof.rate_delay_secs = leg.rate_delay_secs;
+        }
+    }
+    let ui = &mut cfg.ui;
+    ui.ui_scale = ui.ui_scale.clamp(0.75, 1.75);
+    ui.font_size = ui.font_size.clamp(10.0, 18.0);
+    ui.sidebar_width = ui.sidebar_width.clamp(190.0, 420.0);
+    ui.window_width = ui.window_width.clamp(960.0, 7680.0);
+    ui.window_height = ui.window_height.clamp(620.0, 4320.0);
+    cfg.preferences.single_scan_custom_secs =
+        cfg.preferences.single_scan_custom_secs.clamp(10, 86400);
+    cfg.ai.timeout_secs = cfg.ai.timeout_secs.clamp(20, 180);
+    cfg.ai.ensure_profiles();
+}
+
+/// Fill empty AI keys from the environment. Google keys only ever go to an official Gemini profile.
+fn apply_ai_env_keys(ai: &mut AiSettings) {
+    let read = |name: &str| {
+        env::var(name)
+            .ok()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+    };
+    if let Some(key) = read("GOOGLE_API_KEY").or_else(|| read("GEMINI_API_KEY")) {
+        if let Some(profile) = ai.profiles.iter_mut().find(|p| {
+            p.provider == AiProvider::Gemini
+                && p.api_key.trim().is_empty()
+                && p.effective_url() == AiProvider::Gemini.default_base_url()
+        }) {
+            profile.api_key = key;
+        }
+    }
+    if let Some(key) = read("AI_API_KEY") {
+        if let Some(first) = ai.profiles.first_mut() {
+            if first.api_key.trim().is_empty() && !first.is_local_endpoint() {
+                first.api_key = key;
+            }
+        }
+    }
+    ai.sync_legacy_from_profiles();
+}
+
+/// Load settings, or fall back to defaults when the file cannot be read.
+///
+/// An unreadable `config.enc` (for example copied from another Windows account) is backed up first,
+/// so the next save can never destroy the user's stored API keys. Returns a message to show them.
+pub fn load_config_or_default(paths: &AppPaths) -> (AppConfig, Option<String>) {
+    let err = match load_config(paths) {
+        Ok(cfg) => return (cfg, None),
+        Err(e) => e,
+    };
+    let mut cfg = AppConfig::default();
+    normalize_config(&mut cfg);
+    let mut notice = format!("Saved settings could not be read, using defaults: {err:#}");
+    if let Ok(raw) = fs::read(&paths.config_path) {
+        let backup = (0..100)
+            .map(|n| match n {
+                0 => paths.root_dir.join("config.enc.bak"),
+                n => paths.root_dir.join(format!("config.enc.bak{n}")),
+            })
+            .find(|p| fs::read(p).map(|old| old == raw).unwrap_or(!p.exists()));
+        match backup {
+            Some(p) if p.exists() || fs::write(&p, &raw).is_ok() => {
+                notice.push_str(&format!(" The original file was kept as {}.", p.display()));
+            }
+            _ => notice.push_str(" The original file could NOT be backed up; saving will replace it."),
+        }
+    }
+    (cfg, Some(notice))
+}
+
 pub fn load_config(paths: &AppPaths) -> Result<AppConfig> {
     let legacy_toml = paths.root_dir.join("config.toml");
     let mut migrated_from_plaintext = false;
@@ -1432,57 +1577,26 @@ pub fn load_config(paths: &AppPaths) -> Result<AppConfig> {
         AppConfig::default()
     };
 
-    if let Some(leg) = cfg.scanner.take() {
-        let prof = cfg.scanners.get_mut(leg.provider);
-        if prof.api_key.is_empty() && !leg.api_key.is_empty() {
-            prof.enabled = true;
-            prof.api_key = leg.api_key;
-            prof.base_url = leg.base_url;
-            prof.poll_interval_secs = leg.poll_interval_secs;
-            prof.rate_delay_secs = leg.rate_delay_secs;
-        }
-    }
-
-    // Clamp UI values safely
-    cfg.ui.ui_scale = cfg.ui.ui_scale.clamp(0.75, 1.75);
-    cfg.ui.font_size = cfg.ui.font_size.clamp(10.0, 18.0);
-    cfg.ui.window_width = cfg.ui.window_width.clamp(960.0, 7680.0);
-    cfg.ui.window_height = cfg.ui.window_height.clamp(620.0, 4320.0);
-    cfg.preferences.single_scan_custom_secs = cfg.preferences.single_scan_custom_secs.clamp(10, 86400);
+    normalize_config(&mut cfg);
 
     if let Ok(k) = env::var("VT_API_KEY") {
         if !k.trim().is_empty() && cfg.scanners.virustotal.api_key.trim().is_empty() {
             cfg.scanners.virustotal.api_key = k.trim().to_string();
         }
     }
-    cfg.ai.ensure_profiles();
-    if let Ok(k) = env::var("AI_API_KEY")
-        .or_else(|_| env::var("GOOGLE_API_KEY"))
-        .or_else(|_| env::var("GEMINI_API_KEY"))
-    {
-        if !k.trim().is_empty() && cfg.ai.api_key.trim().is_empty() {
-            cfg.ai.api_key = k.trim().to_string();
-            if let Some(first) = cfg.ai.profiles.first_mut() {
-                if first.api_key.trim().is_empty() {
-                    first.api_key = k.trim().to_string();
-                }
-            }
-        }
-    }
+    apply_ai_env_keys(&mut cfg.ai);
 
     // Seamlessly migrate legacy plaintext config.toml -> encrypted config.enc and remove plaintext file!
-    if migrated_from_plaintext {
-        if save_config(&paths.config_path, &cfg).is_ok() {
-            // Verify the encrypted file decrypts cleanly before removing plaintext config.toml
-            if let Ok(verify_bytes) = fs::read(&paths.config_path) {
-                if verify_bytes.starts_with(LOCAL_ENC_MAGIC) {
-                    #[cfg(windows)]
-                    let verified = win_crypto::dpapi_unprotect(&verify_bytes[8..]).is_ok();
-                    #[cfg(not(windows))]
-                    let verified = true;
-                    if verified {
-                        let _ = fs::remove_file(&legacy_toml);
-                    }
+    if migrated_from_plaintext && save_config(&paths.config_path, &cfg).is_ok() {
+        // Verify the encrypted file decrypts cleanly before removing plaintext config.toml
+        if let Ok(verify_bytes) = fs::read(&paths.config_path) {
+            if verify_bytes.starts_with(LOCAL_ENC_MAGIC) {
+                #[cfg(windows)]
+                let verified = win_crypto::dpapi_unprotect(&verify_bytes[8..]).is_ok();
+                #[cfg(not(windows))]
+                let verified = true;
+                if verified {
+                    let _ = fs::remove_file(&legacy_toml);
                 }
             }
         }
@@ -1563,33 +1677,22 @@ pub fn run_settings_menu(cfg: &mut AppConfig, config_path: &Path) -> Result<bool
             mask_secret(&cfg.ai.api_key)
         );
         println!("  [0] Save & Exit");
-        let ch = prompt_line("  Select (1-9, A, 0) > ");
+        let ch = prompt_line("  Select (1-12, A, 0) > ");
         if ch.eq_ignore_ascii_case("a") {
-            let prov = prompt_line("  AI provider (gemini / openai_compatible / anthropic, blank to keep) > ");
-            if let Some(p) = AiProvider::from_str_loose(&prov) {
-                cfg.ai.provider = p;
-                modified = true;
-            }
-            let k = prompt_line("  New AI API key (blank to keep) > ");
-            if !k.is_empty() {
-                cfg.ai.api_key = k;
-                modified = true;
-            }
-            let m = prompt_line("  Model ID (blank to keep, 'auto' for default) > ");
-            if m.eq_ignore_ascii_case("auto") {
-                cfg.ai.model.clear();
-                modified = true;
-            } else if !m.is_empty() {
-                cfg.ai.model = m;
-                modified = true;
-            }
-            if modified {
-                cfg.ai.ensure_profiles();
-                if let Some(first) = cfg.ai.profiles.first_mut() {
-                    first.provider = cfg.ai.provider.clone();
-                    first.api_key = cfg.ai.api_key.clone();
-                    first.base_url = cfg.ai.base_url.clone();
-                    first.model = cfg.ai.model.clone();
+            let ask = |prompt: &str| Some(prompt_line(prompt)).filter(|s| !s.is_empty());
+            let provider = ask("  AI provider (gemini / openai / openrouter / groq / deepseek / lmstudio / ollama / anthropic, blank to keep) > ");
+            let key = ask("  New AI API key (blank to keep) > ");
+            let model = ask("  Model ID (blank to keep, 'auto' for automatic) > ")
+                .map(|m| if m.eq_ignore_ascii_case("auto") { String::new() } else { m });
+            if provider.is_some() || key.is_some() || model.is_some() {
+                match cfg.ai.override_primary(
+                    provider.as_deref(),
+                    key.as_deref(),
+                    None,
+                    model.as_deref(),
+                ) {
+                    Ok(()) => modified = true,
+                    Err(e) => println!("  {} {e}", "[!]".red().bold()),
                 }
             }
         } else if ch == "0" || ch.is_empty() || ch.eq_ignore_ascii_case("q") {
@@ -1623,6 +1726,48 @@ pub fn run_settings_menu(cfg: &mut AppConfig, config_path: &Path) -> Result<bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overriding_the_provider_never_reuses_another_providers_key() {
+        let mut ai = AppConfig::default().ai;
+        ai.override_primary(Some("gemini"), Some("google-key"), None, None).unwrap();
+        ai.override_primary(Some("groq"), None, None, Some("some-model")).unwrap();
+        assert_eq!(ai.profiles[0].provider, AiProvider::OpenaiCompatible);
+        assert_eq!(ai.profiles[0].base_url, "https://api.groq.com/openai/v1");
+        assert!(ai.profiles[0].api_key.is_empty());
+        assert_eq!(ai.model, "some-model");
+        assert!(ai.profiles.iter().any(|p| p.api_key == "google-key"));
+
+        // Switching back promotes the stored Gemini profile instead of adding a duplicate.
+        let count = ai.profiles.len();
+        ai.override_primary(Some("gemini"), None, None, None).unwrap();
+        assert_eq!(ai.profiles.len(), count);
+        assert_eq!(ai.api_key, "google-key");
+        assert!(ai.override_primary(Some("nonsense"), None, None, None).is_err());
+    }
+
+    #[test]
+    fn unreadable_config_is_backed_up_before_defaults_are_used() {
+        let root = env::temp_dir().join(format!("cot_cfg_backup_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let paths = AppPaths {
+            config_path: root.join("config.enc"),
+            rules_dir: root.join("rules"),
+            reports_dir: root.join("reports"),
+            root_dir: root.clone(),
+        };
+        fs::write(&paths.config_path, b"not = [valid").unwrap();
+        let (_, notice) = load_config_or_default(&paths);
+        let (_, again) = load_config_or_default(&paths);
+        let backup = fs::read(root.join("config.enc.bak")).unwrap();
+        let duplicated = root.join("config.enc.bak1").exists();
+        let _ = fs::remove_dir_all(&root);
+        assert!(notice.unwrap().contains("config.enc.bak"));
+        assert!(again.is_some());
+        assert_eq!(backup, b"not = [valid");
+        assert!(!duplicated);
+    }
 
     #[test]
     fn test_local_dpapi_encrypted_config_roundtrip() {

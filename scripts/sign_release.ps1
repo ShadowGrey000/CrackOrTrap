@@ -75,19 +75,19 @@ foreach ($rawTarget in $Targets) {
     }
     $file = $resolved.Path
 
-    $args = @("sign", "/fd", "SHA256", "/tr", $TimestampUrl, "/td", "SHA256")
+    $signArgs = @("sign", "/fd", "SHA256", "/tr", $TimestampUrl, "/td", "SHA256")
     if ($Thumbprint) {
-        $args += @("/sha1", $Thumbprint)
+        $signArgs += @("/sha1", $Thumbprint)
     } else {
-        $args += @("/f", $PfxPath)
+        $signArgs += @("/f", $PfxPath)
         if ($PfxPassword) {
-            $args += @("/p", $PfxPassword)
+            $signArgs += @("/p", $PfxPassword)
         }
     }
-    $args += $file
+    $signArgs += $file
 
     Write-Host "Signing $file ..."
-    & $signTool @args
+    & $signTool @signArgs
     if ($LASTEXITCODE -ne 0) {
         Write-Error "signtool failed for $file (exit code $LASTEXITCODE)"
         exit $LASTEXITCODE

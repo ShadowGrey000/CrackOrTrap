@@ -1,0 +1,23 @@
+CrackOrTrap 5.2.0 for Windows 10 and 11 (64-bit)
+
+1. Extract the entire ZIP to a folder you can write to.
+2. Open CrackOrTrap.exe inside the extracted CrackOrTrap folder.
+3. In API & Scanners, choose an AI provider and enter your own API key
+   or configure a local OpenAI-compatible endpoint for the scan summary.
+   Enter your own keys for any cloud scanners you enable, then save.
+4. Choose a file or folder to scan. Use the OFFLINE preset to select local
+   file scanners. If the AI provider is remote, it still receives the scan
+   telemetry used to write the summary. Use a local AI endpoint to keep
+   that step local too.
+
+Keep the tools and rules folders next to CrackOrTrap.exe. The ZIP includes
+the local PE & YARA-X worker (tools\crackortrap-static.exe), Detect It Easy,
+Mandiant capa, Mandiant FLOSS, and CrackOrTrap's external indicator/prompt
+and YARA-X rules. Windows Defender is provided by Windows.
+
+Optional YARA-Forge Core rules
+Download the Core rules ZIP from https://github.com/YARAHQ/yara-forge/releases
+and put yara-forge-core.yar in the extracted CrackOrTrap rules folder.
+
+Source and build instructions
+https://github.com/ShadowGrey000/CrackOrTrap

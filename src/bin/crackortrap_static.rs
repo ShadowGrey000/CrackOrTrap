@@ -10,7 +10,7 @@ mod static_types;
 
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, TimeZone, Utc};
-use goblin::pe::PE;
+use goblin::pe::{options::ParseOptions, PE};
 use regex::bytes::Regex;
 use rules_data::{load_indicators, IndicatorsConfig};
 use serde_json::{json, Value};
@@ -25,6 +25,12 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
+
+/// Absolute path of a Windows system tool, so a same-named program elsewhere on PATH is never run.
+fn system32(relative: &str) -> PathBuf {
+    let windir = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    PathBuf::from(windir).join("System32").join(relative)
+}
 
 fn check_authenticode_signature(filepath: &Path) -> Value {
     if !cfg!(windows) {
@@ -43,7 +49,7 @@ fn check_authenticode_signature(filepath: &Path) -> Value {
         "} | ConvertTo-Json -Compress"
     );
 
-    let mut cmd = Command::new("powershell");
+    let mut cmd = Command::new(system32(r"WindowsPowerShell\v1.0\powershell.exe"));
     cmd.args([
         "-NoProfile",
         "-NonInteractive",
@@ -52,7 +58,10 @@ fn check_authenticode_signature(filepath: &Path) -> Value {
         "-Command",
         ps_script,
     ])
-    .env("VT_TARGET_FILE", filepath.as_os_str());
+    .env("VT_TARGET_FILE", filepath.as_os_str())
+    // A PSModulePath inherited from PowerShell 7 makes Windows PowerShell load incompatible modules
+    // and Get-AuthenticodeSignature fail.
+    .env_remove("PSModulePath");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -63,7 +72,15 @@ fn check_authenticode_signature(filepath: &Path) -> Value {
     match out {
         Ok(o) if o.status.success() => {
             let txt = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            serde_json::from_str(&txt).unwrap_or_else(|_| json!({"Status": "Unknown"}))
+            let mut sig: Value =
+                serde_json::from_str(&txt).unwrap_or_else(|_| json!({"Status": "Unknown"}));
+            // Windows answers "UnknownError" for formats that cannot carry a signature at all
+            // (archives, shortcuts, text); that is not a signature problem.
+            if sig["Status"] == "UnknownError" && sig["SignerSubject"].is_null() {
+                sig["Status"] = json!("NotApplicable");
+                sig["StatusMessage"] = json!("This file type does not carry an Authenticode signature.");
+            }
+            sig
         }
         Ok(_) => json!({"Status": "CheckFailed"}),
         Err(e) => json!({"Status": "CheckFailed", "Error": e.to_string()}),
@@ -83,8 +100,35 @@ fn packer_hint_for_section<'a>(name_lower: &str, ind: &'a IndicatorsConfig) -> O
     ind.pe.packer_sections.get(name_lower).map(|s| s.as_str())
 }
 
+/// True when the debug directory carries an IMAGE_DEBUG_TYPE_REPRO entry (`/Brepro` builds, which
+/// includes most Windows system files).
+fn is_reproducible_build(pe: &PE, bytes: &[u8]) -> bool {
+    const ENTRY_SIZE: usize = 28;
+    const DEBUG_TYPE_REPRO: u32 = 16;
+    let Some(table) = pe
+        .header
+        .optional_header
+        .and_then(|opt| opt.data_directories.get_debug_table().copied())
+    else {
+        return false;
+    };
+    let Some(offset) = pe.sections.iter().find_map(|s| {
+        let delta = table.virtual_address.checked_sub(s.virtual_address)?;
+        (delta < s.size_of_raw_data)
+            .then(|| s.pointer_to_raw_data as usize + delta as usize)
+    }) else {
+        return false;
+    };
+    (0..(table.size as usize / ENTRY_SIZE).min(32)).any(|i| {
+        let at = offset + i * ENTRY_SIZE + 12;
+        bytes
+            .get(at..at + 4)
+            .is_some_and(|b| b == DEBUG_TYPE_REPRO.to_le_bytes())
+    })
+}
+
 fn analyze_pe(filepath: &Path, size_bytes: u64, ind: &IndicatorsConfig) -> Option<PeAnalysis> {
-    if size_bytes < 64 || size_bytes > 250 * 1024 * 1024 {
+    if !(64..=250 * 1024 * 1024).contains(&size_bytes) {
         return None;
     }
     let mut f = File::open(filepath).ok()?;
@@ -95,7 +139,20 @@ fn analyze_pe(filepath: &Path, size_bytes: u64, ind: &IndicatorsConfig) -> Optio
     }
 
     let bytes = fs::read(filepath).ok()?;
-    let pe = PE::parse(&bytes).ok()?;
+    // Packers often ship deliberately broken certificate or import tables: retry leniently so a
+    // malformed table does not hide the whole executable from the analysis.
+    let pe = [(true, true), (true, false), (false, false)]
+        .into_iter()
+        .find_map(|(resolve_rva, parse_attribute_certificates)| {
+            PE::parse_with_opts(
+                &bytes,
+                &ParseOptions {
+                    resolve_rva,
+                    parse_attribute_certificates,
+                },
+            )
+            .ok()
+        })?;
 
     let machine = pe.header.coff_header.machine;
     let architecture = match machine {
@@ -105,7 +162,7 @@ fn analyze_pe(filepath: &Path, size_bytes: u64, ind: &IndicatorsConfig) -> Optio
         other => format!("0x{other:X}"),
     };
 
-    let (subsystem, is_dotnet, has_sig_table, has_tls) =
+    let (subsystem, is_dotnet, signature_table, has_tls) =
         if let Some(opt) = pe.header.optional_header {
             let sub = match opt.windows_fields.subsystem {
                 1 => "Native/Driver".to_string(),
@@ -116,14 +173,15 @@ fn analyze_pe(filepath: &Path, size_bytes: u64, ind: &IndicatorsConfig) -> Optio
             };
             let dd = opt.data_directories;
             let dotnet = dd.get_clr_runtime_header().is_some();
+            // Unlike every other directory, this one holds a file offset instead of an RVA.
             let sig = dd
                 .get_certificate_table()
-                .map(|c| c.size > 0)
-                .unwrap_or(false);
+                .filter(|c| c.size > 0)
+                .map(|c| (c.virtual_address as u64, c.size as u64));
             let tls = dd.get_tls_table().map(|t| t.size > 0).unwrap_or(false);
             (sub, dotnet, sig, tls)
         } else {
-            ("Unknown".to_string(), false, false, false)
+            ("Unknown".to_string(), false, None, false)
         };
 
     let ts = pe.header.coff_header.time_date_stamp as i64;
@@ -132,7 +190,9 @@ fn analyze_pe(filepath: &Path, size_bytes: u64, ind: &IndicatorsConfig) -> Optio
         .single()
         .unwrap_or_else(|| Utc.timestamp_opt(0, 0).unwrap());
     let now = Utc::now();
-    let timestamp_anomaly = if ts == 0 {
+    let timestamp_anomaly = if is_reproducible_build(&pe, &bytes) {
+        None // The field holds a content hash in reproducible builds, not a date.
+    } else if ts == 0 {
         Some("Zeroed compile timestamp (reproducible build or packer)".to_string())
     } else if compile_dt > now + chrono::Duration::days(2) {
         Some(format!(
@@ -214,8 +274,12 @@ fn analyze_pe(filepath: &Path, size_bytes: u64, ind: &IndicatorsConfig) -> Optio
         }
     }
 
-    let overlay_size_bytes = if max_raw_end > 0 && size_bytes > max_raw_end {
-        size_bytes - max_raw_end
+    // The Authenticode signature sits after the last section but is not an appended payload.
+    let signature_bytes = signature_table
+        .filter(|(offset, _)| *offset >= max_raw_end && *offset < size_bytes)
+        .map_or(0, |(offset, size)| size.min(size_bytes - offset));
+    let overlay_size_bytes = if max_raw_end > 0 {
+        size_bytes.saturating_sub(max_raw_end + signature_bytes)
     } else {
         0
     };
@@ -237,7 +301,7 @@ fn analyze_pe(filepath: &Path, size_bytes: u64, ind: &IndicatorsConfig) -> Optio
         is_dotnet,
         compile_time_utc: compile_dt.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
         timestamp_anomaly,
-        has_embedded_signature_table: has_sig_table,
+        has_embedded_signature_table: signature_table.is_some(),
         tls_callbacks_present: has_tls,
         total_imports: pe.imports.len(),
         imported_dll_count: dlls.len(),
@@ -400,7 +464,7 @@ fn analyze_archive(filepath: &Path, magic: &[u8], ext: &str) -> Option<ArchiveAn
     }
 
     if cfg!(windows) && !matches!(ext, ".msi" | ".msp") {
-        let mut cmd = Command::new("tar.exe");
+        let mut cmd = Command::new(system32("tar.exe"));
         cmd.arg("-tf").arg(filepath);
         #[cfg(windows)]
         {
@@ -475,6 +539,14 @@ fn analyze_archive(filepath: &Path, magic: &[u8], ext: &str) -> Option<ArchiveAn
     }
 
     None
+}
+
+/// Plain words such as `iex` must stand alone, otherwise `iexplore.exe` looks like a script trick.
+fn contains_flag(text: &str, pattern: &str) -> bool {
+    if !pattern.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return text.contains(pattern);
+    }
+    text.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == pattern)
 }
 
 fn analyze_lnk(
@@ -556,8 +628,10 @@ fn analyze_lnk(
                 return None;
             }
             let u16s: Vec<u16> = buf[*cursor..*cursor + byte_len]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
                 .collect();
             *cursor += byte_len;
             Some(String::from_utf16_lossy(&u16s))
@@ -643,7 +717,7 @@ fn analyze_lnk(
     }
 
     for entry in &ind.lnk.flags {
-        if low.contains(entry.pattern.as_str())
+        if contains_flag(&low, &entry.pattern)
             && !suspicious_indicators.iter().any(|s| s == &entry.description)
         {
             suspicious_indicators.push(entry.description.clone());
@@ -717,6 +791,46 @@ fn is_public_ipv4(ip: &str) -> bool {
     true
 }
 
+/// Certificate, schema and licence hosts found in nearly every signed program.
+const BENIGN_HOSTS: &[&str] = &[
+    "schemas.microsoft.com",
+    "crl.microsoft.com",
+    "w3.org",
+    "digicert.com",
+    "verisign.com",
+    "symcb.com",
+    "symcd.com",
+    "sectigo.com",
+    "comodoca.com",
+    "globalsign.com",
+    "globalsign.net",
+    "thawte.com",
+    "entrust.net",
+    "usertrust.com",
+    "xmlsoap.org",
+    "purl.org",
+    "creativecommons.org",
+    "gnu.org",
+    "opensource.org",
+    "openxmlformats.org",
+    "ns.adobe.com",
+];
+
+/// Matches the URL's real host, so `https://evil.example/?x=digicert.com` is still reported.
+fn is_benign_url(url: &str) -> bool {
+    let low = url.to_lowercase();
+    let rest = low.split_once("://").map_or(low.as_str(), |(_, rest)| rest);
+    let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host);
+    BENIGN_HOSTS
+        .iter()
+        .any(|b| host == *b || host.strip_suffix(b).is_some_and(|sub| sub.ends_with('.')))
+        || (matches!(host, "microsoft.com" | "www.microsoft.com") && path.starts_with("/pki"))
+}
+
+const MAX_HITS_PER_PATTERN: usize = 6;
+
 fn extract_ioc_strings(filepath: &Path, size_bytes: u64, ind: &IndicatorsConfig) -> IocStrings {
     const MAX_CHUNK: usize = 16 * 1024 * 1024;
     let mut chunks: Vec<Vec<u8>> = Vec::new();
@@ -729,52 +843,16 @@ fn extract_ioc_strings(filepath: &Path, size_bytes: u64, ind: &IndicatorsConfig)
             chunks.push(buf);
         } else {
             truncated = true;
-            let mut head = vec![0u8; MAX_CHUNK];
-            if let Ok(n) = f.read(&mut head) {
-                head.truncate(n);
-                chunks.push(head);
-            }
-            if f.seek(SeekFrom::Start(size_bytes - MAX_CHUNK as u64)).is_ok() {
-                let mut tail = vec![0u8; MAX_CHUNK];
-                if let Ok(n) = f.read(&mut tail) {
-                    tail.truncate(n);
-                    chunks.push(tail);
+            for offset in [0, size_bytes - MAX_CHUNK as u64] {
+                let mut part = Vec::with_capacity(MAX_CHUNK);
+                if f.seek(SeekFrom::Start(offset)).is_ok()
+                    && (&mut f).take(MAX_CHUNK as u64).read_to_end(&mut part).is_ok()
+                {
+                    chunks.push(part);
                 }
             }
         }
     }
-
-    const BENIGN_DOMAINS: &[&str] = &[
-        "schemas.microsoft.com",
-        "w3.org",
-        "crl.microsoft.com",
-        "ocsp.",
-        "crl.",
-        "cacerts.",
-        "certs.",
-        "timestamp.",
-        "ts-crl.",
-        "ts-aia.",
-        "ts-ocsp.",
-        "digicert.com",
-        "verisign.com",
-        "symcb.com",
-        "symcd.com",
-        "sectigo.com",
-        "comodoca.com",
-        "globalsign.com",
-        "thawte.com",
-        "entrust.net",
-        "usertrust.com",
-        "xmlsoap.org",
-        "purl.org",
-        "creativecommons.org",
-        "www.gnu.org",
-        "opensource.org",
-        "schemas.openxmlformats.org",
-        "ns.adobe.com",
-        "microsoft.com/pki",
-    ];
 
     let url_re = Regex::new(r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]{5,200}").unwrap();
     let ip_re = Regex::new(
@@ -797,6 +875,7 @@ fn extract_ioc_strings(filepath: &Path, size_bytes: u64, ind: &IndicatorsConfig)
     let mut ips = BTreeSet::new();
     let mut hits = Vec::new();
     let mut seen_hits = BTreeSet::new();
+    let mut hits_per_pattern = vec![0usize; patterns.len()];
 
     for chunk in &chunks {
         let mut wide = Vec::with_capacity(chunk.len() / 2);
@@ -819,8 +898,7 @@ fn extract_ioc_strings(filepath: &Path, size_bytes: u64, ind: &IndicatorsConfig)
                 let u = String::from_utf8_lossy(m.as_bytes())
                     .trim_end_matches(&['.', ',', ')', ';', ':', '"', '\''][..])
                     .to_string();
-                let low = u.to_lowercase();
-                if !BENIGN_DOMAINS.iter().any(|d| low.contains(d)) {
+                if !is_benign_url(&u) {
                     urls.insert(u);
                 }
             }
@@ -837,9 +915,10 @@ fn extract_ioc_strings(filepath: &Path, size_bytes: u64, ind: &IndicatorsConfig)
                 }
             }
 
-            for (name, sev, re) in &patterns {
+            for (idx, (name, sev, re)) in patterns.iter().enumerate() {
                 for m in re.find_iter(buf) {
-                    if hits.len() >= 30 {
+                    // Cap each indicator separately so one noisy pattern cannot crowd out the rest.
+                    if hits_per_pattern[idx] >= MAX_HITS_PER_PATTERN || hits.len() >= 60 {
                         break;
                     }
                     let ev: String = String::from_utf8_lossy(m.as_bytes())
@@ -849,6 +928,7 @@ fn extract_ioc_strings(filepath: &Path, size_bytes: u64, ind: &IndicatorsConfig)
                         .collect();
                     let key = ((*name).to_string(), ev.to_lowercase());
                     if seen_hits.insert(key) {
+                        hits_per_pattern[idx] += 1;
                         hits.push(StringRedFlag {
                             indicator: (*name).to_string(),
                             severity: (*sev).to_string(),
@@ -998,12 +1078,17 @@ fn get_or_compile_yara_rules(rules_dir: &Path) -> Option<Arc<CachedYaraRules>> {
 
     let mut fp_parts = Vec::new();
     for rp in &rule_paths {
-        let len = fs::metadata(rp).map(|m| m.len()).unwrap_or(0);
+        let meta = fs::metadata(rp).ok();
+        let len = meta.as_ref().map_or(0, |m| m.len());
+        let modified = meta
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis());
         let nm = rp
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        fp_parts.push(format!("{nm}:{len}"));
+        fp_parts.push(format!("{nm}:{len}:{modified}"));
     }
     let fingerprint = fp_parts.join("|");
     let dir_key = rules_dir.to_path_buf();
@@ -1015,6 +1100,15 @@ fn get_or_compile_yara_rules(rules_dir: &Path) -> Option<Arc<CachedYaraRules>> {
                 return Some(existing.clone());
             }
         }
+    }
+
+    let disk_cache = rules_dir.join(YARA_CACHE_FILE);
+    if let Some(cached) = read_yara_cache(&disk_cache, &fingerprint) {
+        let bundle = Arc::new(cached);
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(dir_key, bundle.clone());
+        }
+        return Some(bundle);
     }
 
     let mut compiler = yara_x::Compiler::new();
@@ -1054,21 +1148,71 @@ fn get_or_compile_yara_rules(rules_dir: &Path) -> Option<Arc<CachedYaraRules>> {
         errors,
     });
 
+    write_yara_cache(&disk_cache, &bundle);
     if let Ok(mut guard) = cache.lock() {
         guard.insert(dir_key, bundle.clone());
     }
     Some(bundle)
 }
 
+/// Compiled rules are cached next to their sources because every scan runs in a fresh process.
+const YARA_CACHE_FILE: &str = "yara-compiled.cache";
+
+fn yara_cache_header(fingerprint: &str) -> String {
+    format!("crackortrap-yara:{}:{fingerprint}", env!("CARGO_PKG_VERSION"))
+}
+
+fn read_yara_cache(path: &Path, fingerprint: &str) -> Option<CachedYaraRules> {
+    let raw = fs::read(path).ok()?;
+    let split = raw.iter().position(|b| *b == b'\n')?;
+    let meta: Value = serde_json::from_slice(&raw[..split]).ok()?;
+    if meta["header"].as_str()? != yara_cache_header(fingerprint) {
+        return None;
+    }
+    let strings = |key: &str| -> Option<Vec<String>> {
+        serde_json::from_value(meta[key].clone()).ok()
+    };
+    Some(CachedYaraRules {
+        fingerprint: fingerprint.to_string(),
+        rules: yara_x::Rules::deserialize(&raw[split + 1..]).ok()?,
+        rule_files: strings("files")?,
+        loaded_rule_count: meta["count"].as_u64()? as usize,
+        errors: strings("errors")?,
+    })
+}
+
+/// Best effort: a read-only rules folder only means the rules are compiled again next time.
+fn write_yara_cache(path: &Path, bundle: &CachedYaraRules) {
+    let meta = json!({
+        "header": yara_cache_header(&bundle.fingerprint),
+        "files": bundle.rule_files,
+        "count": bundle.loaded_rule_count,
+        "errors": bundle.errors,
+    });
+    let mut raw = meta.to_string().into_bytes();
+    raw.push(b'\n');
+    if bundle.rules.serialize_into(&mut raw).is_err() {
+        return;
+    }
+    // Write to a private name first: another scan may be reading or writing the cache right now.
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    if fs::write(&tmp, raw).is_err() || fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
 fn run_yarax_scan(filepath: &Path, rules_dir: &Path, size_bytes: u64) -> YaraScanReport {
     let Some(bundle) = get_or_compile_yara_rules(rules_dir) else {
         return YaraScanReport {
-            engine: "yara-x (native Rust)".into(),
-            available: true,
+            engine: "yara-x (no rules)".into(),
+            available: false,
             rule_files: vec![],
             loaded_rule_count: 0,
             matches: vec![],
-            errors: vec![],
+            errors: vec![format!(
+                "No usable YARA rules (*.yar) found in {}",
+                rules_dir.display()
+            )],
         };
     };
 
@@ -1079,10 +1223,10 @@ fn run_yarax_scan(filepath: &Path, rules_dir: &Path, size_bytes: u64) -> YaraSca
     let scan_bytes_res = if size_bytes <= 250 * 1024 * 1024 {
         fs::read(filepath)
     } else {
-        File::open(filepath).and_then(|mut f| {
-            let mut buf = vec![0u8; 32 * 1024 * 1024];
-            let n = f.read(&mut buf)?;
-            buf.truncate(n);
+        errors.push("File is larger than 250 MB: only the first 32 MB were scanned".into());
+        File::open(filepath).and_then(|f| {
+            let mut buf = Vec::new();
+            f.take(32 * 1024 * 1024).read_to_end(&mut buf)?;
             Ok(buf)
         })
     };
@@ -1185,12 +1329,29 @@ fn analyze_file(filepath: &Path, rules_dir: &Path, deep_pe_yarax: bool) -> Resul
     }
 
     let ind = load_indicators(Some(rules_dir));
-    let pe_analysis = analyze_pe(filepath, metrics.total_size, &ind);
-    let archive_analysis = analyze_archive(filepath, &metrics.magic_bytes, &metrics.ext);
-    let lnk_analysis = analyze_lnk(filepath, &metrics.magic_bytes, &metrics.ext, &ind);
-    let authenticode = check_authenticode_signature(filepath);
-    let ioc_strings = extract_ioc_strings(filepath, metrics.total_size, &ind);
-    let yarax = run_yarax_scan(filepath, rules_dir, metrics.total_size);
+    let size = metrics.total_size;
+    let (authenticode, ioc_strings, yarax, pe_analysis, archive_analysis, lnk_analysis) =
+        std::thread::scope(|s| {
+            let sig = s.spawn(|| check_authenticode_signature(filepath));
+            let ioc = s.spawn(|| extract_ioc_strings(filepath, size, &ind));
+            let yara = s.spawn(|| run_yarax_scan(filepath, rules_dir, size));
+            let pe = s.spawn(|| analyze_pe(filepath, size, &ind));
+            let archive = analyze_archive(filepath, &metrics.magic_bytes, &metrics.ext);
+            let lnk = analyze_lnk(filepath, &metrics.magic_bytes, &metrics.ext, &ind);
+            // A crash in one analyzer on a hostile file must not discard the other results.
+            (
+                sig.join().unwrap_or_else(|_| json!({"Status": "CheckFailed"})),
+                ioc.join().unwrap_or_default(),
+                yara.join().unwrap_or_else(|_| YaraScanReport {
+                    engine: "yara-x (failed)".into(),
+                    errors: vec!["YARA-X crashed while scanning this file".into()],
+                    ..Default::default()
+                }),
+                pe.join().unwrap_or(None),
+                archive,
+                lnk,
+            )
+        });
 
     Ok(LocalStaticReport {
         file_name: metrics.file_name,
@@ -1293,6 +1454,48 @@ mod tests {
     }
 
     #[test]
+    fn benign_urls_are_matched_by_host_only() {
+        assert!(is_benign_url("http://ocsp.digicert.com/abc"));
+        assert!(is_benign_url("http://www.w3.org/2001/XMLSchema"));
+        assert!(is_benign_url("http://www.microsoft.com/pki/certs/x.crt"));
+        assert!(!is_benign_url("https://evil.example/?ref=digicert.com"));
+        assert!(!is_benign_url("https://notdigicert.com/payload"));
+        assert!(!is_benign_url("https://digicert.com@evil.example/payload"));
+        assert!(!is_benign_url("https://crl.evil.example/payload.exe"));
+    }
+
+    #[test]
+    fn compiled_yara_cache_round_trips_and_is_invalidated_by_changes() {
+        let dir = std::env::temp_dir().join(format!("cot_yara_cache_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("t.yar"), "rule T { strings: $a = \"needle\" condition: $a }").unwrap();
+        let sample = dir.join("sample.bin");
+        fs::write(&sample, b"a needle here").unwrap();
+
+        let first = run_yarax_scan(&sample, &dir, 13);
+        let bundle = get_or_compile_yara_rules(&dir).unwrap();
+        let cached = read_yara_cache(&dir.join(YARA_CACHE_FILE), &bundle.fingerprint);
+        let stale = read_yara_cache(&dir.join(YARA_CACHE_FILE), "other").is_none();
+        let hits = cached.map(|c| {
+            let mut scanner = yara_x::Scanner::new(&c.rules);
+            let n = scanner.scan(b"needle").unwrap().matching_rules().len();
+            (n, c.loaded_rule_count)
+        });
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(first.matches.len(), 1);
+        assert_eq!(hits, Some((1, 1)));
+        assert!(stale);
+    }
+
+    #[test]
+    fn missing_yara_rules_are_reported_as_unavailable() {
+        let report = run_yarax_scan(Path::new("Cargo.toml"), Path::new("no-such-rules"), 1);
+        assert!(!report.available);
+        assert_eq!(report.errors.len(), 1);
+    }
+
+    #[test]
     fn test_yara_forge_bundle_compiles() {
         let rules_dir = Path::new("rules");
         if !rules_dir.join("yara-forge-core.yar").is_file() {
@@ -1334,5 +1537,13 @@ mod tests {
         assert!(parsed.suspicious_indicators.iter().any(|i| i.contains("PowerShell")));
         assert!(parsed.suspicious_indicators.iter().any(|i| i.contains("Base64")));
         assert!(parsed.suspicious_indicators.iter().any(|i| i.contains("HTTPS")));
+    }
+
+    #[test]
+    fn plain_words_match_whole_words_only() {
+        assert!(contains_flag("powershell iex (new-object net.webclient)", "iex"));
+        assert!(contains_flag("...|iex", "iex"));
+        assert!(!contains_flag("c:\\program files\\internet explorer\\iexplore.exe", "iex"));
+        assert!(contains_flag("powershell -encodedcommand x", "-enc"));
     }
 }

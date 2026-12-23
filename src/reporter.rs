@@ -2,7 +2,7 @@
 
 use crate::ai_analyst::{build_compact_telemetry, ThreatAnalysisResult};
 use crate::config::ScannerProvider;
-use crate::scanner::MultiScanBundle;
+use crate::scanner::{MultiScanBundle, ScannerRunResult};
 use crate::static_analyzer::LocalStaticReport;
 use anyhow::Result;
 use chrono::Local;
@@ -133,8 +133,76 @@ fn verdict_meta(verdict: &str) -> (&'static str, &'static str) {
             "LIKELY BENIGN CRACK / HACKTOOL (NO NON-CRACK MALWARE)",
         ),
         "MALICIOUS_NON_CRACK" => ("#ff2a6d", "MALICIOUS — NON-CRACK BEHAVIOR DETECTED"),
+        "INCONCLUSIVE" => ("#7c96b8", "INCONCLUSIVE — NOT ENOUGH EVIDENCE"),
         _ => ("#fcd32d", "SUSPICIOUS / UNVERIFIED — PROCEED WITH CAUTION"),
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultTone {
+    Good,
+    Warn,
+    Bad,
+    Neutral,
+}
+
+/// Honest one-line status of a finished scanner. "Clean" needs an actual analysis: an unknown file or
+/// an empty reply is never presented as clean.
+pub fn scanner_status(result: &ScannerRunResult) -> (ResultTone, String) {
+    if result.was_skipped() {
+        return (ResultTone::Neutral, "SKIPPED".into());
+    }
+    if result.was_cancelled() {
+        return (ResultTone::Warn, "CANCELLED".into());
+    }
+    let Some(intel) = result.intel.as_ref() else {
+        return (ResultTone::Warn, "ERROR".into());
+    };
+    let total = intel.stats.total();
+    if intel.stats.malicious > 0 {
+        (
+            ResultTone::Bad,
+            format!("{}/{total} MALICIOUS", intel.stats.malicious),
+        )
+    } else if intel.stats.suspicious > 0 {
+        (
+            ResultTone::Warn,
+            format!("{}/{total} SUSPICIOUS", intel.stats.suspicious),
+        )
+    } else if result.analysis_limit().is_some() {
+        (ResultTone::Warn, "LIMITED".into())
+    } else if !intel.found_in_db {
+        (ResultTone::Neutral, "NOT IN DATABASE".into())
+    } else if total == 0 {
+        (ResultTone::Neutral, "NO ENGINE VERDICT".into())
+    } else {
+        (ResultTone::Good, format!("0/{total} CLEAN"))
+    }
+}
+
+/// Same idea for the offline analysis: zero YARA hits only counts as clean when rules really ran.
+pub fn local_yara_status(local: &LocalStaticReport) -> (ResultTone, String) {
+    match local.yarax.matches.len() {
+        0 if !local.yarax.available || local.yarax.loaded_rule_count == 0 => {
+            (ResultTone::Neutral, "NOT ANALYZED".into())
+        }
+        0 => (ResultTone::Good, "0 YARA HITS".into()),
+        n => (
+            ResultTone::Warn,
+            format!("{n} YARA HIT{}", if n == 1 { "" } else { "S" }),
+        ),
+    }
+}
+
+/// Text safe inside a Markdown code span or table cell, whatever a file name or API reply contains.
+fn md_inline(text: &str) -> String {
+    text.replace('`', "'")
+        .replace('|', "/")
+        .replace(['\r', '\n'], " ")
+}
+
+fn is_web_link(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
 }
 
 fn risk_bar(score: u8) -> String {
@@ -239,10 +307,9 @@ pub fn render_terminal_report(
             println!("    • {:<18} {}", sr.short_label, format!("ERROR: {err}").yellow());
         } else if let Some(ref intel) = sr.intel {
             println!(
-                "    • {:<18} {}/{} malicious  |  Label: {}  |  {}",
+                "    • {:<18} {}  |  Label: {}  |  {}",
                 sr.short_label,
-                intel.stats.malicious,
-                intel.stats.total(),
+                scanner_status(sr).1,
                 intel.popular_threat_label.as_deref().unwrap_or("None"),
                 intel.web_url.dimmed()
             );
@@ -301,7 +368,7 @@ pub fn generate_markdown_report(
     let (_, title) = verdict_meta(&analysis.verdict);
     let comb = bundle.combined_stats();
     let mut lines = vec![
-        format!("# CrackOrTrap Report — `{}`", local.file_name),
+        format!("# CrackOrTrap Report — `{}`", md_inline(&local.file_name)),
         String::new(),
         format!("- **Generated:** {}", Local::now().format("%Y-%m-%d %H:%M:%S")),
         format!("- **Verdict:** **{title}** (`{}`)", analysis.verdict),
@@ -329,15 +396,18 @@ pub fn generate_markdown_report(
         } else if sr.was_cancelled() {
             lines.push(format!("- **{}**: Cancelled (not completed)", sr.provider_name));
         } else if let Some(ref err) = sr.error {
-            lines.push(format!("- **{}**: Error — `{err}`", sr.provider_name));
+            lines.push(format!("- **{}**: Error — `{}`", sr.provider_name, md_inline(err)));
         } else if let Some(ref i) = sr.intel {
+            let link = if is_web_link(&i.web_url) {
+                format!(" | [Web Report]({})", i.web_url)
+            } else {
+                String::new()
+            };
             lines.push(format!(
-                "- **{}**: `{}/{}` malicious | Label: `{}` | [Web Report]({})",
+                "- **{}**: `{}` | Label: `{}`{link}",
                 sr.provider_name,
-                i.stats.malicious,
-                i.stats.total(),
-                i.popular_threat_label.as_deref().unwrap_or("None"),
-                i.web_url
+                scanner_status(sr).1,
+                md_inline(i.popular_threat_label.as_deref().unwrap_or("None")),
             ));
             if let Some(limit) = sr.analysis_limit() {
                 lines.push(format!("  - {limit}"));
@@ -354,8 +424,8 @@ pub fn generate_markdown_report(
     }
     if let Some(sum) = analysis.summary_for_local_static() {
         lines.push(format!(
-            "- **Local PE & YARA-X (Offline)**: `{}` YARA-X hits",
-            local.yarax.matches.len()
+            "- **Local PE & YARA-X (Offline)**: `{}`",
+            local_yara_status(local).1
         ));
         lines.push(format!(
             "  - **AI Summary (`{}` | `{}/100`):** {}",
@@ -423,6 +493,15 @@ pub fn generate_markdown_report(
     lines.join("\n")
 }
 
+fn tone_class(tone: ResultTone) -> &'static str {
+    match tone {
+        ResultTone::Good => "sev-low",
+        ResultTone::Warn => "sev-medium",
+        ResultTone::Bad => "sev-high",
+        ResultTone::Neutral => "sev-none",
+    }
+}
+
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -437,7 +516,11 @@ pub fn generate_html_report(
     analysis: &ThreatAnalysisResult,
     ai_provider_label: &str,
     model_used: &str,
+    incomplete_notice: Option<&str>,
 ) -> String {
+    let notice_html = incomplete_notice.map_or(String::new(), |text| {
+        format!("<div class='card card-warn'><h2>Incomplete Scan</h2><p>{}</p></div>", esc(text))
+    });
     let (accent, verdict_title) = verdict_meta(&analysis.verdict);
     let comb = bundle.combined_stats();
     let mal = comb.malicious;
@@ -484,28 +567,31 @@ pub fn generate_html_report(
                 esc(err)
             ));
         } else if let Some(ref intel) = sr.intel {
-            let badge = if let Some(limit) = sr.analysis_limit() {
-                format!("<span class='badge sev-medium' title='{}'>LIMITED</span>", esc(limit))
-            } else if intel.stats.malicious > 0 {
-                format!("<span class='badge sev-high'>{}/{} MALICIOUS</span>", intel.stats.malicious, intel.stats.total())
+            let (tone, label) = scanner_status(sr);
+            let badge = format!(
+                "<span class='badge {}' title='{}'>{}</span>",
+                tone_class(tone),
+                esc(sr.analysis_limit().unwrap_or_default()),
+                esc(&label)
+            );
+            let link = if is_web_link(&intel.web_url) {
+                format!(
+                    "<a href='{}' target='_blank' rel='noopener noreferrer'>Open Report ↗</a>",
+                    esc(&intel.web_url)
+                )
             } else {
-                format!("<span class='badge sev-low'>0/{} CLEAN</span>", intel.stats.total())
+                "<span class='muted'>Local</span>".into()
             };
             scanner_rows.push_str(&format!(
-                "<tr><td><strong>{}</strong></td><td>{badge}</td><td class='mono'>{}</td><td>{ai_cell}</td><td><a href='{}' target='_blank'>Open Report ↗</a></td></tr>",
+                "<tr><td><strong>{}</strong></td><td>{badge}</td><td class='mono'>{}</td><td>{ai_cell}</td><td>{link}</td></tr>",
                 esc(&sr.provider_name),
                 esc(intel.popular_threat_label.as_deref().unwrap_or("None")),
-                esc(&intel.web_url)
             ));
         }
     }
     if local.yarax.available || local.pe_analysis.is_some() {
-        let yara_hits = local.yarax.matches.len();
-        let badge = if yara_hits > 0 {
-            format!("<span class='badge sev-medium'>{yara_hits} YARA HITS</span>")
-        } else {
-            "<span class='badge sev-low'>0 HITS CLEAN</span>".into()
-        };
+        let (tone, label) = local_yara_status(local);
+        let badge = format!("<span class='badge {}'>{}</span>", tone_class(tone), esc(&label));
         let ai_cell = analysis
             .summary_for_local_static()
             .map(|s| {
@@ -726,6 +812,7 @@ pub fn generate_html_report(
   .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:16px; margin-bottom:16px; }}
   .card {{ background:var(--surface); border:1px solid var(--border); border-left:3px solid #1e3a5f; border-radius:6px; padding:18px 20px; margin-bottom:16px; }}
   .card-danger {{ border-color:#ff2a6d; border-left:4px solid #ff2a6d; background:rgba(255,42,109,.08); }}
+  .card-warn {{ border-color:#fcd32d66; border-left:4px solid #fcd32d; background:rgba(252,211,45,.06); }}
   .card-ok {{ border-color:#05ffa155; border-left:4px solid #05ffa1; }}
   .kv {{ display:grid; grid-template-columns:155px 1fr; gap:6px 12px; font-size:.91rem; }}
   .kv .k {{ color:var(--muted); font-family:"Cascadia Code",Consolas,monospace; font-size:.82rem; text-transform:uppercase; }}
@@ -740,6 +827,7 @@ pub fn generate_html_report(
   .sev-critical,.sev-high {{ background:rgba(255,42,109,.22); color:#ff80aa; border:1px solid #ff2a6d; }}
   .sev-medium {{ background:rgba(252,211,45,.16); color:#fde68a; border:1px solid #fcd32d; }}
   .sev-low,.sev-info {{ background:rgba(5,255,161,.14); color:#05ffa1; border:1px solid #05ffa166; }}
+  .sev-none {{ background:#16233a; color:#cbd5e1; border:1px solid #33496d; }}
   .bucket-high_severity_malware {{ background:rgba(255,42,109,.22); color:#ff80aa; border:1px solid #ff2a6d; }}
   .bucket-crack_hacktool_pua {{ background:rgba(0,240,255,.15); color:#7ef6ff; border:1px solid #00f0ff88; }}
   .bucket-packer_obfuscator {{ background:rgba(184,77,255,.18); color:#e2b3ff; border:1px solid #b84dff88; }}
@@ -781,6 +869,7 @@ pub fn generate_html_report(
     </div>
   </div>
 
+  {notice_html}
   {simple_card_html}
 
   <div class="card">
@@ -849,7 +938,7 @@ pub fn generate_external_ai_bundle(
     let mut md = String::new();
     md.push_str(&format!(
         "# CrackOrTrap Multi-Scanner Forensic Bundle — `{}`\n\n",
-        local.file_name
+        md_inline(&local.file_name)
     ));
     md.push_str("> **Instructions for AI Analyst (Paste or upload this file directly into ChatGPT, Claude, Gemini, or DeepSeek):**\n");
     md.push_str("> You are a senior Windows malware reverse-engineer & SOC analyst. Analyze the multi-scanner security telemetry below and determine whether this file exhibits **real non-crack malicious behavior** (infostealer, browser cookie/credential theft, wallet/Discord/Telegram theft, RAT/backdoor, C2 exfiltration, persistence, Defender tampering, process injection, cryptominer, malicious dropped payloads) OR **benign/expected crack, patcher, loader, or packer false-positive artifacts**.\n");
@@ -862,7 +951,7 @@ pub fn generate_external_ai_bundle(
 
     md.push_str("## 1. File Identity & Quick Overview\n\n");
     md.push_str(&format!("- **Generated:** `{ts}`\n"));
-    md.push_str(&format!("- **File Name:** `{}`\n", local.file_name));
+    md.push_str(&format!("- **File Name:** `{}`\n", md_inline(&local.file_name)));
     md.push_str(&format!("- **Size:** `{}` ({} bytes)\n", local.size_human, local.size_bytes));
     md.push_str(&format!("- **Format:** `{}`\n", local.detected_format));
     md.push_str(&format!("- **Entropy:** `{:.4} / 8.0`\n", local.overall_entropy));
@@ -895,7 +984,7 @@ pub fn generate_external_ai_bundle(
         } else if r.was_cancelled() {
             md.push_str(&format!("| {} | Cancelled | — | — | — |\n", r.short_label));
         } else if let Some(ref err) = r.error {
-            let short_err = err.replace('|', "/").chars().take(60).collect::<String>();
+            let short_err = md_inline(err).chars().take(60).collect::<String>();
             md.push_str(&format!("| {} | Error | — | {} | — |\n", r.short_label, short_err));
         } else if let Some(ref intel) = r.intel {
             let det = if let Some(rep) = intel.reputation {
@@ -903,12 +992,8 @@ pub fn generate_external_ai_bundle(
             } else {
                 format!("{}/{}", intel.stats.malicious, intel.stats.total())
             };
-            let lbl = intel
-                .popular_threat_label
-                .as_deref()
-                .unwrap_or("—")
-                .replace('|', "/");
-            let url = if intel.web_url.starts_with("http") {
+            let lbl = md_inline(intel.popular_threat_label.as_deref().unwrap_or("—"));
+            let url = if is_web_link(&intel.web_url) {
                 format!("[Report]({})", intel.web_url)
             } else {
                 "Local".into()
@@ -924,8 +1009,8 @@ pub fn generate_external_ai_bundle(
         }
     }
     md.push_str(&format!(
-        "| Local PE & YARA-X | Run (Offline) | {} YARA hits | Entropy {:.2}/8.0 | Local |\n\n",
-        local.yarax.matches.len(),
+        "| Local PE & YARA-X | Offline | {} | Entropy {:.2}/8.0 | Local |\n\n",
+        local_yara_status(local).1,
         local.overall_entropy
     ));
 
@@ -960,28 +1045,77 @@ fn safe_stem(filename: &str) -> String {
     }
 }
 
-pub fn allocate_report_dir(reports_root: &Path, filename: &str) -> Result<PathBuf> {
+/// Create a folder that did not exist before. `create_dir` is atomic, so files with the same name
+/// scanned in parallel during the same second can never share (and overwrite) one report folder.
+fn create_unique_dir(reports_root: &Path, suffix: &str) -> Result<PathBuf> {
+    fs::create_dir_all(reports_root)?;
     let ts = Local::now().format("%Y%m%d_%H%M%S");
-    let stem = safe_stem(filename);
-    let mut dir = reports_root.join(format!("{ts}_{stem}"));
-    if dir.exists() {
-        let ms = Local::now().format("%3f");
-        dir = reports_root.join(format!("{ts}_{ms}_{stem}"));
+    for n in 1..10_000 {
+        let dir = reports_root.join(match n {
+            1 => format!("{ts}_{suffix}"),
+            n => format!("{ts}_{n}_{suffix}"),
+        });
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
     }
-    fs::create_dir_all(&dir)?;
-    Ok(dir)
+    anyhow::bail!("Could not create a new report folder in {}", reports_root.display())
+}
+
+pub fn allocate_report_dir(reports_root: &Path, filename: &str) -> Result<PathBuf> {
+    create_unique_dir(reports_root, &safe_stem(filename))
 }
 
 pub fn allocate_batch_dir(reports_root: &Path, folder_name: &str) -> Result<PathBuf> {
-    let ts = Local::now().format("%Y%m%d_%H%M%S");
-    let stem = safe_stem(folder_name);
-    let mut dir = reports_root.join(format!("{ts}_FOLDER_{stem}"));
-    if dir.exists() {
-        let ms = Local::now().format("%3f");
-        dir = reports_root.join(format!("{ts}_{ms}_FOLDER_{stem}"));
+    create_unique_dir(reports_root, &format!("FOLDER_{}", safe_stem(folder_name)))
+}
+
+/// The real Desktop folder, which OneDrive and folder redirection move away from the user profile.
+fn desktop_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        #[repr(C)]
+        struct Guid(u32, u16, u16, [u8; 8]);
+        #[link(name = "shell32")]
+        extern "system" {
+            fn SHGetKnownFolderPath(
+                id: *const Guid,
+                flags: u32,
+                token: *mut std::ffi::c_void,
+                path: *mut *mut u16,
+            ) -> i32;
+        }
+        #[link(name = "ole32")]
+        extern "system" {
+            fn CoTaskMemFree(ptr: *mut std::ffi::c_void);
+        }
+        const FOLDERID_DESKTOP: Guid = Guid(
+            0xB4BFCC3A,
+            0xDB2C,
+            0x424C,
+            [0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41],
+        );
+        // SAFETY: on success Windows returns a NUL-terminated UTF-16 string that we own and must
+        // free with CoTaskMemFree (also required, and harmless on null, when the call fails).
+        let resolved = unsafe {
+            let mut raw: *mut u16 = std::ptr::null_mut();
+            let status = SHGetKnownFolderPath(&FOLDERID_DESKTOP, 0, std::ptr::null_mut(), &mut raw);
+            let path = (status == 0 && !raw.is_null()).then(|| {
+                let len = (0..).take_while(|i| *raw.add(*i) != 0).count();
+                PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(raw, len)))
+            });
+            CoTaskMemFree(raw.cast());
+            path
+        };
+        if resolved.as_ref().is_some_and(|p| p.is_dir()) {
+            return resolved;
+        }
     }
-    fs::create_dir_all(&dir)?;
-    Ok(dir)
+    let fallback = PathBuf::from(std::env::var_os("USERPROFILE")?).join("Desktop");
+    fallback.is_dir().then_some(fallback)
 }
 
 pub fn save_batch_audit(batch_dir: &Path, audit: &SavedBatchAudit) -> Result<PathBuf> {
@@ -995,29 +1129,6 @@ pub fn save_batch_audit(batch_dir: &Path, audit: &SavedBatchAudit) -> Result<Pat
         let _ = fs::remove_file(&tmp);
     }
     Ok(path)
-}
-
-pub fn save_reports(
-    reports_root: &Path,
-    local: &LocalStaticReport,
-    bundle: &MultiScanBundle,
-    analysis: &ThreatAnalysisResult,
-    ai_provider_label: &str,
-    model_used: &str,
-    save_to_desktop: bool,
-) -> Result<SavedReports> {
-    save_reports_with_status(
-        None,
-        reports_root,
-        local,
-        bundle,
-        analysis,
-        ai_provider_label,
-        model_used,
-        save_to_desktop,
-        ScanRecordStatus::Completed,
-        None,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1065,19 +1176,32 @@ pub fn save_reports_with_status(
         let _ = fs::remove_file(&json_tmp);
     }
 
-    let md = generate_markdown_report(local, bundle, analysis, ai_provider_label, model_used);
+    let notice = (!scan_status.is_complete()).then(|| {
+        let reason = resume_state
+            .and_then(|r| r.failure_reason.as_deref())
+            .unwrap_or("Not every planned scanner finished.");
+        format!("{}: {reason} The results below are partial.", scan_status.badge_label())
+    });
+    let mut md = generate_markdown_report(local, bundle, analysis, ai_provider_label, model_used);
+    if let Some(ref text) = notice {
+        md = format!("> **{}**\n\n{md}", md_inline(text));
+    }
     fs::write(&md_path, md)?;
 
-    let html = generate_html_report(local, bundle, analysis, ai_provider_label, model_used);
+    let html = generate_html_report(
+        local,
+        bundle,
+        analysis,
+        ai_provider_label,
+        model_used,
+        notice.as_deref(),
+    );
     fs::write(&html_path, html)?;
 
     if save_to_desktop && scan_status.is_complete() {
-        if let Ok(profile) = std::env::var("USERPROFILE") {
-            let desktop = PathBuf::from(profile).join("Desktop");
-            if desktop.is_dir() {
-                let _ = fs::copy(&html_path, desktop.join(format!("vt_report_{stem}.html")));
-                let _ = fs::copy(&md_path, desktop.join(format!("vt_summary_{stem}.md")));
-            }
+        if let Some(desktop) = desktop_dir() {
+            let _ = fs::copy(&html_path, desktop.join(format!("CrackOrTrap_{stem}.html")));
+            let _ = fs::copy(&md_path, desktop.join(format!("CrackOrTrap_{stem}.md")));
         }
     }
 
@@ -1092,6 +1216,53 @@ pub fn save_reports_with_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scanner::ScanIntelligence;
+
+    fn result(edit: impl FnOnce(&mut ScanIntelligence)) -> ScannerRunResult {
+        let mut intel = ScanIntelligence::default();
+        edit(&mut intel);
+        ScannerRunResult {
+            provider: ScannerProvider::Virustotal,
+            provider_name: "VirusTotal".into(),
+            short_label: "VT".into(),
+            intel: Some(intel),
+            error: None,
+            elapsed_ms: 0,
+        }
+    }
+
+    #[test]
+    fn unknown_or_empty_results_are_never_called_clean() {
+        let missing = scanner_status(&result(|_| {}));
+        assert_eq!(missing, (ResultTone::Neutral, "NOT IN DATABASE".into()));
+        let empty = scanner_status(&result(|i| i.found_in_db = true));
+        assert_eq!(empty.0, ResultTone::Neutral);
+        let clean = scanner_status(&result(|i| {
+            i.found_in_db = true;
+            i.stats.undetected = 70;
+        }));
+        assert_eq!(clean, (ResultTone::Good, "0/70 CLEAN".into()));
+        let suspicious = scanner_status(&result(|i| {
+            i.found_in_db = true;
+            i.stats.suspicious = 1;
+            i.stats.undetected = 9;
+        }));
+        assert_eq!(suspicious, (ResultTone::Warn, "1/10 SUSPICIOUS".into()));
+    }
+
+    #[test]
+    fn parallel_scans_of_the_same_name_get_separate_report_folders() {
+        let root = std::env::temp_dir().join(format!("cot_unique_dirs_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dirs: std::collections::HashSet<PathBuf> = std::thread::scope(|s| {
+            let jobs: Vec<_> = (0..12)
+                .map(|_| s.spawn(|| allocate_report_dir(&root, "setup.exe").unwrap()))
+                .collect();
+            jobs.into_iter().map(|j| j.join().unwrap()).collect()
+        });
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(dirs.len(), 12);
+    }
 
     #[test]
     fn batch_audit_persists_and_deserializes_with_statuses() {
