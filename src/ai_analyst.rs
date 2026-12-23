@@ -82,16 +82,20 @@ impl ThreatAnalysisResult {
         let id = provider.as_str();
         let short = provider.short_label().to_lowercase();
         let disp = provider.display_name().to_lowercase();
-        self.scanner_summaries.iter().find(|s| {
-            let sid = s.scanner_id.trim().to_lowercase();
-            let sname = s.scanner_name.trim().to_lowercase();
-            sid == id
-                || sid.replace('-', "_") == id
-                || sid == short
-                || sname == short
-                || sname == disp
-                || (!sname.is_empty() && (sname.contains(&short) || short.contains(&sname)))
-        })
+        // Exact id wins, so a loosely named neighbour can never shadow the right summary.
+        self.scanner_summaries
+            .iter()
+            .find(|s| s.scanner_id.trim().to_lowercase().replace(['-', ' '], "_") == id)
+            .or_else(|| {
+                self.scanner_summaries.iter().find(|s| {
+                    let sid = s.scanner_id.trim().to_lowercase();
+                    let sname = s.scanner_name.trim().to_lowercase();
+                    sid == short
+                        || sname == short
+                        || sname == disp
+                        || (sname.len() >= 3 && (sname.contains(&short) || short.contains(&sname)))
+                })
+            })
     }
 
     pub fn summary_for_local_static(&self) -> Option<&ScannerAiSummary> {
@@ -108,59 +112,55 @@ impl ThreatAnalysisResult {
     }
 }
 
-const GEMINI_FALLBACK_CHAIN: &[(&str, &str)] = &[
-    ("gemini-3-flash-preview", "v1beta"),
-    ("gemini-2.5-flash", "v1beta"),
-    ("gemini-2.5-pro", "v1beta"),
-    ("gemini-2.0-flash", "v1beta"),
-    ("gemini-2.5-flash-lite", "v1beta"),
-    ("gemini-3.1-flash-lite", "v1"),
-    ("gemini-flash-lite-latest", "v1beta"),
+/// Built-in fallback models, best first. Reviewed December 2026 against each provider's model list.
+const GEMINI_FALLBACK_CHAIN: &[&str] = &[
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-flash-latest",
 ];
 
 const OPENROUTER_FREE_FALLBACK_CHAIN: &[&str] = &[
     "openrouter/free",
-    "meta-llama/llama-3.3-70b-instruct:free",
-    "google/gemma-3-27b-it:free",
-    "qwen/qwen3-32b:free",
-    "mistralai/mistral-small-3.1-24b-instruct:free",
-    "deepseek/deepseek-r1-0528:free",
+    "google/gemma-4-31b-it:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "z-ai/glm-5.3:free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "nvidia/nemotron-3.5-lightning:free",
 ];
 
 const OPENROUTER_DEFAULT_FALLBACK_CHAIN: &[&str] = &[
-    "openai/gpt-4o-mini",
-    "google/gemini-2.5-flash",
-    "anthropic/claude-3.5-haiku",
-    "deepseek/deepseek-chat",
-    "meta-llama/llama-3.3-70b-instruct:free",
+    "google/gemini-3.5-flash-lite",
+    "openai/gpt-6-luna",
+    "anthropic/claude-haiku-5.5",
+    "deepseek/deepseek-v4.1-flash",
     "openrouter/free",
 ];
 
-const OPENAI_FALLBACK_CHAIN: &[&str] = &[
-    "gpt-4o-mini",
-    "gpt-4.1-mini",
-    "gpt-4o",
-    "gpt-4.1-nano",
-];
+const OPENAI_FALLBACK_CHAIN: &[&str] = &["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"];
 
 const GROQ_FALLBACK_CHAIN: &[&str] = &[
+    "openai/gpt-oss-120b",
     "llama-3.3-70b-versatile",
+    "openai/gpt-oss-20b",
+    "qwen/qwen3.8-27b",
     "llama-3.1-8b-instant",
-    "qwen/qwen3-32b",
-    "gemma2-9b-it",
 ];
 
-const DEEPSEEK_FALLBACK_CHAIN: &[&str] = &[
-    "deepseek-chat",
-    "deepseek-reasoner",
-];
+const DEEPSEEK_FALLBACK_CHAIN: &[&str] = &["deepseek-flash", "deepseek-v4-pro"];
 
 const ANTHROPIC_FALLBACK_CHAIN: &[&str] = &[
-    "claude-sonnet-4-20250514",
-    "claude-3-7-sonnet-latest",
-    "claude-3-5-sonnet-latest",
-    "claude-3-5-haiku-latest",
+    "claude-sonnet-5-6",
+    "claude-haiku-5-5",
+    "claude-opus-5-6",
+    "claude-sonnet-4-6",
+    "claude-haiku-4-5",
 ];
+
+/// Most models tried on one API before moving on to the next API.
+const MAX_MODELS_PER_API: usize = 8;
 
 fn system_instruction() -> String {
     crate::rules_data::load_ai_system_prompt(None)
@@ -695,43 +695,266 @@ fn gemini_single_scanner_schema() -> Value {
     })
 }
 
-fn extract_scanner_summary_json(raw: &str) -> Result<ScannerAiSummary> {
-    let trimmed = raw.trim();
-    if let Ok(parsed) = serde_json::from_str::<ScannerAiSummary>(trimmed) {
-        return Ok(parsed);
-    }
-    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
-        if end > start {
-            if let Ok(parsed) = serde_json::from_str::<ScannerAiSummary>(&trimmed[start..=end]) {
-                return Ok(parsed);
-            }
+/// Pull the first JSON object out of a model reply, tolerating code fences and surrounding prose.
+fn parse_reply_object(raw: &str) -> Option<serde_json::Map<String, Value>> {
+    let text = raw.trim();
+    text.match_indices('{').take(8).find_map(|(start, _)| {
+        let mut stream = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
+        match stream.next() {
+            Some(Ok(Value::Object(map))) if !map.is_empty() => Some(map),
+            _ => None,
         }
-    }
-    Err(anyhow!(
-        "AI returned invalid per-scanner JSON. Preview: {}",
-        trimmed.chars().take(180).collect::<String>()
-    ))
+    })
 }
 
-fn extract_json_object(raw: &str) -> Result<ThreatAnalysisResult> {
-    let trimmed = raw.trim();
-    // 1. Direct parse
-    if let Ok(parsed) = serde_json::from_str::<ThreatAnalysisResult>(trimmed) {
-        return Ok(parsed);
+/// Flatten whatever the model produced for a text field into readable text.
+fn json_text(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|i| json_text(Some(i)))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
+        Some(Value::Object(map)) => map
+            .iter()
+            .map(|(k, v)| (k, json_text(Some(v))))
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, v)| format!("{}: {v}", k.replace('_', " ")))
+            .collect::<Vec<_>>()
+            .join("; "),
+        Some(Value::Null) | None => String::new(),
     }
-    // 2. Strip ```json ... ``` fences or locate outermost { ... }
-    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
-        if end > start {
-            let slice = &trimmed[start..=end];
-            if let Ok(parsed) = serde_json::from_str::<ThreatAnalysisResult>(slice) {
-                return Ok(parsed);
-            }
+}
+
+fn json_text_list(v: Option<&Value>) -> Vec<String> {
+    match v {
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|i| json_text(Some(i)))
+            .filter(|s| !s.is_empty())
+            .collect(),
+        other => Some(json_text(other)).filter(|s| !s.is_empty()).into_iter().collect(),
+    }
+}
+
+/// Accepts `72`, `72.5`, `"72"`, `"72/100"`, and out-of-range values (clamped to 0-100).
+fn json_score(v: Option<&Value>) -> Option<u8> {
+    let n = match v? {
+        Value::Number(n) => n.as_f64()?,
+        Value::String(s) => {
+            let digits: String = s
+                .trim()
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            digits.parse::<f64>().ok()?
+        }
+        _ => return None,
+    };
+    Some(n.round().clamp(0.0, 100.0) as u8)
+}
+
+fn json_bool(v: Option<&Value>) -> Option<bool> {
+    match v? {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => match s.trim().to_lowercase().as_str() {
+            "true" | "yes" => Some(true),
+            "false" | "no" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Map a free-form verdict onto the fixed set the app understands.
+fn normalize_verdict(raw: &str) -> Option<&'static str> {
+    let v = raw.trim().to_uppercase().replace([' ', '-'], "_");
+    if v.is_empty() {
+        return None;
+    }
+    if v.contains("INCONCLUSIVE") || v.contains("UNKNOWN") {
+        Some("INCONCLUSIVE")
+    } else if v.contains("NOT_MALICIOUS") || v.contains("CLEAN") || v == "SAFE" {
+        Some("CLEAN")
+    } else if v.contains("SUSPICIOUS") || v.contains("CAUTION") {
+        Some("SUSPICIOUS_CAUTION")
+    } else if v.contains("BENIGN") || v.contains("CRACK_OR_TOOL") {
+        Some("BENIGN_CRACK_OR_TOOL")
+    } else if v.contains("MALICIOUS") || v.contains("MALWARE") {
+        Some("MALICIOUS_NON_CRACK")
+    } else {
+        None
+    }
+}
+
+/// Score band `(min, max)` that the prompt documents for each verdict.
+fn verdict_band(verdict: &str) -> Option<(u8, u8)> {
+    match verdict {
+        "CLEAN" => Some((0, 15)),
+        "BENIGN_CRACK_OR_TOOL" => Some((16, 39)),
+        "SUSPICIOUS_CAUTION" => Some((40, 69)),
+        "MALICIOUS_NON_CRACK" => Some((70, 100)),
+        _ => None,
+    }
+}
+
+fn verdict_for_score(score: u8) -> &'static str {
+    match score {
+        0..=15 => "CLEAN",
+        16..=39 => "BENIGN_CRACK_OR_TOOL",
+        40..=69 => "SUSPICIOUS_CAUTION",
+        _ => "MALICIOUS_NON_CRACK",
+    }
+}
+
+/// When a model returns a verdict and a score from different bands, keep the more cautious of the two.
+fn align_verdict_and_score(verdict: &str, score: u8) -> (String, u8) {
+    match verdict_band(verdict) {
+        Some((min, _)) if score < min => (verdict.to_string(), min),
+        Some((_, max)) if score > max => (verdict_for_score(score).to_string(), score),
+        _ => (verdict.to_string(), score),
+    }
+}
+
+fn scanner_summary_from_json(map: &serde_json::Map<String, Value>) -> Option<ScannerAiSummary> {
+    let summary = json_text(map.get("summary"));
+    let score = json_score(map.get("risk_score"));
+    let verdict = normalize_verdict(&json_text(map.get("verdict")))
+        .or_else(|| score.map(verdict_for_score))?;
+    if summary.is_empty() {
+        return None;
+    }
+    Some(ScannerAiSummary {
+        scanner_id: json_text(map.get("scanner_id")),
+        scanner_name: json_text(map.get("scanner_name")),
+        verdict: verdict.into(),
+        risk_score: score,
+        summary,
+        key_findings: json_text_list(map.get("key_findings")),
+        model_used: None,
+    })
+}
+
+fn extract_scanner_summary_json(raw: &str) -> Result<ScannerAiSummary> {
+    parse_reply_object(raw)
+        .and_then(|map| scanner_summary_from_json(&map))
+        .ok_or_else(|| {
+            anyhow!(
+                "AI returned invalid per-scanner JSON. Preview: {}",
+                raw.trim().chars().take(180).collect::<String>()
+            )
+        })
+}
+
+/// Read the full analysis, repairing the small schema slips that non-strict models make
+/// (missing fields, string scores, lists instead of text) rather than discarding the reply.
+fn extract_json_object(raw: &str) -> Result<ThreatAnalysisResult> {
+    let invalid = || {
+        anyhow!(
+            "AI returned invalid JSON structure. Preview: {}",
+            raw.trim().chars().take(240).collect::<String>()
+        )
+    };
+    let mut map = parse_reply_object(raw).ok_or_else(invalid)?;
+    if !map.contains_key("verdict") {
+        // Some models wrap the answer: {"analysis": { ... }}
+        let inner = map.values().find_map(|v| {
+            v.as_object().filter(|o| o.contains_key("verdict")).cloned()
+        });
+        if let Some(inner) = inner {
+            map = inner;
         }
     }
-    Err(anyhow!(
-        "AI returned invalid JSON structure. Preview: {}",
-        trimmed.chars().take(240).collect::<String>()
-    ))
+
+    let score = json_score(map.get("risk_score"));
+    let verdict = normalize_verdict(&json_text(map.get("verdict")))
+        .or_else(|| score.map(verdict_for_score))
+        .ok_or_else(invalid)?;
+    let score = score.unwrap_or_else(|| verdict_band(verdict).map_or(0, |(min, max)| (min + max) / 2));
+
+    let plain = json_text(map.get("plain_english_summary"));
+    let executive = json_text(map.get("executive_summary"));
+    if plain.is_empty() && executive.is_empty() {
+        return Err(invalid());
+    }
+
+    let non_crack_red_flags: Vec<RedFlagFinding> = map
+        .get("non_crack_red_flags")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let Some(o) = item.as_object() else {
+                        let title = json_text(Some(item));
+                        return (!title.is_empty()).then(|| RedFlagFinding {
+                            category: "Other".into(),
+                            severity: "MEDIUM".into(),
+                            title,
+                            evidence: String::new(),
+                        });
+                    };
+                    let title = json_text(o.get("title").or_else(|| o.get("category")));
+                    let severity = json_text(o.get("severity")).to_uppercase();
+                    (!title.is_empty()).then(|| RedFlagFinding {
+                        category: json_text(o.get("category")),
+                        severity: match severity.as_str() {
+                            "CRITICAL" | "HIGH" | "MEDIUM" | "LOW" => severity,
+                            _ => "MEDIUM".into(),
+                        },
+                        title,
+                        evidence: json_text(o.get("evidence")),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let confidence = json_text(map.get("confidence")).to_uppercase();
+    Ok(ThreatAnalysisResult {
+        verdict: verdict.into(),
+        risk_score: score,
+        confidence: match confidence.as_str() {
+            "HIGH" | "MEDIUM" | "LOW" => confidence,
+            _ => "MEDIUM".into(),
+        },
+        has_non_crack_behavior: json_bool(map.get("has_non_crack_behavior"))
+            .unwrap_or(verdict == "MALICIOUS_NON_CRACK"),
+        // Models often turn the prompt's questions into "What should you do?: Nothing".
+        plain_english_bullets: json_text_list(map.get("plain_english_bullets"))
+            .into_iter()
+            .map(|b| b.replacen("?:", "?", 1))
+            .collect(),
+        non_crack_assessment: json_text(map.get("non_crack_assessment")),
+        expected_crack_behaviors: json_text_list(map.get("expected_crack_behaviors")),
+        non_crack_red_flags,
+        av_consensus_analysis: json_text(map.get("av_consensus_analysis")),
+        behavioral_and_network_findings: json_text(map.get("behavioral_and_network_findings")),
+        static_and_signature_findings: json_text(map.get("static_and_signature_findings")),
+        malware_families_identified: json_text_list(map.get("malware_families_identified")),
+        data_coverage_limitations: json_text_list(map.get("data_coverage_limitations")),
+        recommended_actions: json_text_list(map.get("recommended_actions")),
+        scanner_summaries: map
+            .get("scanner_summaries")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|i| i.as_object().and_then(scanner_summary_from_json))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        plain_english_summary: if plain.is_empty() { executive.clone() } else { plain },
+        executive_summary: if executive.is_empty() {
+            json_text(map.get("plain_english_summary"))
+        } else {
+            executive
+        },
+    })
 }
 
 fn reconcile_scanner_summary(sum: &mut ScannerAiSummary, run: &ScannerRunResult) {
@@ -749,7 +972,8 @@ fn reconcile_scanner_summary(sum: &mut ScannerAiSummary, run: &ScannerRunResult)
         .popular_threat_label
         .as_deref()
         .unwrap_or("")
-        .to_lowercase();
+        .to_lowercase()
+        .replace('_', " ");
 
     // Check MITRE & behavioral telemetry for explicit high-confidence non-crack red flags
     // (browser cookie theft T1539, credential dumping T1555/T1003, process hollowing/injection)
@@ -800,14 +1024,19 @@ fn reconcile_scanner_summary(sum: &mut ScannerAiSummary, run: &ScannerRunResult)
             }
         }
         ScannerProvider::Filescan => {
-            if intel.reputation.is_some_and(|s| s >= 75)
-                || lbl_low.contains("confirmed_threat")
-                || (lbl_low.contains("high risk") && lbl_low.contains("malicious"))
-            {
+            // FileScan.io labels every PE with a broken signature "CONFIRMED THREAT", which is normal
+            // for a patched binary. Only treat its verdict as malware when something backs it up.
+            let strong = intel.reputation.is_some_and(|s| s >= 75)
+                || lbl_low.contains("confirmed threat")
+                || (lbl_low.contains("malicious") && !lbl_low.contains("likely"));
+            let moderate = intel.reputation.is_some_and(|s| s >= 50)
+                || lbl_low.contains("likely malicious");
+            let corroborated = high_sev >= 1 || has_pivoted_ioc || has_cookie_or_cred_theft;
+            if strong && corroborated {
                 min_score = min_score.max(75);
                 min_verdict = Some("MALICIOUS_NON_CRACK");
-            } else if intel.reputation.is_some_and(|s| s >= 50) || lbl_low.contains("likely_malicious") {
-                min_score = min_score.max(60);
+            } else if strong || moderate {
+                min_score = min_score.max(45);
                 if min_verdict.is_none() {
                     min_verdict = Some("SUSPICIOUS_CAUTION");
                 }
@@ -824,27 +1053,25 @@ fn reconcile_scanner_summary(sum: &mut ScannerAiSummary, run: &ScannerRunResult)
                 }
             }
         }
-        ScannerProvider::Metadefender => {
-            if lbl_low.contains("infected") || lbl_low.contains("malicious") {
-                min_score = min_score.max(60);
-                if min_verdict.is_none() {
-                    min_verdict = Some("SUSPICIOUS_CAUTION");
-                }
+        ScannerProvider::Metadefender
+            if lbl_low.contains("infected") || lbl_low.contains("malicious") =>
+        {
+            min_score = min_score.max(60);
+            if min_verdict.is_none() {
+                min_verdict = Some("SUSPICIOUS_CAUTION");
             }
         }
-        ScannerProvider::Otx => {
-            if has_pivoted_ioc || intel.stats.suspicious > 0 || intel.stats.malicious > 0 {
-                min_score = min_score.max(45);
-                if min_verdict.is_none() {
-                    min_verdict = Some("SUSPICIOUS_CAUTION");
-                }
+        ScannerProvider::Otx
+            if has_pivoted_ioc || intel.stats.suspicious > 0 || intel.stats.malicious > 0 =>
+        {
+            min_score = min_score.max(45);
+            if min_verdict.is_none() {
+                min_verdict = Some("SUSPICIOUS_CAUTION");
             }
         }
-        ScannerProvider::Threatfox => {
-            if has_pivoted_ioc || intel.stats.malicious > 0 {
-                min_score = min_score.max(75);
-                min_verdict = Some("MALICIOUS_NON_CRACK");
-            }
+        ScannerProvider::Threatfox if has_pivoted_ioc || intel.stats.malicious > 0 => {
+            min_score = min_score.max(75);
+            min_verdict = Some("MALICIOUS_NON_CRACK");
         }
         _ => {}
     }
@@ -895,6 +1122,66 @@ fn reconcile_local_static_summary(sum: &mut ScannerAiSummary, local: &LocalStati
     }
 }
 
+/// The Authenticode result as plain statements for the top of a prompt. Windows checked it on this
+/// PC, but in the telemetry it is one field among thousands and small models overlook it.
+fn verified_signature_facts(authenticode: &Value) -> String {
+    let signer: String = authenticode["SignerSubject"]
+        .as_str()
+        .unwrap_or("unknown signer")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(160)
+        .collect();
+    let fact = match authenticode["Status"].as_str().unwrap_or("") {
+        "Valid" => {
+            let os_file = if authenticode["IsOSBinary"] == true {
+                " It is an original Windows system file."
+            } else {
+                ""
+            };
+            format!(
+                "The Authenticode signature is VALID (signer: {signer}).{os_file} The file has not been changed since it was signed. \
+                 Never call it unsigned, modified or patched, even if a sandbox or its rules suggest that."
+            )
+        }
+        "NotSigned" => "The file has no Authenticode signature.".to_string(),
+        "HashMismatch" => {
+            format!("The file was CHANGED after it was signed; the signature (signer: {signer}) no longer matches.")
+        }
+        _ => return String::new(),
+    };
+    format!("VERIFIED FACT (checked by Windows on this PC, overrides every other source): {fact}\n\n")
+}
+
+/// A file that Windows verifies as its own cannot be a crack or a patched copy, so that verdict is
+/// always a model mistake, and so is the text that explains it.
+fn correct_verdict_for_windows_file(res: &mut ThreatAnalysisResult, local: &LocalStaticReport) {
+    let is_windows_file =
+        local.authenticode["Status"] == "Valid" && local.authenticode["IsOSBinary"] == true;
+    if !is_windows_file || res.verdict != "BENIGN_CRACK_OR_TOOL" || res.has_non_crack_behavior {
+        return;
+    }
+    let name = &local.file_name;
+    res.verdict = "CLEAN".into();
+    res.risk_score = res.risk_score.min(10);
+    res.expected_crack_behaviors.clear();
+    res.plain_english_summary = format!(
+        "{name} is an original Windows file. Windows confirmed Microsoft's digital signature, so nobody has changed it, and no scanner found real malware behavior."
+    );
+    res.plain_english_bullets = vec![
+        "Harmful malware or crack? Neither, it is a genuine Windows component.".into(),
+        "Single sandbox or heuristic warnings are false alarms on normal Windows functions.".into(),
+        "What should you do? Nothing, the file is safe to keep.".into(),
+    ];
+    res.executive_summary = format!(
+        "{name} carries a valid Microsoft Authenticode signature and is a Windows system file, which rules out a patched or cracked copy. No stealer, C2, persistence or tampering evidence was found."
+    );
+    res.non_crack_assessment =
+        "No non-crack malicious behavior was found. The valid Windows signature also rules out crack or patch modifications.".into();
+    res.static_and_signature_findings =
+        "Windows verified the Authenticode signature as valid; the file is unmodified since Microsoft signed it.".into();
+}
+
 fn reconcile_analysis_consistency(res: &mut ThreatAnalysisResult) {
     let mal_scanners: Vec<u8> = res
         .scanner_summaries
@@ -902,21 +1189,32 @@ fn reconcile_analysis_consistency(res: &mut ThreatAnalysisResult) {
         .filter(|s| s.verdict == "MALICIOUS_NON_CRACK" && s.effective_risk_score() >= 70)
         .map(|s| s.effective_risk_score())
         .collect();
-    let crit_red_flags = res
-        .non_crack_red_flags
-        .iter()
-        .filter(|rf| rf.severity.eq_ignore_ascii_case("CRITICAL") || rf.severity.eq_ignore_ascii_case("HIGH"))
-        .count();
+    let count_flags = |sev: &str| {
+        res.non_crack_red_flags
+            .iter()
+            .filter(|rf| rf.severity.eq_ignore_ascii_case(sev))
+            .count()
+    };
+    let critical_flags = count_flags("CRITICAL");
+    let high_flags = count_flags("HIGH");
 
-    if mal_scanners.len() >= 2 || crit_red_flags >= 1 {
-        let max_mal = mal_scanners.iter().copied().max().unwrap_or(75);
-        if res.verdict != "MALICIOUS_NON_CRACK" {
-            res.verdict = "MALICIOUS_NON_CRACK".into();
-        }
+    // One HIGH finding alone is a lead, not proof: it needs a second finding or a malicious scanner.
+    let malicious = mal_scanners.len() >= 2
+        || critical_flags >= 1
+        || high_flags >= 2
+        || (high_flags == 1 && !mal_scanners.is_empty());
+
+    if malicious {
+        let max_mal = mal_scanners.iter().copied().max().unwrap_or(75).min(85);
+        res.verdict = "MALICIOUS_NON_CRACK".into();
         res.has_non_crack_behavior = true;
-        if res.risk_score < max_mal.min(85) {
-            res.risk_score = max_mal.min(85);
+        res.risk_score = res.risk_score.max(max_mal);
+    } else if high_flags == 1 {
+        res.has_non_crack_behavior = true;
+        if matches!(res.verdict.as_str(), "CLEAN" | "BENIGN_CRACK_OR_TOOL") {
+            res.verdict = "SUSPICIOUS_CAUTION".into();
         }
+        res.risk_score = res.risk_score.max(50);
     } else if mal_scanners.len() == 1 {
         let top = mal_scanners[0];
         if top >= 75 && res.risk_score < 50 && matches!(res.verdict.as_str(), "CLEAN" | "BENIGN_CRACK_OR_TOOL") {
@@ -924,6 +1222,9 @@ fn reconcile_analysis_consistency(res: &mut ThreatAnalysisResult) {
             res.risk_score = 55;
         }
     }
+    let (verdict, score) = align_verdict_and_score(&res.verdict, res.risk_score);
+    res.verdict = verdict;
+    res.risk_score = score;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1069,18 +1370,38 @@ pub fn classify_http_error(status: u16, msg: &str) -> ApiErrorKind {
     ApiErrorKind::NetworkOrParse
 }
 
+/// The request exceeded a model's context window or the key's per-request token allowance.
+fn is_too_large_error(status: u16, msg: &str) -> bool {
+    let low = msg.to_lowercase();
+    status == 413
+        || (matches!(status, 400 | 422 | 429)
+            && (low.contains("too large")
+                || low.contains("context length")
+                || low.contains("context_length")
+                || low.contains("context window")
+                || low.contains("maximum context")
+                || low.contains("prompt is too long")
+                || low.contains("input token count")))
+}
+
 /// Returns true when the error applies to the whole API key/project/billing account
 /// (so retrying other models on the same key would only waste calls and duplicate errors).
 pub fn is_account_level_error(status: u16, msg: &str) -> bool {
     let low = msg.to_lowercase();
-    if matches!(status, 401 | 403) {
+    if status == 401 {
         return true;
     }
+    if status == 403 {
+        // "Project does not have access to model X" only rules out that one model.
+        return !(low.contains("model") && low.contains("access"));
+    }
+    // Gemini's per-model rate limit also says "check your plan and billing details".
+    let mentions_billing = low.contains("billing") && status != 429;
     low.contains("free tier is not available")
         || low.contains("insufficient_quota")
         || low.contains("no credits")
         || low.contains("credit balance")
-        || low.contains("billing")
+        || mentions_billing
         || low.contains("data policy")
         || low.contains("api key not valid")
         || low.contains("invalid_api_key")
@@ -1239,8 +1560,39 @@ fn is_non_chat_model_id(id: &str) -> bool {
         || l.contains("llama-guard")
         || l.contains("prompt-guard")
         || l.contains("shieldgemma")
-        || l.contains("image-generation")
         || l.contains("-image")
+        || l.contains("nano-banana")
+        || l.contains("lyria")
+        || l.contains("genie-")
+        || l.contains("gemini-omni")
+        || l.contains("gemini-decision")
+        || (l.starts_with("gemini") && l.contains("live"))
+        || l.contains("robotics")
+        || l.contains("computer-use")
+        || l.contains("deep-research")
+        || l.contains("antigravity")
+        || l.ends_with(":batch")
+}
+
+/// Google AI Studio models with a free tier: Flash / Flash-Lite / Gemma plus the small Gemini 4 models.
+fn is_gemini_free_tier_id(id: &str) -> bool {
+    let l = id.to_lowercase();
+    (l.contains("flash")
+        || l.contains("lite")
+        || l.starts_with("gemma")
+        || l == "gemini-4-hydrogen"
+        || l == "gemini-helium")
+        && !l.contains("-pro")
+        && !is_non_chat_model_id(&l)
+}
+
+/// `gemini-3.8-flash` -> 3.8, used to list newer generations first.
+fn gemini_generation(id: &str) -> f32 {
+    id.to_lowercase()
+        .strip_prefix("gemini-")
+        .and_then(|rest| rest.split('-').next())
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.0)
 }
 
 fn is_item_inactive(item: &Value) -> bool {
@@ -1298,12 +1650,7 @@ fn is_free_model_item(
     }
     match provider {
         AiProvider::Gemini => {
-            // Google AI Studio free-tier text models (Flash / Flash-Lite / Gemma, excluding Pro / specialized)
-            (id_low.contains("flash") || id_low.contains("lite") || id_low.starts_with("gemma"))
-                && !id_low.contains("pro")
-                && !id_low.contains("robotics")
-                && !id_low.contains("computer-use")
-                && !id_low.contains("deep-research")
+            is_gemini_free_tier_id(&id_low)
         }
         AiProvider::OpenaiCompatible => {
             let url_low = base_url.to_lowercase();
@@ -1368,21 +1715,10 @@ pub fn parse_models_response_filtered(
             }
             // Keep newer Gemini generations near the top
             models.sort_by(|a, b| {
-                let rank = |m: &str| -> u8 {
-                    let l = m.to_lowercase();
-                    if l.starts_with("gemini-3") {
-                        0
-                    } else if l.starts_with("gemini-2.5") {
-                        1
-                    } else if l.starts_with("gemini-2.0") {
-                        2
-                    } else if l.starts_with("gemini-") {
-                        3
-                    } else {
-                        4
-                    }
-                };
-                rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+                gemini_generation(b)
+                    .total_cmp(&gemini_generation(a))
+                    .then_with(|| b.starts_with("gemini").cmp(&a.starts_with("gemini")))
+                    .then_with(|| a.cmp(b))
             });
         }
         AiProvider::OpenaiCompatible => {
@@ -1453,7 +1789,7 @@ pub fn parse_models_response_filtered(
                     }
                 }
             }
-            models.sort();
+            // Kept in API order: newest models first.
         }
     }
 
@@ -1683,11 +2019,7 @@ pub fn is_model_allowed_in_free_mode(profile: &AiApiProfile, model_id: &str) -> 
     }
     match profile.provider {
         AiProvider::Gemini => {
-            (low.contains("flash") || low.contains("lite") || low.starts_with("gemma"))
-                && !low.contains("pro")
-                && !low.contains("robotics")
-                && !low.contains("computer-use")
-                && !low.contains("deep-research")
+            is_gemini_free_tier_id(&low)
         }
         AiProvider::OpenaiCompatible => profile.effective_url().to_lowercase().contains("groq.com"),
         AiProvider::Anthropic => false,
@@ -1730,6 +2062,47 @@ fn attach_openai_headers(
     req
 }
 
+/// Order the models to try: the user's pick, then curated models the account is known to offer,
+/// then whatever else it offers, then the remaining curated models. `available` may be empty.
+fn order_candidates(
+    preferred: Option<&str>,
+    curated: &[&str],
+    available: &[String],
+    allowed: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |m: &str| {
+        let m = m.trim();
+        if !m.is_empty()
+            && !is_non_chat_model_id(m)
+            && allowed(m)
+            && !out.iter().any(|x| x.eq_ignore_ascii_case(m))
+        {
+            out.push(m.to_string());
+        }
+    };
+    if let Some(p) = preferred {
+        push(p);
+    }
+    for m in curated {
+        if available.iter().any(|a| a.eq_ignore_ascii_case(m)) {
+            push(m);
+        }
+    }
+    // Leave room for the curated chain when a provider lists hundreds of models alphabetically.
+    for m in available.iter().take(if curated.is_empty() { MAX_MODELS_PER_API } else { 3 }) {
+        push(m);
+    }
+    for m in curated {
+        push(m);
+    }
+    for m in available {
+        push(m);
+    }
+    out.truncate(MAX_MODELS_PER_API);
+    out
+}
+
 /// Build the prioritized fallback model list for an OpenAI-compatible profile using its
 /// configured model, cached models, optional live-fetched models, and provider defaults.
 /// Strictly enforces `profile.free_only` so paid models are NEVER returned when active.
@@ -1740,7 +2113,6 @@ pub fn build_openai_candidates_from_lists(
     let url_low = profile.effective_url().to_lowercase();
     let is_local = profile.is_local_endpoint();
     let is_openrouter = url_low.contains("openrouter.ai");
-    let is_groq = url_low.contains("groq.com");
     let is_openai = url_low.contains("api.openai.com");
     let is_deepseek = url_low.contains("deepseek.com");
 
@@ -1757,103 +2129,55 @@ pub fn build_openai_candidates_from_lists(
         }
     }
 
-    let mut out: Vec<String> = Vec::new();
-    let mut push_unique = |cand: &str, enforce_free: bool| {
-        let clean = cand.trim();
-        if clean.is_empty() || is_non_chat_model_id(clean) {
-            return;
-        }
-        if enforce_free && !is_model_allowed_in_free_mode(profile, clean) {
-            return;
-        }
-        if !out.iter().any(|x| x.eq_ignore_ascii_case(clean)) {
-            out.push(clean.to_string());
-        }
+    let curated: &[&str] = if is_openrouter && profile.free_only {
+        OPENROUTER_FREE_FALLBACK_CHAIN
+    } else if is_openrouter {
+        OPENROUTER_DEFAULT_FALLBACK_CHAIN
+    } else if url_low.contains("groq.com") {
+        GROQ_FALLBACK_CHAIN
+    } else if is_openai {
+        OPENAI_FALLBACK_CHAIN
+    } else if is_deepseek {
+        DEEPSEEK_FALLBACK_CHAIN
+    } else {
+        &[]
     };
 
-    // 1. User's explicitly selected model goes first (only if allowed in free_only mode!)
-    let pref = profile.model.trim();
-    let pref_allowed = !pref.is_empty()
-        && !is_non_chat_model_id(pref)
-        && (!profile.free_only || is_model_allowed_in_free_mode(profile, pref));
-    if pref_allowed {
-        push_unique(pref, profile.free_only);
-    }
-
-    // For OpenRouter in FREE ONLY auto-fallback mode, always try `openrouter/free` first:
-    // OpenRouter's built-in free router automatically avoids offline/overloaded upstream providers.
-    if is_openrouter && profile.free_only && !pref_allowed {
-        push_unique("openrouter/free", false);
-    }
-
-    // 2. Cached models saved from clicking FREE ONLY / AVAILABLE
-    let mut cached: Vec<String> = if profile.free_only {
+    let mut available: Vec<String> = if profile.free_only {
         profile.cached_free_models.clone()
     } else if !profile.cached_available_models.is_empty() {
         profile.cached_available_models.clone()
     } else {
         profile.cached_free_models.clone()
     };
+    available.extend(live_models.iter().cloned());
     if is_openrouter && profile.free_only {
-        cached.sort_by(|a, b| openrouter_free_model_rank(a).cmp(&openrouter_free_model_rank(b)).then_with(|| a.cmp(b)));
-    }
-    for m in &cached {
-        // Cached free models were already verified as $0 when fetched
-        push_unique(m, false);
-    }
-
-    // 3. Live-fetched models (already filtered for FreeOnly or AvailableOnly by caller)
-    let mut live_sorted = live_models.to_vec();
-    if is_openrouter && profile.free_only {
-        live_sorted.sort_by(|a, b| openrouter_free_model_rank(a).cmp(&openrouter_free_model_rank(b)).then_with(|| a.cmp(b)));
-    }
-    for m in &live_sorted {
-        push_unique(m, false);
+        available.sort_by(|a, b| {
+            openrouter_free_model_rank(a)
+                .cmp(&openrouter_free_model_rank(b))
+                .then_with(|| a.cmp(b))
+        });
+        // OpenRouter's free router skips offline and overloaded upstream providers by itself.
+        available.insert(0, "openrouter/free".into());
     }
 
-    // 4. Built-in curated fallback chains per provider (like Google Gemini auto-fallback!)
-    if is_openrouter {
-        let chain = if profile.free_only {
-            OPENROUTER_FREE_FALLBACK_CHAIN
-        } else {
-            OPENROUTER_DEFAULT_FALLBACK_CHAIN
-        };
-        for &m in chain {
-            push_unique(m, profile.free_only);
-        }
-    } else if is_groq {
-        for &m in GROQ_FALLBACK_CHAIN {
-            push_unique(m, profile.free_only);
-        }
-    } else if is_openai {
-        for &m in OPENAI_FALLBACK_CHAIN {
-            push_unique(m, false);
-        }
-    } else if is_deepseek {
-        for &m in DEEPSEEK_FALLBACK_CHAIN {
-            push_unique(m, false);
-        }
-    }
-    drop(push_unique);
+    let mut out = order_candidates(Some(&profile.model), curated, &available, |m| {
+        // Free lists were already verified as $0 when they were fetched.
+        !profile.free_only
+            || is_model_allowed_in_free_mode(profile, m)
+            || live_models.iter().any(|l| l.eq_ignore_ascii_case(m))
+    });
 
-    if is_local && out.is_empty() {
-        for &m in &["local-model", "llama3.1", "llama3.2", "qwen2.5"] {
-            out.push(m.to_string());
-        }
-    } else if !is_openrouter && !is_groq && !is_openai && !is_deepseek && !is_local && !profile.free_only && out.is_empty() {
-        out.push("gpt-4o-mini".to_string());
+    if out.is_empty() && is_local {
+        out = ["local-model", "llama3.2", "qwen3"].map(String::from).to_vec();
     }
-
     if out.is_empty() {
-        if profile.free_only {
-            return Err(anyhow!(
-                "No free ($0 / :free) models available on this API while FREE ONLY mode is active."
-            ));
-        }
-        return Err(anyhow!("No chat models available for this API."));
+        return Err(if profile.free_only {
+            anyhow!("No free ($0 / :free) models available on this API while FREE ONLY mode is active.")
+        } else {
+            anyhow!("No chat models found on this API. Enter a Model ID or click Available to load its models.")
+        });
     }
-
-    out.truncate(8);
     Ok(out)
 }
 
@@ -1864,25 +2188,12 @@ pub fn build_anthropic_candidates(profile: &AiApiProfile) -> Result<Vec<String>>
             "Anthropic Claude API is paid-only (no $0 free tier) — skipped because FREE ONLY mode is active."
         ));
     }
-    let mut out: Vec<String> = Vec::new();
-    let mut push_unique = |cand: &str| {
-        let clean = cand.trim();
-        if !clean.is_empty()
-            && !is_non_chat_model_id(clean)
-            && !out.iter().any(|x| x.eq_ignore_ascii_case(clean))
-        {
-            out.push(clean.to_string());
-        }
-    };
-    push_unique(&profile.model);
-    for m in &profile.cached_available_models {
-        push_unique(m);
-    }
-    for &m in ANTHROPIC_FALLBACK_CHAIN {
-        push_unique(m);
-    }
-    out.truncate(6);
-    Ok(out)
+    Ok(order_candidates(
+        Some(&profile.model),
+        ANTHROPIC_FALLBACK_CHAIN,
+        &profile.cached_available_models,
+        |_| true,
+    ))
 }
 
 /// Async helper that resolves OpenAI-compatible fallback models, live-fetching `/models`
@@ -1922,245 +2233,457 @@ async fn resolve_openai_candidates(profile: &AiApiProfile, timeout_secs: u64) ->
     build_openai_candidates_from_lists(profile, &live_models)
 }
 
-/// Live-test an AI API profile by sending a minimal generation probe (`max_tokens: 8`).
-/// Respects `profile.free_only` and auto-fallback chains across ALL providers.
-/// Catches invalid keys, 403 free-tier/billing blocks, 429 no-credits/quota errors, bad model IDs, and broken URLs.
+/// What the caller expects back from a chat request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplyFormat {
+    /// Free-form text / markdown (follow-up chat, connection probe).
+    Text,
+    /// Full multi-scanner analysis JSON.
+    AnalysisJson,
+    /// Single-scanner summary JSON.
+    ScannerJson,
+}
+
+struct ChatRequest<'a> {
+    system: &'a str,
+    user: &'a str,
+    format: ReplyFormat,
+    /// Upper bound on generated tokens, including any hidden reasoning tokens.
+    max_tokens: u32,
+    temperature: f32,
+}
+
+#[derive(Debug)]
+enum ChatError {
+    Http { code: u16, message: String },
+    /// The host could not be reached: no other model on this endpoint can work either.
+    Unreachable(String),
+    Timeout(String),
+    /// HTTP 200 but nothing usable came back (empty, refused, cut off, invalid JSON).
+    BadReply(String),
+}
+
+impl std::fmt::Display for ChatError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ChatError::Http { code, message } => write!(f, "HTTP {code}: {message}"),
+            ChatError::Unreachable(e) => write!(f, "Connection failed: {e}"),
+            ChatError::Timeout(e) => write!(f, "Timed out: {e}"),
+            ChatError::BadReply(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<reqwest::Error> for ChatError {
+    fn from(e: reqwest::Error) -> Self {
+        // `without_url` keeps endpoint details (and anything pasted into a custom URL) out of messages.
+        let is_timeout = e.is_timeout();
+        let is_connect = e.is_connect();
+        let text = e.without_url().to_string();
+        if is_timeout {
+            ChatError::Timeout(text)
+        } else if is_connect {
+            ChatError::Unreachable(text)
+        } else {
+            ChatError::BadReply(text)
+        }
+    }
+}
+
+/// Models that were just overloaded or timed out. They move to the back of the queue for a while, so
+/// a folder audit does not wait for the same busy model once per file.
+mod busy_models {
+    use crate::config::AiApiProfile;
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    use std::time::{Duration, Instant};
+
+    const COOLDOWN: Duration = Duration::from_secs(180);
+    static BUSY: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
+
+    fn key(profile: &AiApiProfile, model: &str) -> String {
+        format!("{}|{}|{model}", profile.provider.as_str(), profile.base_url.trim())
+    }
+
+    fn with<T>(f: impl FnOnce(&mut HashMap<String, Instant>) -> T) -> T {
+        f(&mut BUSY.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn mark(profile: &AiApiProfile, model: &str) {
+        with(|m| m.insert(key(profile, model), Instant::now()));
+    }
+
+    pub fn clear(profile: &AiApiProfile, model: &str) {
+        with(|m| m.remove(&key(profile, model)));
+    }
+
+    /// Stable: the configured order is kept within the ready and the busy models.
+    pub fn move_to_back<V>(profile: &AiApiProfile, candidates: &mut [(String, V)]) {
+        with(|m| {
+            m.retain(|_, since| since.elapsed() < COOLDOWN);
+            candidates.sort_by_key(|(model, _)| m.contains_key(&key(profile, model)));
+        });
+    }
+}
+
+/// Request options that some models or servers reject. Each is dropped after a matching HTTP 400.
+#[derive(Debug, Clone, Copy)]
+struct ChatQuirks {
+    temperature: bool,
+    json_mode: bool,
+    system_role: bool,
+    max_completion_tokens: bool,
+}
+
+impl ChatQuirks {
+    fn initial(provider: &AiProvider, base: &str, model: &str) -> Self {
+        let is_openai = base.to_lowercase().contains("api.openai.com");
+        let model_low = model.to_lowercase();
+        let temperature = match provider {
+            // Current Claude models reject sampling parameters with HTTP 400.
+            AiProvider::Anthropic => false,
+            // Google advises leaving temperature at its default from Gemini 3 onwards.
+            AiProvider::Gemini => {
+                model_low.starts_with("gemini-1") || model_low.starts_with("gemini-2")
+            }
+            AiProvider::OpenaiCompatible => {
+                // OpenAI reasoning models only accept the default temperature.
+                !is_openai || model_low.starts_with("gpt-4") || model_low.starts_with("gpt-3")
+            }
+        };
+        Self {
+            temperature,
+            json_mode: true,
+            system_role: true,
+            max_completion_tokens: is_openai,
+        }
+    }
+
+    /// Adjust to a "parameter not supported" 400. Returns false when nothing is left to change.
+    fn relax(&mut self, body: &str) -> bool {
+        let low = body.to_lowercase();
+        if self.temperature && low.contains("temperature") {
+            self.temperature = false;
+            return true;
+        }
+        if !self.max_completion_tokens
+            && low.contains("max_completion_tokens")
+            && low.contains("max_tokens")
+        {
+            self.max_completion_tokens = true;
+            return true;
+        }
+        if self.json_mode
+            && (low.contains("response_format")
+                || low.contains("responseschema")
+                || low.contains("response_schema")
+                || low.contains("response_mime_type")
+                || low.contains("json mode"))
+        {
+            self.json_mode = false;
+            return true;
+        }
+        if self.system_role
+            && (low.contains("developer instruction")
+                || (low.contains("system") && low.contains("not")))
+        {
+            self.system_role = false;
+            return true;
+        }
+        false
+    }
+}
+
+fn chat_body(
+    provider: &AiProvider,
+    model: &str,
+    req: &ChatRequest<'_>,
+    quirks: ChatQuirks,
+) -> Value {
+    let merged_user = if quirks.system_role || req.system.is_empty() {
+        req.user.to_string()
+    } else {
+        format!("{}\n\n{}", req.system, req.user)
+    };
+    let send_system = quirks.system_role && !req.system.is_empty();
+    let wants_json = req.format != ReplyFormat::Text && quirks.json_mode;
+
+    match provider {
+        AiProvider::Gemini => {
+            let mut gen_cfg = json!({ "maxOutputTokens": req.max_tokens });
+            if quirks.temperature {
+                gen_cfg["temperature"] = json!(req.temperature);
+            }
+            if wants_json {
+                gen_cfg["responseMimeType"] = json!("application/json");
+                gen_cfg["responseSchema"] = match req.format {
+                    ReplyFormat::ScannerJson => gemini_single_scanner_schema(),
+                    _ => gemini_response_schema(),
+                };
+            }
+            let mut body = json!({
+                "contents": [{ "role": "user", "parts": [{ "text": merged_user }] }],
+                "generationConfig": gen_cfg,
+            });
+            if send_system {
+                body["system_instruction"] = json!({ "parts": [{ "text": req.system }] });
+            }
+            body
+        }
+        AiProvider::OpenaiCompatible => {
+            let mut messages = Vec::new();
+            if send_system {
+                messages.push(json!({ "role": "system", "content": req.system }));
+            }
+            messages.push(json!({ "role": "user", "content": merged_user }));
+            let mut body = json!({ "model": model, "messages": messages });
+            if quirks.max_completion_tokens {
+                body["max_completion_tokens"] = json!(req.max_tokens);
+            } else if req.format == ReplyFormat::Text && req.max_tokens <= 1024 {
+                // Only cap the tiny connection probe. Servers with small context windows reject
+                // requests whose prompt + max_tokens exceed the window, so real calls use the default.
+                body["max_tokens"] = json!(req.max_tokens);
+            }
+            if quirks.temperature {
+                body["temperature"] = json!(req.temperature);
+            }
+            if wants_json {
+                body["response_format"] = json!({ "type": "json_object" });
+            }
+            body
+        }
+        AiProvider::Anthropic => {
+            let mut body = json!({
+                "model": model,
+                "max_tokens": req.max_tokens,
+                "messages": [{ "role": "user", "content": merged_user }],
+            });
+            if send_system {
+                body["system"] = json!(req.system);
+            }
+            body
+        }
+    }
+}
+
+/// Join every visible text part of a reply. Reasoning models return "thinking" parts before the
+/// answer, so reading only the first part would yield an empty string.
+fn chat_reply_text(provider: &AiProvider, reply: &Value) -> Result<String, ChatError> {
+    fn join_parts(parts: Option<&Value>, keep: impl Fn(&Value) -> bool) -> String {
+        parts
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter(|p| keep(p))
+                    .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                    .collect::<String>()
+            })
+            .unwrap_or_default()
+    }
+
+    let (text, stop) = match provider {
+        AiProvider::Gemini => {
+            let text = join_parts(reply.pointer("/candidates/0/content/parts"), |p| {
+                p.get("thought").and_then(|t| t.as_bool()) != Some(true)
+            });
+            let stop = reply
+                .pointer("/candidates/0/finishReason")
+                .or_else(|| reply.pointer("/promptFeedback/blockReason"));
+            (text, stop)
+        }
+        AiProvider::OpenaiCompatible => {
+            let content = reply.pointer("/choices/0/message/content");
+            let text = match content.and_then(|c| c.as_str()) {
+                Some(s) => s.to_string(),
+                None => join_parts(content, |_| true),
+            };
+            (text, reply.pointer("/choices/0/finish_reason"))
+        }
+        AiProvider::Anthropic => {
+            let text = join_parts(reply.get("content"), |p| {
+                p.get("type").and_then(|t| t.as_str()) == Some("text")
+            });
+            (text, reply.get("stop_reason"))
+        }
+    };
+
+    let stop = stop.and_then(|s| s.as_str()).unwrap_or("").to_string();
+    let stop_low = stop.to_lowercase();
+    if matches!(
+        stop_low.as_str(),
+        "refusal" | "safety" | "content_filter" | "prohibited_content" | "blocklist"
+    ) {
+        return Err(ChatError::BadReply(format!("the model declined to answer ({stop})")));
+    }
+    let text = strip_reasoning_tags(&text).trim().to_string();
+    if text.is_empty() {
+        // Some OpenAI-compatible routers report upstream failures inside an HTTP 200 body.
+        if reply.get("error").is_some_and(|e| !e.is_null()) {
+            return Err(ChatError::BadReply(extract_api_error_message(&reply.to_string())));
+        }
+        return Err(ChatError::BadReply(if stop.is_empty() {
+            "empty response".into()
+        } else {
+            format!("empty response (stopped: {stop})")
+        }));
+    }
+    Ok(text)
+}
+
+/// Remove a leading `<think>…</think>` block that local reasoning models print inline.
+fn strip_reasoning_tags(text: &str) -> &str {
+    let t = text.trim_start();
+    if t.starts_with("<think>") {
+        if let Some(end) = t.find("</think>") {
+            return &t[end + "</think>".len()..];
+        }
+    }
+    text
+}
+
+/// Send one chat request, transparently dropping options the model reports as unsupported.
+async fn send_chat(
+    client: &Client,
+    profile: &AiApiProfile,
+    model: &str,
+    api_version: &str,
+    req: &ChatRequest<'_>,
+) -> Result<String, ChatError> {
+    let base = profile.effective_url();
+    let key = profile.api_key.trim();
+    let mut quirks = ChatQuirks::initial(&profile.provider, &base, model);
+
+    loop {
+        let body = chat_body(&profile.provider, model, req, quirks);
+        let builder = match profile.provider {
+            AiProvider::Gemini => client
+                .post(format!("{base}/{api_version}/models/{model}:generateContent"))
+                .header("x-goog-api-key", key),
+            AiProvider::OpenaiCompatible => {
+                attach_openai_headers(client.post(format!("{base}/chat/completions")), &base, key)
+            }
+            AiProvider::Anthropic => client
+                .post(format!("{base}/messages"))
+                .header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01"),
+        };
+        let resp = builder.json(&body).send().await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if status.is_success() {
+            let reply: Value = serde_json::from_str(&text)
+                .map_err(|_| ChatError::BadReply("the API returned a non-JSON response".into()))?;
+            return chat_reply_text(&profile.provider, &reply);
+        }
+        let code = status.as_u16();
+        if matches!(code, 400 | 422) && quirks.relax(&text) {
+            continue;
+        }
+        return Err(ChatError::Http {
+            code,
+            message: extract_api_error_message(&text),
+        });
+    }
+}
+
+/// Ordered `(model, api_version)` list to try for a profile.
+async fn resolve_candidates(
+    profile: &AiApiProfile,
+    timeout_secs: u64,
+) -> Result<Vec<(String, String)>> {
+    let plain = |models: Vec<String>| models.into_iter().map(|m| (m, String::new())).collect();
+    match profile.provider {
+        AiProvider::Gemini => {
+            let c = AiAnalyst::gemini_candidates(profile);
+            if c.is_empty() {
+                return Err(anyhow!("No free Gemini models are available."));
+            }
+            Ok(c)
+        }
+        AiProvider::OpenaiCompatible => {
+            Ok(plain(resolve_openai_candidates(profile, timeout_secs).await?))
+        }
+        AiProvider::Anthropic => Ok(plain(build_anthropic_candidates(profile)?)),
+    }
+}
+
+/// Live-test an AI API profile with a minimal generation probe.
+/// Respects `profile.free_only` and the auto-fallback chain of every provider.
 pub async fn test_ai_api_profile(profile: &AiApiProfile, timeout_secs: u64) -> AiApiTestResult {
     let started = std::time::Instant::now();
+    let finish = |ok: bool, model: String, message: String| AiApiTestResult {
+        ok,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        model_tested: model,
+        message,
+    };
+    if !profile.has_credentials_or_local() {
+        return finish(false, profile.model.clone(), "API key is empty.".into());
+    }
     let client = match Client::builder()
         .timeout(Duration::from_secs(timeout_secs.clamp(10, 30)))
         .user_agent(concat!("CrackOrTrap/", env!("CARGO_PKG_VERSION")))
         .build()
     {
         Ok(c) => c,
-        Err(e) => {
-            return AiApiTestResult {
-                ok: false,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                model_tested: profile.model.clone(),
-                message: format!("HTTP client error: {e}"),
-            };
-        }
+        Err(e) => return finish(false, profile.model.clone(), format!("HTTP client error: {e}")),
+    };
+    let candidates = match resolve_candidates(profile, timeout_secs).await {
+        Ok(c) => c,
+        Err(e) => return finish(false, profile.model.clone(), format!("{e:#}")),
     };
 
-    let base = profile.effective_url();
-    let api_key = profile.api_key.trim();
+    let req = ChatRequest {
+        system: "",
+        user: "Reply with OK",
+        format: ReplyFormat::Text,
+        // Leaves room for the hidden reasoning tokens of thinking models.
+        max_tokens: 512,
+        temperature: 0.0,
+    };
     let free_tag = if profile.free_only { " [FREE ONLY]" } else { "" };
-
-    match profile.provider {
-        AiProvider::Gemini => {
-            if api_key.is_empty() {
-                return AiApiTestResult {
-                    ok: false,
-                    elapsed_ms: 0,
-                    model_tested: String::new(),
-                    message: "API key is empty.".into(),
+    let preferred = profile.model.trim().to_string();
+    let mut first_err: Option<String> = None;
+    let mut last_model = String::new();
+    let mut last_err = String::new();
+    for (model, ver) in candidates.into_iter().take(5) {
+        last_model = model.clone();
+        match send_chat(&client, profile, &model, &ver, &req).await {
+            Ok(_) => {
+                let mut message = format!("Connected & working ({model}{free_tag})");
+                if let (Some(err), false) = (first_err, preferred.is_empty()) {
+                    message.push_str(&format!(" — fallback, because {err}"));
+                }
+                return finish(true, model, message);
+            }
+            Err(e) => {
+                last_err = format!("{model}: {e}");
+                let fatal = match &e {
+                    ChatError::Http { code, message } => is_account_level_error(*code, message),
+                    ChatError::Unreachable(_) => true,
+                    _ => false,
                 };
-            }
-            let candidates = AiAnalyst::gemini_candidates(profile);
-            if candidates.is_empty() {
-                return AiApiTestResult {
-                    ok: false,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    model_tested: String::new(),
-                    message: "No free Gemini models available.".into(),
-                };
-            }
-            let mut last_err = String::new();
-            let mut last_model = String::new();
-            for (model, ver) in candidates.into_iter().take(4) {
-                last_model = model.clone();
-                let url = format!("{base}/{ver}/models/{model}:generateContent");
-                let body = json!({
-                    "contents": [{ "role": "user", "parts": [{ "text": "Reply with OK" }] }],
-                    "generationConfig": { "temperature": 0.0, "maxOutputTokens": 32 }
-                });
-                match client
-                    .post(&url)
-                    .header("x-goog-api-key", api_key)
-                    .json(&body)
-                    .send()
-                    .await
-                {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        let txt = resp.text().await.unwrap_or_default();
-                        if status.is_success() {
-                            return AiApiTestResult {
-                                ok: true,
-                                elapsed_ms: started.elapsed().as_millis() as u64,
-                                model_tested: model.clone(),
-                                message: format!("Connected & working ({model}{free_tag})"),
-                            };
-                        }
-                        let code = status.as_u16();
-                        let clean = extract_api_error_message(&txt);
-                        last_err = format!("HTTP {code}: {clean}");
-                        if is_account_level_error(code, &clean) {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        last_err = format!("Connection error: {e}");
-                        break;
-                    }
+                first_err.get_or_insert_with(|| last_err.clone());
+                if fatal {
+                    break;
                 }
-            }
-            AiApiTestResult {
-                ok: false,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                model_tested: last_model,
-                message: last_err,
-            }
-        }
-        AiProvider::OpenaiCompatible => {
-            if api_key.is_empty() && !profile.is_local_endpoint() {
-                return AiApiTestResult {
-                    ok: false,
-                    elapsed_ms: 0,
-                    model_tested: profile.model.clone(),
-                    message: "API key is empty (required for non-local endpoints).".into(),
-                };
-            }
-            let candidates = match resolve_openai_candidates(profile, timeout_secs).await {
-                Ok(c) => c,
-                Err(e) => {
-                    return AiApiTestResult {
-                        ok: false,
-                        elapsed_ms: started.elapsed().as_millis() as u64,
-                        model_tested: profile.model.clone(),
-                        message: format!("{e:#}"),
-                    };
-                }
-            };
-            let url = format!("{base}/chat/completions");
-            let mut last_err = String::new();
-            let mut last_model = String::new();
-            for model in candidates.into_iter().take(6) {
-                last_model = model.clone();
-                let body = json!({
-                    "model": model,
-                    "temperature": 0.0,
-                    "max_tokens": 32,
-                    "messages": [{ "role": "user", "content": "Reply with OK" }]
-                });
-                let req = attach_openai_headers(client.post(&url).json(&body), &base, api_key);
-                match req.send().await {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        let txt = resp.text().await.unwrap_or_default();
-                        if status.is_success() {
-                            return AiApiTestResult {
-                                ok: true,
-                                elapsed_ms: started.elapsed().as_millis() as u64,
-                                model_tested: model.clone(),
-                                message: format!("Connected & working ({model}{free_tag})"),
-                            };
-                        }
-                        let code = status.as_u16();
-                        let clean = extract_api_error_message(&txt);
-                        last_err = format!("{model} -> HTTP {code}: {clean}");
-                        if is_account_level_error(code, &clean) {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        last_err = format!("Connection failed: {e}");
-                        break;
-                    }
-                }
-            }
-            AiApiTestResult {
-                ok: false,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                model_tested: last_model,
-                message: last_err,
-            }
-        }
-        AiProvider::Anthropic => {
-            if api_key.is_empty() {
-                return AiApiTestResult {
-                    ok: false,
-                    elapsed_ms: 0,
-                    model_tested: profile.model.clone(),
-                    message: "Anthropic API key is empty.".into(),
-                };
-            }
-            let candidates = match build_anthropic_candidates(profile) {
-                Ok(c) => c,
-                Err(e) => {
-                    return AiApiTestResult {
-                        ok: false,
-                        elapsed_ms: started.elapsed().as_millis() as u64,
-                        model_tested: profile.model.clone(),
-                        message: format!("{e:#}"),
-                    };
-                }
-            };
-            let url = format!("{base}/messages");
-            let mut last_err = String::new();
-            let mut last_model = String::new();
-            for model in candidates.into_iter().take(3) {
-                last_model = model.clone();
-                let body = json!({
-                    "model": model,
-                    "max_tokens": 32,
-                    "temperature": 0.0,
-                    "messages": [{ "role": "user", "content": "Reply with OK" }]
-                });
-                match client
-                    .post(&url)
-                    .header("x-api-key", api_key)
-                    .header("anthropic-version", "2023-06-01")
-                    .json(&body)
-                    .send()
-                    .await
-                {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        let txt = resp.text().await.unwrap_or_default();
-                        if status.is_success() {
-                            return AiApiTestResult {
-                                ok: true,
-                                elapsed_ms: started.elapsed().as_millis() as u64,
-                                model_tested: model.clone(),
-                                message: format!("Connected & working ({model})"),
-                            };
-                        }
-                        let code = status.as_u16();
-                        let clean = extract_api_error_message(&txt);
-                        last_err = format!("HTTP {code}: {clean}");
-                        if is_account_level_error(code, &clean) {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        last_err = format!("Connection failed: {e}");
-                        break;
-                    }
-                }
-            }
-            AiApiTestResult {
-                ok: false,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                model_tested: last_model,
-                message: last_err,
             }
         }
     }
+    finish(false, last_model, last_err)
 }
 
 pub struct AiAnalyst {
     client: Client,
     pub active_provider_label: String,
     pub active_model: String,
-    pub active_api_version: String,
 }
 
 impl AiAnalyst {
     pub fn new(timeout_secs: u64) -> Result<Self> {
         let client = Client::builder()
             .timeout(Duration::from_secs(timeout_secs.max(20)))
+            .connect_timeout(Duration::from_secs(15))
             .user_agent(concat!("CrackOrTrap/", env!("CARGO_PKG_VERSION")))
             .build()
             .context("Failed to initialize AI HTTP client")?;
@@ -2168,8 +2691,160 @@ impl AiAnalyst {
             client,
             active_provider_label: String::new(),
             active_model: String::new(),
-            active_api_version: "v1beta".into(),
         })
+    }
+
+    /// Run a request through every enabled AI API in order, and through every fallback model of
+    /// each API, until one produces a reply that `parse` accepts.
+    async fn run_failover<T>(
+        &mut self,
+        cfg: &AppConfig,
+        req: &ChatRequest<'_>,
+        parse: impl Fn(&str) -> Result<T> + Sync,
+        status_cb: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<(T, String)> {
+        let chain = cfg.ai.active_chain();
+        if chain.is_empty() {
+            return Err(anyhow!(
+                "No AI APIs are enabled. Enable or add at least one AI API in [API & Scanners]."
+            ));
+        }
+
+        let mut profile_errors: Vec<String> = Vec::new();
+        for (idx, profile) in chain.iter().enumerate() {
+            let label = profile.display_label(idx);
+            if !profile.has_credentials_or_local() {
+                profile_errors.push(format!("{label}: API key is empty (skipped)"));
+                continue;
+            }
+            let has_next = idx + 1 < chain.len();
+            match self
+                .run_profile(profile, &label, has_next, req, &parse, status_cb)
+                .await
+            {
+                Ok((value, model)) => {
+                    self.active_provider_label = label;
+                    self.active_model = model.clone();
+                    return Ok((value, model));
+                }
+                Err(e) => {
+                    profile_errors.push(format!("{label}: {e:#}"));
+                    if has_next {
+                        status_cb(&format!(
+                            "{label} hit error/limit — switching to backup API '{}'...",
+                            chain[idx + 1].display_label(idx + 1)
+                        ));
+                    }
+                }
+            }
+        }
+
+        if profile_errors.len() == 1 {
+            return Err(anyhow!("{}", profile_errors[0]));
+        }
+        Err(anyhow!(
+            "All {} configured AI APIs failed:\n  • {}",
+            profile_errors.len(),
+            profile_errors.join("\n  • ")
+        ))
+    }
+
+    async fn run_profile<T>(
+        &self,
+        profile: &AiApiProfile,
+        label: &str,
+        has_next_api: bool,
+        req: &ChatRequest<'_>,
+        parse: &(impl Fn(&str) -> Result<T> + Sync),
+        status_cb: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<(T, String)> {
+        /// A slow endpoint must not burn the full timeout once per fallback model.
+        const MAX_TIMEOUTS: usize = 2;
+        /// Enough for the instructions plus the headline evidence at the start of the telemetry.
+        const MIN_SHORTENED_PROMPT: usize = 9_000;
+
+        let mut candidates = resolve_candidates(profile, 12).await?;
+        busy_models::move_to_back(profile, &mut candidates);
+        let mut errors: Vec<String> = Vec::new();
+        let mut timeouts = 0usize;
+        // Shortened when a model reports that the telemetry does not fit its limits.
+        let mut user = req.user.to_string();
+
+        for (idx, (model, ver)) in candidates.into_iter().enumerate() {
+            // The preferred model gets one retry when there is no backup API to move on to.
+            let max_attempts = if idx == 0 && !has_next_api { 2 } else { 1 };
+            let mut attempt = 1;
+            loop {
+                status_cb(&if attempt == 1 {
+                    format!("Querying {label} ({model})...")
+                } else {
+                    format!("Retrying {label} ({model})...")
+                });
+                let sized_req = ChatRequest { user: &user, ..*req };
+                let outcome = send_chat(&self.client, profile, &model, &ver, &sized_req)
+                    .await
+                    .and_then(|text| {
+                        parse(&text).map_err(|e| ChatError::BadReply(format!("{e:#}")))
+                    });
+                let err = match outcome {
+                    Ok(value) => {
+                        busy_models::clear(profile, &model);
+                        return Ok((value, model));
+                    }
+                    Err(e) => e,
+                };
+                match &err {
+                    ChatError::Http { code, message } => {
+                        // Bad key, billing, or no credits: every model on this key would fail.
+                        if is_account_level_error(*code, message) {
+                            return Err(anyhow!("{err}"));
+                        }
+                        if is_too_large_error(*code, message) && user.len() > MIN_SHORTENED_PROMPT {
+                            user = truncate_utf8(&user, (user.len() / 3).max(MIN_SHORTENED_PROMPT));
+                            status_cb(&format!(
+                                "{label} ({model}) has a smaller limit, sending shortened telemetry..."
+                            ));
+                            continue;
+                        }
+                        let retryable = matches!(
+                            classify_http_error(*code, message),
+                            ApiErrorKind::QuotaOrRateLimit | ApiErrorKind::TransientServer
+                        );
+                        if retryable && attempt < max_attempts {
+                            status_cb(&format!(
+                                "{label} ({model}) returned HTTP {code}, retrying in 2s..."
+                            ));
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            attempt += 1;
+                            continue;
+                        }
+                        if retryable {
+                            busy_models::mark(profile, &model);
+                        }
+                    }
+                    ChatError::Unreachable(_) => return Err(anyhow!("{err}")),
+                    ChatError::Timeout(_) => {
+                        busy_models::mark(profile, &model);
+                        timeouts += 1;
+                        if timeouts >= MAX_TIMEOUTS {
+                            errors.push(format!("{model}: {err}"));
+                            return Err(anyhow!("{}", errors.join(" | ")));
+                        }
+                    }
+                    ChatError::BadReply(_) => {}
+                }
+                errors.push(format!("{model}: {err}"));
+                let reason: String = err.to_string().chars().take(140).collect();
+                status_cb(&format!("{label} ({model}) failed [{reason}], trying next model..."));
+                break;
+            }
+        }
+
+        if errors.len() == 1 {
+            Err(anyhow!("{}", errors[0]))
+        } else {
+            Err(anyhow!("All {} models failed ({})", errors.len(), errors.join(" | ")))
+        }
     }
 
     pub async fn analyze<F>(
@@ -2180,7 +2855,7 @@ impl AiAnalyst {
         mut status_cb: F,
     ) -> Result<(ThreatAnalysisResult, String, Value)>
     where
-        F: FnMut(&str),
+        F: FnMut(&str) + Send,
     {
         let compact = build_compact_telemetry(local, bundle);
         let payload_str = truncate_utf8(&serde_json::to_string(&compact)?, 180_000);
@@ -2209,98 +2884,25 @@ impl AiAnalyst {
              Each scanner's summary must focus STRICTLY on what THAT specific scanner found (2-3 plain-English sentences + 2-3 short `key_findings` bullets, \
              an integer `risk_score` 0-100 reflecting ONLY that scanner's evidence — use 0 if INCONCLUSIVE/not in DB/error, 0-15 CLEAN, 16-39 BENIGN_CRACK_OR_TOOL, 40-69 SUSPICIOUS_CAUTION, 70-100 MALICIOUS_NON_CRACK — \
              and its own `verdict` from CLEAN | BENIGN_CRACK_OR_TOOL | SUSPICIOUS_CAUTION | MALICIOUS_NON_CRACK | INCONCLUSIVE).\n\n\
-             TELEMETRY JSON:\n{}",
+             {}TELEMETRY JSON:\n{}",
             local.file_name,
             bundle.providers_label(),
             expected_scanner_ids.join("\n  - "),
+            verified_signature_facts(&local.authenticode),
             payload_str
         );
 
-        let chain = cfg.ai.active_chain();
-        if chain.is_empty() {
-            return Err(anyhow!(
-                "No AI APIs are enabled. Enable or add at least one AI API in [API & Scanners]."
-            ));
-        }
-
-        let mut profile_errors: Vec<String> = Vec::new();
-        let mut success_result: Option<(ThreatAnalysisResult, String)> = None;
-        let total_profiles = chain.len();
-
-        for (idx, profile) in chain.iter().enumerate() {
-            let label = profile.display_label(idx);
-            let has_next = idx + 1 < total_profiles;
-            if !profile.has_credentials_or_local() {
-                profile_errors.push(format!("{label}: API key is empty (skipped)"));
-                continue;
-            }
-
-            let attempt = match profile.provider {
-                AiProvider::Gemini => {
-                    self.call_gemini_structured_profile(
-                        profile,
-                        &label,
-                        has_next,
-                        &user_prompt,
-                        &mut status_cb,
-                    )
-                    .await
-                }
-                AiProvider::OpenaiCompatible => {
-                    self.call_openai_structured_profile(
-                        profile,
-                        &label,
-                        has_next,
-                        &user_prompt,
-                        &mut status_cb,
-                    )
-                    .await
-                }
-                AiProvider::Anthropic => {
-                    self.call_anthropic_structured_profile(
-                        profile,
-                        &label,
-                        has_next,
-                        &user_prompt,
-                        &mut status_cb,
-                    )
-                    .await
-                }
-            };
-
-            match attempt {
-                Ok((res, model)) => {
-                    self.active_provider_label = label;
-                    self.active_model = model.clone();
-                    success_result = Some((res, model));
-                    break;
-                }
-                Err(e) => {
-                    let msg = format!("{e:#}");
-                    profile_errors.push(format!("{label}: {msg}"));
-                    if has_next {
-                        let next_label = chain[idx + 1].display_label(idx + 1);
-                        status_cb(&format!(
-                            "{label} hit error/limit — switching to backup API '{next_label}'..."
-                        ));
-                    }
-                }
-            }
-        }
-
-        let (mut res, model) = match success_result {
-            Some(pair) => pair,
-            None => {
-                if profile_errors.len() == 1 {
-                    return Err(anyhow!("{}", profile_errors[0]));
-                }
-                return Err(anyhow!(
-                    "All {} configured AI APIs failed:\n  • {}",
-                    profile_errors.len(),
-                    profile_errors.join("\n  • ")
-                ));
-            }
+        let system = system_instruction();
+        let req = ChatRequest {
+            system: &system,
+            user: &user_prompt,
+            format: ReplyFormat::AnalysisJson,
+            max_tokens: 16_000,
+            temperature: 0.0,
         };
+        let (mut res, model) = self
+            .run_failover(cfg, &req, extract_json_object, &mut status_cb)
+            .await?;
 
         for s in &mut res.scanner_summaries {
             if s.model_used.is_none() {
@@ -2318,401 +2920,22 @@ impl AiAnalyst {
             }
         }
         reconcile_analysis_consistency(&mut res);
+        correct_verdict_for_windows_file(&mut res, local);
         Ok((res, model, compact))
     }
 
     fn gemini_candidates(profile: &AiApiProfile) -> Vec<(String, String)> {
-        let mut candidates: Vec<(String, String)> = Vec::new();
-        let mut push_unique = |m: &str, ver: &str, enforce_free: bool| {
-            let clean = m.trim();
-            if clean.is_empty() || is_non_chat_model_id(clean) {
-                return;
-            }
-            if enforce_free && !is_model_allowed_in_free_mode(profile, clean) {
-                return;
-            }
-            if !candidates.iter().any(|(cm, _)| cm.eq_ignore_ascii_case(clean)) {
-                candidates.push((clean.to_string(), ver.to_string()));
-            }
-        };
-
-        let pref = profile.model.trim();
-        if !pref.is_empty() {
-            // v1beta supports system_instruction + responseSchema across Gemini 1.5/2.0/2.5/3.x
-            push_unique(pref, "v1beta", profile.free_only);
-        }
-        let cached = if profile.free_only {
-            &profile.cached_free_models
-        } else if !profile.cached_available_models.is_empty() {
+        let cached = if !profile.free_only && !profile.cached_available_models.is_empty() {
             &profile.cached_available_models
         } else {
             &profile.cached_free_models
         };
-        for m in cached {
-            push_unique(m, "v1beta", profile.free_only);
-        }
-        for &(m, v) in GEMINI_FALLBACK_CHAIN {
-            push_unique(m, v, profile.free_only);
-        }
-        candidates.truncate(8);
-        candidates
-    }
-
-    async fn call_gemini_structured_profile<F>(
-        &mut self,
-        profile: &AiApiProfile,
-        label: &str,
-        has_next_api: bool,
-        user_prompt: &str,
-        status_cb: &mut F,
-    ) -> Result<(ThreatAnalysisResult, String)>
-    where
-        F: FnMut(&str),
-    {
-        let api_key = profile.api_key.trim();
-        if api_key.is_empty() {
-            return Err(anyhow!(
-                "Google Gemini API key is empty. Configure it in [API & Scanners]."
-            ));
-        }
-        let base = profile.effective_url();
-        let candidates = Self::gemini_candidates(profile);
-
-        let mut errors = Vec::new();
-        for (idx, (model, api_ver)) in candidates.into_iter().enumerate() {
-            let max_attempts = if idx == 0 && !has_next_api { 2 } else { 1 };
-            let url = format!("{base}/{api_ver}/models/{model}:generateContent");
-            let body = json!({
-                "system_instruction": { "parts": [{ "text": system_instruction() }] },
-                "contents": [{ "role": "user", "parts": [{ "text": user_prompt }] }],
-                "generationConfig": {
-                    "temperature": 0.0,
-                    "responseMimeType": "application/json",
-                    "responseSchema": gemini_response_schema(),
-                }
-            });
-
-            for attempt in 1..=max_attempts {
-                if attempt == 1 {
-                    status_cb(&format!("Querying {label} ({model})..."));
-                } else {
-                    status_cb(&format!("Retrying {label} / {model} (attempt {attempt}/{max_attempts})..."));
-                }
-                match self
-                    .client
-                    .post(&url)
-                    .header("x-goog-api-key", api_key)
-                    .json(&body)
-                    .send()
-                    .await
-                {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        if status.is_success() {
-                            let j: Value = resp.json().await?;
-                            let text = j
-                                .pointer("/candidates/0/content/parts/0/text")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            match extract_json_object(text) {
-                                Ok(parsed) => {
-                                    self.active_model = model.clone();
-                                    self.active_api_version = api_ver;
-                                    return Ok((parsed, model));
-                                }
-                                Err(e) => {
-                                    errors.push(format!("{model}: {e}"));
-                                    break;
-                                }
-                            }
-                        } else {
-                            let code = status.as_u16();
-                            let txt = resp.text().await.unwrap_or_default();
-                            let clean_msg = extract_api_error_message(&txt);
-
-                            // Project/key/billing/free-tier errors affect EVERY model on this key — abort immediately!
-                            if is_account_level_error(code, &clean_msg) {
-                                return Err(anyhow!("HTTP {code}: {clean_msg}"));
-                            }
-
-                            if (code == 429 || code == 503) && attempt < max_attempts {
-                                let wait_secs = attempt as u64 * 2;
-                                status_cb(&format!(
-                                    "{label} ({model}) returned HTTP {code}, retrying in {wait_secs}s..."
-                                ));
-                                tokio::time::sleep(Duration::from_secs(wait_secs)).await;
-                                continue;
-                            }
-                            errors.push(format!("{model}: HTTP {code} — {clean_msg}"));
-                            status_cb(&format!(
-                                "{label} ({model}) returned HTTP {code}, trying next model..."
-                            ));
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        errors.push(format!("{model}: {e}"));
-                        status_cb(&format!("{label} ({model}) connection error, trying fallback..."));
-                        break;
-                    }
-                }
-            }
-        }
-
-        Err(anyhow!(
-            "All Gemini models failed ({})",
-            errors.join(" | ")
-        ))
-    }
-
-    async fn call_openai_structured_profile<F>(
-        &mut self,
-        profile: &AiApiProfile,
-        label: &str,
-        has_next_api: bool,
-        user_prompt: &str,
-        status_cb: &mut F,
-    ) -> Result<(ThreatAnalysisResult, String)>
-    where
-        F: FnMut(&str),
-    {
-        let base = profile.effective_url();
-        let candidates = resolve_openai_candidates(profile, 12).await?;
-        let url = format!("{base}/chat/completions");
-        let sys_prompt = system_instruction();
-        let mut errors: Vec<String> = Vec::new();
-
-        for (idx, model) in candidates.into_iter().enumerate() {
-            let max_attempts = if idx == 0 && !has_next_api { 2 } else { 1 };
-            let body = json!({
-                "model": model,
-                "temperature": 0.0,
-                "response_format": { "type": "json_object" },
-                "messages": [
-                    { "role": "system", "content": sys_prompt },
-                    { "role": "user", "content": user_prompt }
-                ]
-            });
-
-            for attempt in 1..=max_attempts {
-                if attempt == 1 {
-                    status_cb(&format!("Querying {label} ({model})..."));
-                } else {
-                    status_cb(&format!("Retrying {label} ({model})..."));
-                }
-
-                let req = attach_openai_headers(self.client.post(&url).json(&body), &base, &profile.api_key);
-
-                let resp = match req.send().await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        errors.push(format!("{model}: connection failed ({e})"));
-                        status_cb(&format!("{label} ({model}) connection error, trying fallback..."));
-                        break;
-                    }
-                };
-                let status = resp.status();
-                let text_body = resp.text().await.unwrap_or_default();
-
-                if status.is_success() {
-                    if let Ok(j) = serde_json::from_str::<Value>(&text_body) {
-                        let content = j
-                            .pointer("/choices/0/message/content")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        match extract_json_object(content) {
-                            Ok(parsed) => {
-                                self.active_model = model.clone();
-                                return Ok((parsed, model));
-                            }
-                            Err(e) => {
-                                errors.push(format!("{model}: {e}"));
-                                status_cb(&format!("{label} ({model}) returned malformed JSON, trying fallback model..."));
-                                break;
-                            }
-                        }
-                    } else {
-                        errors.push(format!("{model}: invalid API JSON response"));
-                        break;
-                    }
-                }
-
-                let code = status.as_u16();
-                let clean_msg = extract_api_error_message(&text_body);
-                let low_body = text_body.to_lowercase();
-
-                // Retry without `response_format` and/or `system` role for OpenRouter free Gemma / older local servers
-                if code == 400
-                    && (low_body.contains("response_format")
-                        || low_body.contains("developer instruction")
-                        || (low_body.contains("system") && low_body.contains("not")))
-                {
-                    let combined_messages = if low_body.contains("developer instruction")
-                        || (low_body.contains("system") && low_body.contains("not"))
-                    {
-                        json!([
-                            { "role": "user", "content": format!("{sys_prompt}\n\n{user_prompt}") }
-                        ])
-                    } else {
-                        json!([
-                            { "role": "system", "content": sys_prompt },
-                            { "role": "user", "content": user_prompt }
-                        ])
-                    };
-                    let fallback_body = json!({
-                        "model": model,
-                        "temperature": 0.0,
-                        "messages": combined_messages
-                    });
-                    let r2 = attach_openai_headers(
-                        self.client.post(&url).json(&fallback_body),
-                        &base,
-                        &profile.api_key,
-                    );
-                    if let Ok(resp2) = r2.send().await {
-                        if resp2.status().is_success() {
-                            if let Ok(j2) = resp2.json::<Value>().await {
-                                let content = j2
-                                    .pointer("/choices/0/message/content")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("");
-                                if let Ok(parsed) = extract_json_object(content) {
-                                    self.active_model = model.clone();
-                                    return Ok((parsed, model));
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Account-level errors (401/403, no credits, billing) affect EVERY model on this API — abort immediately!
-                if is_account_level_error(code, &clean_msg) {
-                    return Err(anyhow!("HTTP {code}: {clean_msg}"));
-                }
-
-                let kind = classify_http_error(code, &clean_msg);
-                if matches!(kind, ApiErrorKind::QuotaOrRateLimit | ApiErrorKind::TransientServer)
-                    && attempt < max_attempts
-                {
-                    status_cb(&format!("{label} ({model}) returned HTTP {code}, retrying in 2s..."));
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    continue;
-                }
-
-                errors.push(format!("{model}: HTTP {code} — {clean_msg}"));
-                status_cb(&format!(
-                    "{label} ({model}) returned HTTP {code}, trying next model..."
-                ));
-                break;
-            }
-        }
-
-        if errors.len() == 1 {
-            Err(anyhow!("{}", errors[0]))
-        } else {
-            Err(anyhow!(
-                "All {} fallback models failed ({})",
-                errors.len(),
-                errors.join(" | ")
-            ))
-        }
-    }
-
-    async fn call_anthropic_structured_profile<F>(
-        &mut self,
-        profile: &AiApiProfile,
-        label: &str,
-        has_next_api: bool,
-        user_prompt: &str,
-        status_cb: &mut F,
-    ) -> Result<(ThreatAnalysisResult, String)>
-    where
-        F: FnMut(&str),
-    {
-        let api_key = profile.api_key.trim();
-        if api_key.is_empty() {
-            return Err(anyhow!("Anthropic API key is empty. Configure it in [API & Scanners]."));
-        }
-        let base = profile.effective_url();
-        let candidates = build_anthropic_candidates(profile)?;
-        let url = format!("{base}/messages");
-        let sys_prompt = system_instruction();
-        let mut errors: Vec<String> = Vec::new();
-
-        for (idx, model) in candidates.into_iter().enumerate() {
-            let max_attempts = if idx == 0 && !has_next_api { 2 } else { 1 };
-            let body = json!({
-                "model": model,
-                "max_tokens": 4096,
-                "temperature": 0.0,
-                "system": sys_prompt,
-                "messages": [
-                    { "role": "user", "content": user_prompt }
-                ]
-            });
-
-            for attempt in 1..=max_attempts {
-                status_cb(&format!("Querying {label} ({model})..."));
-                let resp = match self
-                    .client
-                    .post(&url)
-                    .header("x-api-key", api_key)
-                    .header("anthropic-version", "2023-06-01")
-                    .json(&body)
-                    .send()
-                    .await
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        errors.push(format!("{model}: connection failed ({e})"));
-                        break;
-                    }
-                };
-
-                if resp.status().is_success() {
-                    let j: Value = resp.json().await?;
-                    let content = j
-                        .pointer("/content/0/text")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    match extract_json_object(content) {
-                        Ok(parsed) => {
-                            self.active_model = model.clone();
-                            return Ok((parsed, model));
-                        }
-                        Err(e) => {
-                            errors.push(format!("{model}: {e}"));
-                            break;
-                        }
-                    }
-                }
-
-                let code = resp.status().as_u16();
-                let txt = resp.text().await.unwrap_or_default();
-                let clean_msg = extract_api_error_message(&txt);
-                if is_account_level_error(code, &clean_msg) {
-                    return Err(anyhow!("HTTP {code}: {clean_msg}"));
-                }
-                let kind = classify_http_error(code, &clean_msg);
-                if matches!(kind, ApiErrorKind::QuotaOrRateLimit | ApiErrorKind::TransientServer)
-                    && attempt < max_attempts
-                {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    continue;
-                }
-                errors.push(format!("{model}: HTTP {code} — {clean_msg}"));
-                status_cb(&format!(
-                    "{label} ({model}) returned HTTP {code}, trying next Claude model..."
-                ));
-                break;
-            }
-        }
-
-        if errors.len() == 1 {
-            Err(anyhow!("{}", errors[0]))
-        } else {
-            Err(anyhow!("All Claude models failed ({})", errors.join(" | ")))
-        }
+        order_candidates(Some(&profile.model), GEMINI_FALLBACK_CHAIN, cached, |m| {
+            !profile.free_only || is_model_allowed_in_free_mode(profile, m)
+        })
+        .into_iter()
+        .map(|m| (m, "v1beta".to_string()))
+        .collect()
     }
 
     pub async fn ask_followup(
@@ -2722,6 +2945,7 @@ impl AiAnalyst {
         compact_telemetry: &Value,
         initial_analysis: &ThreatAnalysisResult,
         history: &[(String, String)],
+        status_cb: &mut (dyn FnMut(&str) + Send),
     ) -> Result<String> {
         let mut ctx = serde_json::to_string(&json!({
             "initial_verdict": initial_analysis,
@@ -2736,261 +2960,25 @@ impl AiAnalyst {
             hist_str.push_str(&format!("\nUser: {q}\nAnalyst: {a}\n"));
         }
 
+        let facts = verified_signature_facts(&compact_telemetry["local_static_triage"]["authenticode"]);
         let prompt = format!(
             "Answer the user's follow-up question concisely, clearly, and strictly grounded in the scan telemetry below (plain text/markdown, NOT JSON).\n\n\
-             SCAN CONTEXT:\n{ctx}\n{hist_str}\nUSER QUESTION: {question}"
+             USER QUESTION: {question}\n\n{facts}EARLIER CONVERSATION:\n{hist_str}\nSCAN CONTEXT:\n{ctx}"
         );
 
         let followup_system = "You are a concise, technically accurate malware & Windows security analyst answering follow-up questions about a file scan.";
 
-        let chain = cfg.ai.active_chain();
-        if chain.is_empty() {
-            return Err(anyhow!("No AI APIs are enabled. Configure at least one AI API in [API & Scanners]."));
-        }
-
-        let mut profile_errors: Vec<String> = Vec::new();
-        for (idx, profile) in chain.iter().enumerate() {
-            let label = profile.display_label(idx);
-            if !profile.has_credentials_or_local() {
-                profile_errors.push(format!("{label}: API key is empty (skipped)"));
-                continue;
-            }
-
-            let res = match profile.provider {
-                AiProvider::Gemini => {
-                    self.followup_gemini_profile(profile, followup_system, &prompt)
-                        .await
-                }
-                AiProvider::OpenaiCompatible => {
-                    self.followup_openai_profile(profile, followup_system, &prompt)
-                        .await
-                }
-                AiProvider::Anthropic => {
-                    self.followup_anthropic_profile(profile, followup_system, &prompt)
-                        .await
-                }
-            };
-
-            match res {
-                Ok((reply, model)) => {
-                    self.active_provider_label = label;
-                    self.active_model = model;
-                    return Ok(reply);
-                }
-                Err(e) => {
-                    profile_errors.push(format!("{label}: {e:#}"));
-                }
-            }
-        }
-
-        if profile_errors.len() == 1 {
-            Err(anyhow!("{}", profile_errors[0]))
-        } else {
-            Err(anyhow!(
-                "All {} configured AI APIs failed:\n  • {}",
-                profile_errors.len(),
-                profile_errors.join("\n  • ")
-            ))
-        }
-    }
-
-    async fn followup_gemini_profile(
-        &mut self,
-        profile: &AiApiProfile,
-        followup_system: &str,
-        prompt: &str,
-    ) -> Result<(String, String)> {
-        let base = profile.effective_url();
-        let api_key = profile.api_key.trim();
-        let tries = Self::gemini_candidates(profile);
-        let mut last_err = String::new();
-
-        for (model, ver) in tries {
-            let url = format!("{base}/{ver}/models/{model}:generateContent");
-            let body = json!({
-                "system_instruction": { "parts": [{ "text": followup_system }] },
-                "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
-                "generationConfig": { "temperature": 0.2 }
-            });
-            match self
-                .client
-                .post(&url)
-                .header("x-goog-api-key", api_key)
-                .json(&body)
-                .send()
-                .await
-            {
-                Ok(resp) => {
-                    if resp.status().is_success() {
-                        let j: Value = resp.json().await?;
-                        if let Some(t) = j
-                            .pointer("/candidates/0/content/parts/0/text")
-                            .and_then(|v| v.as_str())
-                        {
-                            self.active_api_version = ver;
-                            return Ok((t.trim().to_string(), model));
-                        }
-                        last_err = format!("{model}: empty response");
-                    } else {
-                        let code = resp.status().as_u16();
-                        let txt = resp.text().await.unwrap_or_default();
-                        let clean_msg = extract_api_error_message(&txt);
-                        if is_account_level_error(code, &clean_msg) {
-                            return Err(anyhow!("HTTP {code}: {clean_msg}"));
-                        }
-                        last_err = format!("{model}: HTTP {code} — {clean_msg}");
-                    }
-                }
-                Err(e) => {
-                    last_err = format!("{model}: {e}");
-                }
-            }
-        }
-        Err(anyhow!("Gemini follow-up failed: {last_err}"))
-    }
-
-    async fn followup_openai_profile(
-        &mut self,
-        profile: &AiApiProfile,
-        followup_system: &str,
-        prompt: &str,
-    ) -> Result<(String, String)> {
-        let base = profile.effective_url();
-        let candidates = resolve_openai_candidates(profile, 12).await?;
-        let url = format!("{base}/chat/completions");
-        let mut last_err = String::new();
-
-        for model in candidates {
-            let body = json!({
-                "model": model,
-                "temperature": 0.2,
-                "messages": [
-                    { "role": "system", "content": followup_system },
-                    { "role": "user", "content": prompt }
-                ]
-            });
-            let req = attach_openai_headers(self.client.post(&url).json(&body), &base, &profile.api_key);
-            match req.send().await {
-                Ok(resp) => {
-                    if resp.status().is_success() {
-                        if let Ok(j) = resp.json::<Value>().await {
-                            let text = j
-                                .pointer("/choices/0/message/content")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .trim()
-                                .to_string();
-                            if !text.is_empty() {
-                                return Ok((text, model));
-                            }
-                        }
-                        last_err = format!("{model}: empty response");
-                    } else {
-                        let code = resp.status().as_u16();
-                        let txt = resp.text().await.unwrap_or_default();
-                        let clean_msg = extract_api_error_message(&txt);
-                        let low = txt.to_lowercase();
-                        if code == 400
-                            && (low.contains("developer instruction")
-                                || (low.contains("system") && low.contains("not")))
-                        {
-                            let fb = json!({
-                                "model": model,
-                                "temperature": 0.2,
-                                "messages": [{ "role": "user", "content": format!("{followup_system}\n\n{prompt}") }]
-                            });
-                            let r2 = attach_openai_headers(
-                                self.client.post(&url).json(&fb),
-                                &base,
-                                &profile.api_key,
-                            );
-                            if let Ok(resp2) = r2.send().await {
-                                if resp2.status().is_success() {
-                                    if let Ok(j2) = resp2.json::<Value>().await {
-                                        let text = j2
-                                            .pointer("/choices/0/message/content")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("")
-                                            .trim()
-                                            .to_string();
-                                        if !text.is_empty() {
-                                            return Ok((text, model));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if is_account_level_error(code, &clean_msg) {
-                            return Err(anyhow!("HTTP {code}: {clean_msg}"));
-                        }
-                        last_err = format!("{model}: HTTP {code} — {clean_msg}");
-                    }
-                }
-                Err(e) => {
-                    last_err = format!("{model}: {e}");
-                }
-            }
-        }
-        Err(anyhow!("OpenAI-compatible follow-up failed: {last_err}"))
-    }
-
-    async fn followup_anthropic_profile(
-        &mut self,
-        profile: &AiApiProfile,
-        followup_system: &str,
-        prompt: &str,
-    ) -> Result<(String, String)> {
-        let base = profile.effective_url();
-        let candidates = build_anthropic_candidates(profile)?;
-        let url = format!("{base}/messages");
-        let mut last_err = String::new();
-
-        for model in candidates {
-            let body = json!({
-                "model": model,
-                "max_tokens": 1500,
-                "temperature": 0.2,
-                "system": followup_system,
-                "messages": [{ "role": "user", "content": prompt }]
-            });
-            match self
-                .client
-                .post(&url)
-                .header("x-api-key", profile.api_key.trim())
-                .header("anthropic-version", "2023-06-01")
-                .json(&body)
-                .send()
-                .await
-            {
-                Ok(resp) => {
-                    if resp.status().is_success() {
-                        let j: Value = resp.json().await?;
-                        let text = j
-                            .pointer("/content/0/text")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
-                        if !text.is_empty() {
-                            return Ok((text, model));
-                        }
-                        last_err = format!("{model}: empty response");
-                    } else {
-                        let code = resp.status().as_u16();
-                        let txt = resp.text().await.unwrap_or_default();
-                        let clean_msg = extract_api_error_message(&txt);
-                        if is_account_level_error(code, &clean_msg) {
-                            return Err(anyhow!("HTTP {code}: {clean_msg}"));
-                        }
-                        last_err = format!("{model}: HTTP {code} — {clean_msg}");
-                    }
-                }
-                Err(e) => {
-                    last_err = format!("{model}: {e}");
-                }
-            }
-        }
-        Err(anyhow!("Anthropic follow-up failed: {last_err}"))
+        let req = ChatRequest {
+            system: followup_system,
+            user: &prompt,
+            format: ReplyFormat::Text,
+            max_tokens: 8_000,
+            temperature: 0.2,
+        };
+        let (reply, _) = self
+            .run_failover(cfg, &req, |text| Ok(text.to_string()), status_cb)
+            .await?;
+        Ok(reply)
     }
 
     /// Generate a dedicated, isolated AI summary for a SINGLE completed scanner immediately after it finishes.
@@ -3090,7 +3078,11 @@ impl AiAnalyst {
         local: &LocalStaticReport,
     ) -> Result<ScannerAiSummary> {
         let compact_local = compact_local_static(local);
-        let payload_str = truncate_utf8(&serde_json::to_string(&compact_local)?, 60_000);
+        let payload_str = format!(
+            "{}{}",
+            verified_signature_facts(&local.authenticode),
+            truncate_utf8(&serde_json::to_string(&compact_local)?, 60_000)
+        );
         let mut sum = self
             .call_single_scanner_ai(
                 cfg,
@@ -3124,60 +3116,16 @@ impl AiAnalyst {
              SINGLE-SCANNER TELEMETRY JSON:\n{payload_str}"
         );
 
-        let chain = cfg.ai.active_chain();
-        if chain.is_empty() {
-            return Err(anyhow!("No AI APIs are enabled. Configure at least one AI API in [API & Scanners]."));
-        }
-
-        let mut profile_errors: Vec<String> = Vec::new();
-        let mut parsed_opt: Option<ScannerAiSummary> = None;
-
-        for (idx, profile) in chain.iter().enumerate() {
-            let label = profile.display_label(idx);
-            if !profile.has_credentials_or_local() {
-                profile_errors.push(format!("{label}: API key is empty (skipped)"));
-                continue;
-            }
-            let res = match profile.provider {
-                AiProvider::Gemini => {
-                    self.single_scanner_gemini_profile(profile, sys, &user_prompt)
-                        .await
-                }
-                AiProvider::OpenaiCompatible => {
-                    self.single_scanner_openai_profile(profile, sys, &user_prompt)
-                        .await
-                }
-                AiProvider::Anthropic => {
-                    self.single_scanner_anthropic_profile(profile, sys, &user_prompt)
-                        .await
-                }
-            };
-            match res {
-                Ok((summary, model)) => {
-                    self.active_provider_label = label;
-                    self.active_model = model;
-                    parsed_opt = Some(summary);
-                    break;
-                }
-                Err(e) => {
-                    profile_errors.push(format!("{label}: {e:#}"));
-                }
-            }
-        }
-
-        let mut parsed = match parsed_opt {
-            Some(p) => p,
-            None => {
-                if profile_errors.len() == 1 {
-                    return Err(anyhow!("{}", profile_errors[0]));
-                }
-                return Err(anyhow!(
-                    "All {} AI APIs failed: {}",
-                    profile_errors.len(),
-                    profile_errors.join(" | ")
-                ));
-            }
+        let req = ChatRequest {
+            system: sys,
+            user: &user_prompt,
+            format: ReplyFormat::ScannerJson,
+            max_tokens: 6_000,
+            temperature: 0.0,
         };
+        let (mut parsed, _) = self
+            .run_failover(cfg, &req, extract_scanner_summary_json, &mut |_| {})
+            .await?;
 
         // Ensure canonical scanner_id, scanner_name, and model_used
         parsed.scanner_id = scanner_id.to_string();
@@ -3189,222 +3137,26 @@ impl AiAnalyst {
         }
         Ok(parsed)
     }
-
-    async fn single_scanner_gemini_profile(
-        &mut self,
-        profile: &AiApiProfile,
-        sys: &str,
-        user_prompt: &str,
-    ) -> Result<(ScannerAiSummary, String)> {
-        let api_key = profile.api_key.trim();
-        let base = profile.effective_url();
-        let candidates = Self::gemini_candidates(profile);
-        let mut last_err = String::new();
-
-        for (model, api_ver) in candidates {
-            let url = format!("{base}/{api_ver}/models/{model}:generateContent");
-            let body = json!({
-                "system_instruction": { "parts": [{ "text": sys }] },
-                "contents": [{ "role": "user", "parts": [{ "text": user_prompt }] }],
-                "generationConfig": {
-                    "temperature": 0.0,
-                    "responseMimeType": "application/json",
-                    "responseSchema": gemini_single_scanner_schema(),
-                }
-            });
-            match self
-                .client
-                .post(&url)
-                .header("x-goog-api-key", api_key)
-                .json(&body)
-                .send()
-                .await
-            {
-                Ok(resp) => {
-                    if resp.status().is_success() {
-                        if let Ok(j) = resp.json::<Value>().await {
-                            let txt = j
-                                .pointer("/candidates/0/content/parts/0/text")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            if let Ok(s) = extract_scanner_summary_json(txt) {
-                                self.active_api_version = api_ver;
-                                return Ok((s, model));
-                            }
-                        }
-                        last_err = format!("{model}: invalid JSON");
-                    } else {
-                        let code = resp.status().as_u16();
-                        let txt = resp.text().await.unwrap_or_default();
-                        let clean_msg = extract_api_error_message(&txt);
-                        if is_account_level_error(code, &clean_msg) {
-                            return Err(anyhow!("HTTP {code}: {clean_msg}"));
-                        }
-                        last_err = format!("{model}: HTTP {code} — {clean_msg}");
-                    }
-                }
-                Err(e) => {
-                    last_err = format!("{model}: {e}");
-                }
-            }
-        }
-        Err(anyhow!("Gemini single-scanner failed: {last_err}"))
-    }
-
-    async fn single_scanner_openai_profile(
-        &mut self,
-        profile: &AiApiProfile,
-        sys: &str,
-        user_prompt: &str,
-    ) -> Result<(ScannerAiSummary, String)> {
-        let base = profile.effective_url();
-        let candidates = resolve_openai_candidates(profile, 12).await?;
-        let url = format!("{base}/chat/completions");
-        let mut last_err = String::new();
-
-        for model in candidates {
-            let body = json!({
-                "model": model,
-                "temperature": 0.0,
-                "response_format": { "type": "json_object" },
-                "messages": [
-                    { "role": "system", "content": sys },
-                    { "role": "user", "content": user_prompt }
-                ]
-            });
-            let req = attach_openai_headers(self.client.post(&url).json(&body), &base, &profile.api_key);
-            let resp = match req.send().await {
-                Ok(r) => r,
-                Err(e) => {
-                    last_err = format!("{model}: {e}");
-                    continue;
-                }
-            };
-            let status = resp.status();
-            let text_body = resp.text().await.unwrap_or_default();
-            if status.is_success() {
-                if let Ok(j) = serde_json::from_str::<Value>(&text_body) {
-                    let content = j
-                        .pointer("/choices/0/message/content")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    if let Ok(s) = extract_scanner_summary_json(content) {
-                        return Ok((s, model));
-                    }
-                }
-                last_err = format!("{model}: invalid JSON");
-                continue;
-            }
-
-            let code = status.as_u16();
-            let clean_msg = extract_api_error_message(&text_body);
-            let low = text_body.to_lowercase();
-            if code == 400
-                && (low.contains("response_format")
-                    || low.contains("developer instruction")
-                    || (low.contains("system") && low.contains("not")))
-            {
-                let msgs = if low.contains("developer instruction")
-                    || (low.contains("system") && low.contains("not"))
-                {
-                    json!([{ "role": "user", "content": format!("{sys}\n\n{user_prompt}") }])
-                } else {
-                    json!([
-                        { "role": "system", "content": sys },
-                        { "role": "user", "content": user_prompt }
-                    ])
-                };
-                let fb = json!({ "model": model, "temperature": 0.0, "messages": msgs });
-                let r2 = attach_openai_headers(
-                    self.client.post(&url).json(&fb),
-                    &base,
-                    &profile.api_key,
-                );
-                if let Ok(resp2) = r2.send().await {
-                    if resp2.status().is_success() {
-                        if let Ok(j2) = resp2.json::<Value>().await {
-                            let content = j2
-                                .pointer("/choices/0/message/content")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            if let Ok(s) = extract_scanner_summary_json(content) {
-                                return Ok((s, model));
-                            }
-                        }
-                    }
-                }
-            }
-            if is_account_level_error(code, &clean_msg) {
-                return Err(anyhow!("HTTP {code}: {clean_msg}"));
-            }
-            last_err = format!("{model}: HTTP {code} — {clean_msg}");
-        }
-        Err(anyhow!("OpenAI-compatible single-scanner failed: {last_err}"))
-    }
-
-    async fn single_scanner_anthropic_profile(
-        &mut self,
-        profile: &AiApiProfile,
-        sys: &str,
-        user_prompt: &str,
-    ) -> Result<(ScannerAiSummary, String)> {
-        let api_key = profile.api_key.trim();
-        let base = profile.effective_url();
-        let candidates = build_anthropic_candidates(profile)?;
-        let url = format!("{base}/messages");
-        let mut last_err = String::new();
-
-        for model in candidates {
-            let body = json!({
-                "model": model,
-                "max_tokens": 700,
-                "temperature": 0.0,
-                "system": sys,
-                "messages": [{ "role": "user", "content": user_prompt }]
-            });
-            match self
-                .client
-                .post(&url)
-                .header("x-api-key", api_key)
-                .header("anthropic-version", "2023-06-01")
-                .json(&body)
-                .send()
-                .await
-            {
-                Ok(resp) => {
-                    if resp.status().is_success() {
-                        if let Ok(j) = resp.json::<Value>().await {
-                            let content = j
-                                .pointer("/content/0/text")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            if let Ok(s) = extract_scanner_summary_json(content) {
-                                return Ok((s, model));
-                            }
-                        }
-                        last_err = format!("{model}: invalid JSON");
-                    } else {
-                        let code = resp.status().as_u16();
-                        let txt = resp.text().await.unwrap_or_default();
-                        let clean_msg = extract_api_error_message(&txt);
-                        if is_account_level_error(code, &clean_msg) {
-                            return Err(anyhow!("HTTP {code}: {clean_msg}"));
-                        }
-                        last_err = format!("{model}: HTTP {code} — {clean_msg}");
-                    }
-                }
-                Err(e) => {
-                    last_err = format!("{model}: {e}");
-                }
-            }
-        }
-        Err(anyhow!("Anthropic single-scanner failed: {last_err}"))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overloaded_models_are_tried_last_for_a_while() {
+        let profile = AiApiProfile::new("busy", AiProvider::OpenaiCompatible, "k", "http://busy.test", "");
+        let order = || {
+            let mut c = vec![("a".to_string(), ()), ("b".to_string(), ()), ("c".to_string(), ())];
+            busy_models::move_to_back(&profile, &mut c);
+            c.into_iter().map(|(m, _)| m).collect::<String>()
+        };
+        assert_eq!(order(), "abc");
+        busy_models::mark(&profile, "a");
+        assert_eq!(order(), "bca");
+        busy_models::clear(&profile, "a");
+        assert_eq!(order(), "abc");
+    }
 
     #[test]
     fn per_scanner_summary_lookup_and_backward_compat() {
@@ -3576,6 +3328,53 @@ mod tests {
     }
 
     #[test]
+    fn a_verified_windows_file_is_never_reported_as_a_crack() {
+        let reply = r#"{"verdict":"BENIGN_CRACK_OR_TOOL","risk_score":35,"confidence":"HIGH","has_non_crack_behavior":false,
+            "plain_english_summary":"This is a modified copy without a signature.","executive_summary":"Patched binary."}"#;
+        let metrics = crate::static_types::BasicFileMetrics {
+            file_name: "notepad.exe".into(),
+            abs_path: "C:/Windows/notepad.exe".into(),
+            ext: ".exe".into(),
+            sha256: String::new(),
+            sha1: String::new(),
+            md5: String::new(),
+            total_size: 1,
+            magic_bytes: vec![],
+            magic_hex: String::new(),
+            detected_format: String::new(),
+            overall_entropy: 0.0,
+        };
+        let mut local = crate::static_types::build_hash_only_report(metrics, "Valid", "", None);
+        let analyze = |local: &LocalStaticReport| {
+            let mut res = extract_json_object(reply).unwrap();
+            correct_verdict_for_windows_file(&mut res, local);
+            res
+        };
+
+        // Signed by another vendor: cracks and tools can be signed, so the verdict stays.
+        assert_eq!(analyze(&local).verdict, "BENIGN_CRACK_OR_TOOL");
+
+        local.authenticode["IsOSBinary"] = json!(true);
+        local.authenticode["SignerSubject"] = json!("CN=Microsoft Windows");
+        let res = analyze(&local);
+        assert_eq!(res.verdict, "CLEAN");
+        assert!(res.risk_score <= 10);
+        assert!(!res.plain_english_summary.contains("modified copy"));
+
+        let facts = verified_signature_facts(&local.authenticode);
+        assert!(facts.contains("VALID (signer: CN=Microsoft Windows)"));
+        assert!(verified_signature_facts(&json!({"Status": "HashMismatch"})).contains("CHANGED"));
+        assert_eq!(verified_signature_facts(&json!({"Status": "Skipped by user"})), "");
+        assert_eq!(verified_signature_facts(&Value::Null), "");
+
+        // Real malware evidence is never overruled by the signature.
+        let mut malicious = extract_json_object(reply).unwrap();
+        malicious.verdict = "MALICIOUS_NON_CRACK".into();
+        correct_verdict_for_windows_file(&mut malicious, &local);
+        assert_eq!(malicious.verdict, "MALICIOUS_NON_CRACK");
+    }
+
+    #[test]
     fn reconcile_consistency_prevents_benign_summary_when_multiple_scanners_are_malicious() {
         let mut res = ThreatAnalysisResult {
             verdict: "BENIGN_CRACK_OR_TOOL".into(),
@@ -3674,6 +3473,145 @@ mod tests {
     }
 
     #[test]
+    fn lenient_parser_repairs_common_model_mistakes() {
+        let raw = r#"Sure! Here is the result:
+```json
+{"analysis": {"verdict": "malicious non-crack", "risk_score": "88/100", "confidence": "high",
+ "plain_english_summary": ["Steals cookies.", "Do not run it."],
+ "non_crack_red_flags": [{"title": "Cookie theft", "severity": "critical"}, "Adds a run key"],
+ "recommended_actions": "Delete it",
+ "scanner_summaries": [{"scanner_id": "virustotal", "verdict": "SUSPICIOUS", "risk_score": 54.6, "summary": "4 hits"}, {"scanner_id": "broken"}]}}
+```
+Stay safe {really}!"#;
+        let r = extract_json_object(raw).unwrap();
+        assert_eq!((r.verdict.as_str(), r.risk_score), ("MALICIOUS_NON_CRACK", 88));
+        assert_eq!(r.confidence, "HIGH");
+        assert_eq!(r.plain_english_summary, "Steals cookies. Do not run it.");
+        assert_eq!(r.executive_summary, r.plain_english_summary);
+        assert_eq!(r.non_crack_red_flags.len(), 2);
+        assert_eq!(r.non_crack_red_flags[0].severity, "CRITICAL");
+        assert_eq!(r.recommended_actions, vec!["Delete it"]);
+        assert_eq!(r.scanner_summaries.len(), 1);
+        assert_eq!(r.scanner_summaries[0].risk_score, Some(55));
+        assert_eq!(r.scanner_summaries[0].verdict, "SUSPICIOUS_CAUTION");
+
+        assert!(extract_json_object("I cannot help with that.").is_err());
+        assert!(extract_json_object("{\"verdict\": \"CLEAN\"}").is_err(), "needs a summary");
+        assert_eq!(json_score(Some(&json!(400))), Some(100));
+        assert_eq!(normalize_verdict("Not malicious"), Some("CLEAN"));
+    }
+
+    #[test]
+    fn verdict_and_score_are_kept_consistent() {
+        assert_eq!(align_verdict_and_score("CLEAN", 60), ("SUSPICIOUS_CAUTION".into(), 60));
+        assert_eq!(align_verdict_and_score("MALICIOUS_NON_CRACK", 20), ("MALICIOUS_NON_CRACK".into(), 70));
+        assert_eq!(align_verdict_and_score("INCONCLUSIVE", 0), ("INCONCLUSIVE".into(), 0));
+        assert_eq!(align_verdict_and_score("BENIGN_CRACK_OR_TOOL", 25), ("BENIGN_CRACK_OR_TOOL".into(), 25));
+    }
+
+    #[test]
+    fn requests_only_carry_parameters_the_model_accepts() {
+        let req = ChatRequest { system: "sys", user: "hi", format: ReplyFormat::AnalysisJson, max_tokens: 99, temperature: 0.0 };
+        let build = |p: AiProvider, base: &str, model: &str| {
+            chat_body(&p, model, &req, ChatQuirks::initial(&p, base, model))
+        };
+        let claude = build(AiProvider::Anthropic, "https://api.anthropic.com/v1", "claude-sonnet-5-6");
+        assert!(claude.get("temperature").is_none(), "current Claude models reject temperature");
+        assert_eq!(claude["system"], "sys");
+        let openai = build(AiProvider::OpenaiCompatible, "https://api.openai.com/v1", "gpt-6-luna");
+        assert!(openai.get("temperature").is_none() && openai.get("max_tokens").is_none());
+        assert_eq!(openai["max_completion_tokens"], 99);
+        let groq = build(AiProvider::OpenaiCompatible, "https://api.groq.com/openai/v1", "openai/gpt-oss-120b");
+        assert_eq!(groq["temperature"], 0.0);
+
+        let mut q = ChatQuirks::initial(&AiProvider::OpenaiCompatible, "http://x/v1", "m");
+        assert!(q.relax("Unsupported value: 'temperature' does not support 0"));
+        assert!(q.relax("'response_format' is not supported"));
+        assert!(q.relax("system role is not supported"));
+        assert!(!q.relax("system role is not supported"), "must not loop forever");
+        let merged = chat_body(&AiProvider::OpenaiCompatible, "m", &req, q);
+        assert_eq!(merged["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(merged["messages"][0]["content"], "sys\n\nhi");
+    }
+
+    #[test]
+    fn reply_text_skips_reasoning_and_reports_refusals() {
+        let claude = json!({"stop_reason": "end_turn", "content": [
+            {"type": "thinking", "thinking": "", "signature": "x"},
+            {"type": "text", "text": "Hello "}, {"type": "text", "text": "there"}]});
+        assert_eq!(chat_reply_text(&AiProvider::Anthropic, &claude).unwrap(), "Hello there");
+        let refused = json!({"stop_reason": "refusal", "content": []});
+        assert!(chat_reply_text(&AiProvider::Anthropic, &refused).is_err());
+        let gemini = json!({"candidates": [{"content": {"parts": [
+            {"text": "pondering", "thought": true}, {"text": "Answer"}]}}]});
+        assert_eq!(chat_reply_text(&AiProvider::Gemini, &gemini).unwrap(), "Answer");
+        let local = json!({"choices": [{"message": {"content": "<think>hmm</think>\nDone"}}]});
+        assert_eq!(chat_reply_text(&AiProvider::OpenaiCompatible, &local).unwrap(), "Done");
+        let router_err = json!({"error": {"message": "upstream down", "code": 502}});
+        let e = chat_reply_text(&AiProvider::OpenaiCompatible, &router_err).unwrap_err();
+        assert!(e.to_string().contains("upstream down"));
+    }
+
+    #[test]
+    fn model_level_errors_do_not_abort_the_whole_api() {
+        assert!(!is_account_level_error(429, "You exceeded your current quota, please check your plan and billing details."));
+        assert!(!is_account_level_error(403, "Project does not have access to model gpt-6-luna"));
+        assert!(is_account_level_error(403, "Your API key was reported as leaked"));
+        assert!(is_account_level_error(400, "API key not valid. Please pass a valid API key."));
+        assert!(is_too_large_error(413, "Request too large for model"));
+        assert!(!is_too_large_error(429, "Rate limit reached"));
+    }
+
+    #[test]
+    fn curated_models_beat_alphabetical_model_lists() {
+        let mut p = AiApiProfile::new("OpenAI", AiProvider::OpenaiCompatible, "k", "https://api.openai.com/v1", "");
+        p.cached_available_models = ["ada-old", "chatgpt-old", "gpt-3.5-turbo", "gpt-4", "gpt-6-luna", "gpt-6.1-terra"]
+            .map(String::from)
+            .to_vec();
+        let c = build_openai_candidates_from_lists(&p, &[]).unwrap();
+        assert_eq!(&c[..2], ["gpt-6-luna", "gpt-6.1-terra"]);
+        p.model = "gpt-4".into();
+        assert_eq!(build_openai_candidates_from_lists(&p, &[]).unwrap()[0], "gpt-4");
+    }
+
+    #[test]
+    fn filescan_signature_verdict_alone_is_not_treated_as_malware() {
+        let intel = ScanIntelligence {
+            provider: "FileScan.io".into(),
+            popular_threat_label: Some("CONFIRMED_THREAT".into()),
+            found_in_db: true,
+            ..Default::default()
+        };
+        let mut run = ScannerRunResult {
+            provider: ScannerProvider::Filescan,
+            provider_name: "FileScan.io".into(),
+            short_label: "FileScan.io".into(),
+            elapsed_ms: 1,
+            intel: Some(intel),
+            error: None,
+        };
+        let base = ScannerAiSummary {
+            scanner_id: "filescan".into(),
+            scanner_name: "FileScan.io".into(),
+            verdict: "BENIGN_CRACK_OR_TOOL".into(),
+            risk_score: Some(25),
+            summary: "Patched binary".into(),
+            key_findings: vec![],
+            model_used: None,
+        };
+        let mut only_signature = base.clone();
+        reconcile_scanner_summary(&mut only_signature, &run);
+        assert_eq!(only_signature.verdict, "SUSPICIOUS_CAUTION");
+
+        if let Some(i) = run.intel.as_mut() {
+            i.categorized_detections.counts_by_bucket.insert("high_severity_malware".into(), 1);
+        }
+        let mut backed_up = base;
+        reconcile_scanner_summary(&mut backed_up, &run);
+        assert_eq!(backed_up.verdict, "MALICIOUS_NON_CRACK");
+    }
+
+    #[test]
     fn extract_api_error_message_formats_json_errors_cleanly_without_cutting_mid_json() {
         let gemini_403 = r#"{
   "error": {
@@ -3750,7 +3688,8 @@ mod tests {
             ]
         });
         let a = parse_models_response(&AiProvider::Anthropic, &anthropic_json);
-        assert_eq!(a, vec!["claude-3-5-haiku-latest", "claude-sonnet-4-20250514"]);
+        // Anthropic lists newest models first, so its order is kept.
+        assert_eq!(a, vec!["claude-sonnet-4-20250514", "claude-3-5-haiku-latest"]);
     }
 
     #[tokio::test]
@@ -3864,7 +3803,7 @@ mod tests {
         };
 
         let reply = analyst
-            .ask_followup(&cfg, "Is this safe?", &json!({}), &dummy_analysis, &[])
+            .ask_followup(&cfg, "Is this safe?", &json!({}), &dummy_analysis, &[], &mut |_| {})
             .await
             .expect("failover across 403 -> 429 -> 200 should succeed");
         assert_eq!(reply, "Backup API answered cleanly.");
@@ -4101,7 +4040,7 @@ mod tests {
             scanner_summaries: vec![],
         };
         let reply = analyst
-            .ask_followup(&cfg, "Check fallback", &json!({}), &dummy, &[])
+            .ask_followup(&cfg, "Check fallback", &json!({}), &dummy, &[], &mut |_| {})
             .await
             .expect("should auto-fallback from model-a:free to model-b:free");
         assert_eq!(reply, "Fallback model-b:free succeeded!");

@@ -1,7 +1,7 @@
 use super::styles::{self, StylePalette, UiStyle};
 use super::{
     local_static_tab_color, scan_controls, scanner_ai_tab_color, scanner_tab_badge, styled_tab_btn,
-    ActiveScanners, CompletedScan, CyberScannerApp, ResultTab, NEON_CYAN,
+    ActiveScanners, CompletedScan, CyberScannerApp, HistoryEntry, HistoryKind, ResultTab, tone,
 };
 use crate::config::{AppConfig, ScannerProvider};
 use crate::reporter::ScanRecordStatus;
@@ -150,7 +150,7 @@ fn scan_target_mode_badge(
 
 fn compact_tag_pill(ui: &mut egui::Ui, text: &str, color: Color32, tooltip: &str) {
     let pal = styles::current(ui);
-    let col = styles::adapt_semantic_color(color, pal);
+    let col = color;
     let font = FontId::monospace(9.5);
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, col);
     let pad = Vec2::new(10.0, 3.0);
@@ -237,7 +237,7 @@ impl CyberScannerApp {
                     .strong(),
             );
             ui.label(
-                RichText::new("Drop a file or folder here, or choose one below.")
+                RichText::new("Drop files or a folder here, or choose them below. Files are only read, never run.")
                     .color(pal.muted),
             );
             ui.add_space(4.0);
@@ -250,9 +250,7 @@ impl CyberScannerApp {
                 let file = egui::Button::new(RichText::new(file_lbl).strong().color(pal.accent_ink))
                     .fill(pal.accent);
                 if ui.add(file).clicked() {
-                    if let Some(path) = rfd::FileDialog::new().pick_file() {
-                        self.start_scan(path, false);
-                    }
+                    self.pick_files_to_scan();
                 }
                 let folder_lbl = if pal.style == UiStyle::Terminal {
                     "[ AUDIT FOLDER ]"
@@ -260,9 +258,7 @@ impl CyberScannerApp {
                     "Audit folder"
                 };
                 if ui.button(folder_lbl).clicked() {
-                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                        self.start_folder_scan(folder);
-                    }
+                    self.pick_folder_to_audit();
                 }
                 let cfg_lbl = if pal.style == UiStyle::Terminal {
                     "[ API & SCANNERS ]"
@@ -282,6 +278,92 @@ impl CyberScannerApp {
             ui.label(RichText::new("Enabled scanners").small().color(pal.muted));
             ui.label(RichText::new(self.cfg.enabled_scanner_summary()).color(pal.text));
         });
+        self.ui_recent_scans(ui);
+    }
+
+    /// The latest reports, one click away from the start page.
+    pub(super) fn ui_recent_scans(&mut self, ui: &mut egui::Ui) {
+        const MAX_RECENT: usize = 6;
+        let pal = styles::current(ui);
+        let recent: Vec<HistoryEntry> = self
+            .history_items
+            .iter()
+            .filter(|e| matches!(e.kind, HistoryKind::FileScan { .. }))
+            .take(MAX_RECENT)
+            .cloned()
+            .collect();
+        if recent.is_empty() {
+            return;
+        }
+        let mut open_entry = None;
+        ui.add_space(8.0);
+        card(ui, pal.border, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Recent scans").size(16.0).color(pal.text_strong).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("All history").clicked() {
+                        self.page = super::SidebarPage::History;
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for entry in &recent {
+                let HistoryKind::FileScan { html_path, verdict, risk_score, scan_status, .. } = &entry.kind else {
+                    continue;
+                };
+                let (color, badge, score) = if scan_status.is_complete() {
+                    (
+                        super::verdict_color_title(verdict).0,
+                        super::verdict_badge(verdict),
+                        format!("{risk_score}/100"),
+                    )
+                } else {
+                    let color = if scan_status.is_failed() { pal.danger } else { pal.warn };
+                    (color, scan_status.badge_label(), String::new())
+                };
+                let (rect, row) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 30.0),
+                    egui::Sense::click(),
+                );
+                let row = row
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("Open this report\n{}", entry.scanners_label));
+                if row.hovered() {
+                    ui.painter()
+                        .rect_filled(rect, egui::CornerRadius::same(pal.control_radius), pal.card_alt);
+                }
+                let painter = ui.painter_at(rect);
+                let mono = |size| egui::FontId::monospace(size);
+                let mid = rect.center().y;
+                painter.circle_filled(egui::pos2(rect.min.x + 12.0, mid), 4.0, color);
+                let left = egui::Align2::LEFT_CENTER;
+                painter.text(egui::pos2(rect.min.x + 26.0, mid), left, badge, mono(11.0), color);
+                painter.text(egui::pos2(rect.min.x + 128.0, mid), left, score, mono(11.0), color);
+                let date = painter.text(
+                    egui::pos2(rect.max.x - 10.0, mid),
+                    egui::Align2::RIGHT_CENTER,
+                    &entry.generated_at,
+                    mono(10.5),
+                    pal.muted,
+                );
+                let name_x = rect.min.x + 190.0;
+                let mut name = egui::text::LayoutJob::simple_singleline(
+                    entry.display_name.clone(),
+                    mono(12.5),
+                    pal.text_strong,
+                );
+                name.wrap = egui::text::TextWrapping::truncate_at_width((date.min.x - name_x - 12.0).max(40.0));
+                let name = painter.layout_job(name);
+                painter.galley(egui::pos2(name_x, mid - name.size().y * 0.5), name, pal.text_strong);
+                if row.clicked() {
+                    open_entry = Some((entry.dir.clone(), html_path.clone(), entry.display_name.clone()));
+                }
+            }
+        });
+        if let Some((dir, html, name)) = open_entry {
+            self.load_history_file_into_hud(&dir, &html, &name);
+        }
     }
 
     pub(super) fn ui_signal_scan(&mut self, ui: &mut egui::Ui, active: &ActiveScanners) {
@@ -320,7 +402,7 @@ impl CyberScannerApp {
                     if styled_tab_btn(
                         ui,
                         &format!("◆ LIVE SCAN ({finished}/{total})"),
-                        NEON_CYAN,
+                        tone::info(),
                         self.live_inspect.is_none(),
                         "View live progress, active scanner controls, and real-time scan log.",
                     ) {
@@ -661,9 +743,9 @@ impl CyberScannerApp {
                                             "Skip"
                                         };
                                         if ui
-                                            .small_button(
+                                            .add(styles::small_button(
                                                 RichText::new(skip_txt).small().color(pal.text),
-                                            )
+                                            ))
                                             .on_hover_text(format!(
                                                 "Skip {} for the current file.",
                                                 target.label()
@@ -679,12 +761,12 @@ impl CyberScannerApp {
                                             "View"
                                         };
                                         if ui
-                                            .small_button(
+                                            .add(styles::small_button(
                                                 RichText::new(view_txt)
                                                     .small()
                                                     .color(pal.accent)
                                                     .strong(),
-                                            )
+                                            ))
                                             .on_hover_text(format!(
                                                 "Inspect {} results now while remaining scanners finish.",
                                                 target.label()
@@ -710,7 +792,7 @@ impl CyberScannerApp {
                                                         .color(if is_ai_busy { pal.muted } else { pal.purple })
                                                         .strong(),
                                                 )
-                                                .small(),
+                                                .small().min_size(styles::SMALL_BUTTON),
                                             )
                                             .on_hover_text(format!(
                                                 "Ask AI to summarize ONLY {}'s report on demand.",
@@ -759,7 +841,7 @@ impl CyberScannerApp {
                             "Runs at end (Summary)".to_string()
                         };
                         if ui.available_width() >= 340.0 {
-                            ui.columns(3, |kpi| {
+                            styles::text_columns(ui, 3, |kpi| {
                                 kpi[0].label(RichText::new("Elapsed").small().color(pal.muted));
                                 kpi[0].label(
                                     RichText::new(format!("{:02}:{:02}", elapsed / 60, elapsed % 60))
@@ -843,7 +925,7 @@ impl CyberScannerApp {
                 if avail_w >= 680.0 {
                     let gap = 10.0_f32;
                     let left_w = ((avail_w - gap) * 0.58).floor();
-                    let right_w = (avail_w - gap - left_w).max(240.0);
+                    let right_w = (avail_w - gap - left_w - ui.spacing().item_spacing.x).max(240.0);
                     ui.horizontal_top(|ui| {
                         let left_resp = ui.allocate_ui_with_layout(
                             Vec2::new(left_w, 0.0),
@@ -890,11 +972,14 @@ impl CyberScannerApp {
     /// Persistent Completed Scan Status tab — stays open right beside Summary (ALL) after scanning finishes!
     pub(super) fn ui_completed_scan_status(&mut self, ui: &mut egui::Ui, cur: &CompletedScan) {
         let pal = styles::current(ui);
-        let allow_upload = self.signal_scan.allow_upload;
-        let upload_policy = if self.signal_scan.upload_policy.is_empty() {
-            if self.opt_no_upload { "Hash lookups only" } else { "Allowed by scan settings" }
+        let allow_upload = cur
+            .resume_state
+            .as_ref()
+            .map_or(!self.opt_no_upload, |rs| rs.allow_upload);
+        let upload_policy = if allow_upload {
+            "Allowed by scan settings"
         } else {
-            self.signal_scan.upload_policy
+            "Hash lookups only"
         };
 
         let mut rows: Vec<(ScanTarget, Option<usize>, u64, ScanOutcome)> = Vec::new();
@@ -904,13 +989,15 @@ impl CyberScannerApp {
                 .as_ref()
                 .map(|rs| rs.local_completed)
                 .unwrap_or(true);
-            let outcome = if !local_done && cur.scan_status.can_resume() {
-                ScanOutcome::Cancelled
+            let skipped = cur.local.authenticode["Status"] == "Skipped by user";
+            let outcome = if local_done {
+                ScanOutcome::Complete
+            } else if !cur.local.yarax.errors.is_empty() {
+                ScanOutcome::Failed
+            } else if skipped {
+                ScanOutcome::Skipped
             } else {
-                self.last_scan_outcomes
-                    .get(&ScanTarget::LocalStatic)
-                    .copied()
-                    .unwrap_or(ScanOutcome::Complete)
+                ScanOutcome::Cancelled
             };
             rows.push((ScanTarget::LocalStatic, None, cur.local_elapsed_ms, outcome));
         }
@@ -925,10 +1012,7 @@ impl CyberScannerApp {
             } else if sr.analysis_limit().is_some() {
                 ScanOutcome::Limited
             } else {
-                self.last_scan_outcomes
-                    .get(&target)
-                    .copied()
-                    .unwrap_or(ScanOutcome::Complete)
+                ScanOutcome::Complete
             };
             rows.push((target, Some(idx), sr.elapsed_ms, outcome));
         }
@@ -1141,7 +1225,10 @@ impl CyberScannerApp {
                                 );
                             }
                             status_label(ui, label, color);
-                            if matches!(outcome, ScanOutcome::Failed | ScanOutcome::Cancelled) {
+                            if matches!(
+                                outcome,
+                                ScanOutcome::Failed | ScanOutcome::Cancelled | ScanOutcome::Skipped
+                            ) {
                                 if let (Some(i), ScanTarget::Provider(prov)) = (*idx_opt, *target) {
                                     if ui
                                         .add_enabled(
@@ -1152,7 +1239,7 @@ impl CyberScannerApp {
                                                     .color(pal.warn)
                                                     .strong(),
                                             )
-                                            .small(),
+                                            .small().min_size(styles::SMALL_BUTTON),
                                         )
                                         .on_hover_text(format!("Retry scanning with {} only.", target.label()))
                                         .clicked()
@@ -1163,9 +1250,9 @@ impl CyberScannerApp {
                             }
                             if !matches!(outcome, ScanOutcome::Skipped | ScanOutcome::Cancelled) {
                                 if ui
-                                    .small_button(
+                                    .add(styles::small_button(
                                         RichText::new("View").small().color(pal.accent).strong(),
-                                    )
+                                    ))
                                     .on_hover_text(format!("Open the full {} tab.", target.label()))
                                     .clicked()
                                 {
@@ -1191,7 +1278,7 @@ impl CyberScannerApp {
                                                 .color(if is_ai_busy { pal.muted } else { pal.purple })
                                                 .strong(),
                                         )
-                                        .small(),
+                                        .small().min_size(styles::SMALL_BUTTON),
                                     )
                                     .on_hover_text(format!(
                                         "Generate/refresh an isolated AI summary using ONLY {}'s report.",
@@ -1224,7 +1311,7 @@ impl CyberScannerApp {
             card(ui, pal.purple, |ui| {
                 styled_heading(ui, "Scan details", pal);
                 ui.add_space(4.0);
-                ui.columns(3, |kpi| {
+                styles::text_columns(ui, 3, |kpi| {
                     kpi[0].label(RichText::new("Total time").small().color(pal.muted));
                     kpi[0].label(
                         RichText::new(format!("{:02}:{:02}", elapsed / 60, elapsed % 60))
@@ -1277,7 +1364,7 @@ impl CyberScannerApp {
         if avail_w >= 680.0 {
             let gap = 10.0_f32;
             let left_w = ((avail_w - gap) * 0.58).floor();
-            let right_w = (avail_w - gap - left_w).max(240.0);
+            let right_w = (avail_w - gap - left_w - ui.spacing().item_spacing.x).max(240.0);
             ui.horizontal_top(|ui| {
                 let left_resp = ui.allocate_ui_with_layout(
                     Vec2::new(left_w, 0.0),
@@ -1325,7 +1412,7 @@ impl CyberScannerApp {
             self.export_all_reports_for_ai(&cur.local, &cur.bundle);
         }
         if clicked_resume {
-            self.resume_scan(cur.clone());
+            self.resume_scan(cur);
         } else if clicked_retry_ai {
             self.retry_ai_analysis();
         } else if clicked_retry_full {
@@ -1362,8 +1449,10 @@ mod tests {
         let mut light_count = 0;
         let mut dark_count = 0;
         for style in UiStyle::ALL {
-            let mut s = UiSettings::default();
-            s.accent_theme = style.id().into();
+            let s = UiSettings {
+                accent_theme: style.id().into(),
+                ..Default::default()
+            };
             apply_cyber_theme(&context, &s);
             backgrounds.insert(context.style().visuals.panel_fill);
             if context.style().visuals.dark_mode {
@@ -1533,7 +1622,7 @@ mod tests {
     #[test]
     fn tab_colors_reflect_ai_risk_and_verdict() {
         use crate::ai_analyst::{ScannerAiSummary, ThreatAnalysisResult};
-        use crate::gui::{scanner_tab_badge, summary_tab_color, NEON_AMBER, NEON_CYAN, NEON_GREEN, NEON_RED};
+        use crate::gui::{scanner_tab_badge, summary_tab_color, tone};
         use crate::scanner::{ScanIntelligence, ScanStats};
 
         let mut analysis = ThreatAnalysisResult {
@@ -1555,16 +1644,16 @@ mod tests {
             recommended_actions: vec![],
             scanner_summaries: vec![],
         };
-        assert_eq!(summary_tab_color(&analysis), NEON_RED);
+        assert_eq!(summary_tab_color(&analysis), tone::danger());
         analysis.verdict = "SUSPICIOUS_CAUTION".into();
         analysis.risk_score = 55;
-        assert_eq!(summary_tab_color(&analysis), NEON_AMBER);
+        assert_eq!(summary_tab_color(&analysis), tone::warn());
         analysis.verdict = "BENIGN_CRACK_OR_TOOL".into();
         analysis.risk_score = 25;
-        assert_eq!(summary_tab_color(&analysis), NEON_CYAN);
+        assert_eq!(summary_tab_color(&analysis), tone::info());
         analysis.verdict = "CLEAN".into();
         analysis.risk_score = 5;
-        assert_eq!(summary_tab_color(&analysis), NEON_GREEN);
+        assert_eq!(summary_tab_color(&analysis), tone::good());
 
         let vt_run = ScannerRunResult {
             provider: ScannerProvider::Virustotal,
@@ -1613,7 +1702,7 @@ mod tests {
         };
         let (lbl, col) = scanner_tab_badge(&vt_run, Some(&vt_ai_mal));
         assert_eq!(lbl, "VIRUSTOTAL · 4/67");
-        assert_eq!(col, NEON_RED);
+        assert_eq!(col, tone::danger());
     }
 
     #[test]
@@ -1728,7 +1817,8 @@ mod tests {
         };
         save_batch_audit(&batch_dir, &audit).unwrap();
 
-        let loaded = load_scan_history(&reports_dir);
+        let loaded = load_scan_history(&reports_dir, &[]);
+        assert_eq!(load_scan_history(&reports_dir, &loaded).len(), loaded.len());
         assert_eq!(loaded.len(), 3, "History must include folder audit + cancelled + AI-failed scans");
         assert!(loaded.iter().any(|e| matches!(e.kind, HistoryKind::FolderAudit { .. })));
         assert!(loaded.iter().any(|e| matches!(
@@ -1760,6 +1850,7 @@ mod tests {
         };
         let mut app = CyberScannerApp::new(cfg, paths, false, false, false);
         app.ai_model_states[0].models = vec!["gemini-2.5-flash".into(), "gemini-2.5-pro".into()];
+        app.history_items = loaded; // the app loads this in the background
 
         fn collect_text(shape: &egui::Shape, texts: &mut Vec<String>) {
             match shape {

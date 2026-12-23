@@ -33,7 +33,7 @@ $Shortcut = $WshShell.CreateShortcut($ShortcutPath)
 $Shortcut.TargetPath = $BinaryExe
 $Shortcut.WorkingDirectory = $ProjectDir
 $Shortcut.Description = "CrackOrTrap - Malware vs. Crack Analyzer"
-$Shortcut.IconLocation = "$env:SystemRoot\System32\imageres.dll,102"
+$Shortcut.IconLocation = "$BinaryExe,0"
 $Shortcut.Save()
 
 Write-Host "[+] Installed SendTo shortcut (direct GUI launch, zero console flash):" -ForegroundColor Green

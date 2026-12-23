@@ -1,6 +1,6 @@
 # Third-Party Licenses & Attributions
 
-**VT // Cyber Sentinel** integrates with and/or downloads the following open-source security projects. These tools are **not** bundled in the Git repository; users can fetch them locally via `scripts/download_tools.ps1`.
+**CrackOrTrap** integrates with and/or downloads the following open-source security projects. These tools are **not** part of the Git repository; fetch them with `scripts/download_tools.ps1`. Release ZIPs include them, with the full license texts in `licenses/` (source: `packaging/licenses/`).
 
 | Project | Author / Maintainer | License | Repository |
 | :--- | :--- | :--- | :--- |

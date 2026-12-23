@@ -91,11 +91,6 @@ fn run_static_worker(
     Ok(Some(report))
 }
 
-pub fn run_local_static_analysis(filepath: &Path, rules_dir: &Path) -> Result<LocalStaticReport> {
-    run_local_static_analysis_controlled(filepath, rules_dir, true, || Ok(true))
-        .map(|(report, _)| report)
-}
-
 pub fn run_local_static_analysis_controlled(
     filepath: &Path,
     rules_dir: &Path,
@@ -104,9 +99,24 @@ pub fn run_local_static_analysis_controlled(
 ) -> Result<(LocalStaticReport, bool)> {
     if deep_pe_yarax && checkpoint()? {
         if let Some(worker_exe) = find_bundled_tool("crackortrap-static.exe") {
-            match run_static_worker(&worker_exe, filepath, rules_dir, &checkpoint)? {
-                Some(report) => return Ok((report, true)),
-                None => {
+            match run_static_worker(&worker_exe, filepath, rules_dir, &checkpoint) {
+                Ok(Some(report)) => return Ok((report, true)),
+                Err(err) => {
+                    // Propagate cancellation, but never let a crashed worker sink the whole scan:
+                    // the cloud scanners only need the hashes.
+                    checkpoint()?;
+                    let metrics = compute_basic_metrics(filepath, &checkpoint)?;
+                    return Ok((
+                        build_hash_only_report(
+                            metrics,
+                            "Unavailable (local analysis failed)",
+                            "yara-x (failed)",
+                            Some(format!("Local PE & YARA-X analysis failed: {err:#}")),
+                        ),
+                        false,
+                    ));
+                }
+                Ok(None) => {
                     // User skipped deep local analysis — still compute hashes for cloud scanners.
                     let metrics = compute_basic_metrics(filepath, &checkpoint)?;
                     return Ok((

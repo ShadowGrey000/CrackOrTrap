@@ -74,7 +74,7 @@ impl UiStyle {
     ];
 
     pub fn from_id(id: &str) -> Self {
-        match id {
+        match split_theme_id(id).0 {
             "signal" => Self::Signal,
             "terminal" | "matrix_green" | "matrix" | "amber_terminal" | "amber" => Self::Terminal,
             "obsidian" | "synthwave_purple" | "purple" => Self::Obsidian,
@@ -121,7 +121,7 @@ impl UiStyle {
         }
     }
 
-    pub fn palette(self, raw_id: &str) -> StylePalette {
+    pub fn palette(self) -> StylePalette {
         match self {
             Self::Signal => StylePalette {
                 style: self,
@@ -149,10 +149,7 @@ impl UiStyle {
                 mono_ui: false,
             },
             Self::CyberHud => {
-                let accent = match raw_id {
-                    "crimson_redline" | "crimson" => Color32::from_rgb(255, 42, 109),
-                    _ => Color32::from_rgb(0, 240, 255),
-                };
+                let accent = Color32::from_rgb(0, 240, 255);
                 StylePalette {
                     style: self,
                     is_light: false,
@@ -180,12 +177,7 @@ impl UiStyle {
                 }
             }
             Self::Terminal => {
-                let amber = matches!(raw_id, "amber_terminal" | "amber");
-                let accent = if amber {
-                    Color32::from_rgb(255, 186, 66)
-                } else {
-                    Color32::from_rgb(57, 255, 136)
-                };
+                let accent = Color32::from_rgb(57, 255, 136);
                 StylePalette {
                     style: self,
                     is_light: false,
@@ -194,7 +186,7 @@ impl UiStyle {
                     card: Color32::from_rgb(11, 16, 12),
                     card_alt: Color32::from_rgb(16, 24, 18),
                     border: Color32::from_rgb(38, 72, 48),
-                    grid: Color32::from_rgba_unmultiplied(57, 255, 136, 14),
+                    grid: Color32::from_rgb(11, 21, 15),
                     text: Color32::from_rgb(212, 245, 220),
                     text_strong: Color32::from_rgb(236, 255, 240),
                     muted: Color32::from_rgb(114, 156, 124),
@@ -245,7 +237,7 @@ impl UiStyle {
                 card: Color32::from_rgb(255, 255, 255),
                 card_alt: Color32::from_rgb(239, 243, 249),
                 border: Color32::from_rgb(206, 215, 229),
-                grid: Color32::from_rgba_unmultiplied(92, 114, 148, 34),
+                grid: Color32::from_rgb(212, 220, 233),
                 text: Color32::from_rgb(26, 35, 50),
                 text_strong: Color32::from_rgb(13, 20, 32),
                 muted: Color32::from_rgb(90, 105, 128),
@@ -266,22 +258,198 @@ impl UiStyle {
     }
 }
 
+/// An accent color that can be combined with any style, stored as `style+accent` in the settings.
+pub struct Accent {
+    pub id: &'static str,
+    pub name: &'static str,
+    dark: Color32,
+    light: Color32,
+}
+
+impl Accent {
+    pub const ALL: [Self; 8] = [
+        Self::new("cyan", "Cyan", (56, 214, 240), (0, 118, 148)),
+        Self::new("blue", "Blue", (102, 163, 255), (29, 99, 237)),
+        Self::new("violet", "Violet", (178, 140, 255), (109, 60, 214)),
+        Self::new("pink", "Pink", (255, 128, 192), (196, 32, 122)),
+        Self::new("crimson", "Crimson", (255, 92, 122), (196, 30, 58)),
+        Self::new("orange", "Orange", (255, 156, 92), (190, 82, 12)),
+        Self::new("amber", "Amber", (255, 190, 76), (156, 98, 0)),
+        Self::new("green", "Green", (98, 222, 146), (16, 130, 74)),
+    ];
+
+    const fn new(
+        id: &'static str,
+        name: &'static str,
+        dark: (u8, u8, u8),
+        light: (u8, u8, u8),
+    ) -> Self {
+        Self {
+            id,
+            name,
+            dark: Color32::from_rgb(dark.0, dark.1, dark.2),
+            light: Color32::from_rgb(light.0, light.1, light.2),
+        }
+    }
+
+    pub fn color(&self, is_light: bool) -> Color32 {
+        if is_light {
+            self.light
+        } else {
+            self.dark
+        }
+    }
+}
+
+/// Split a stored theme id into style and optional accent, including ids saved by older versions.
+pub fn split_theme_id(id: &str) -> (&str, Option<&str>) {
+    match id {
+        "crimson_redline" | "crimson" => ("cyber_cyan", Some("crimson")),
+        "amber_terminal" | "amber" => ("terminal", Some("amber")),
+        _ => match id.split_once('+') {
+            Some((style, accent)) => (style, Some(accent)),
+            None => (id, None),
+        },
+    }
+}
+
+fn mix(a: Color32, b: Color32, amount: f32) -> Color32 {
+    let blend = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * amount).round() as u8;
+    Color32::from_rgb(blend(a.r(), b.r()), blend(a.g(), b.g()), blend(a.b(), b.b()))
+}
+
+thread_local! {
+    static ACTIVE: std::cell::Cell<StylePalette> = std::cell::Cell::new(UiStyle::CyberHud.palette());
+}
+
+/// Semantic colors of the active style, for code that has no `Ui` at hand.
+pub mod tone {
+    use super::{Color32, StylePalette, ACTIVE};
+
+    fn active() -> StylePalette {
+        ACTIVE.with(|p| p.get())
+    }
+    pub fn info() -> Color32 {
+        active().info
+    }
+    pub fn good() -> Color32 {
+        active().good
+    }
+    pub fn danger() -> Color32 {
+        active().danger
+    }
+    pub fn warn() -> Color32 {
+        active().warn
+    }
+    pub fn purple() -> Color32 {
+        active().purple
+    }
+    pub fn text() -> Color32 {
+        active().text
+    }
+    pub fn muted() -> Color32 {
+        active().muted
+    }
+    pub fn border() -> Color32 {
+        active().border
+    }
+    pub fn card_alt() -> Color32 {
+        active().card_alt
+    }
+    pub fn canvas() -> Color32 {
+        active().canvas
+    }
+    /// Text on top of a filled good/info/warn/danger/purple button.
+    pub fn ink() -> Color32 {
+        if active().is_light {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(5, 8, 15)
+        }
+    }
+    pub fn tint(color: Color32, alpha: u8) -> Color32 {
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+    }
+}
+
+/// `Button::small` drops the vertical padding, which flattens framed buttons. This keeps them usable.
+pub const SMALL_BUTTON: Vec2 = Vec2::new(0.0, 21.0);
+pub const INPUT_MARGIN: egui::Margin = egui::Margin::symmetric(8, 5);
+
+/// Placeholder text. The style's text color override would make it look like real input.
+pub fn hint(text: impl Into<String>) -> RichText {
+    RichText::new(text).color(tone::muted())
+}
+
+/// A wrapping row of plain text, without the extra height that rows with buttons need.
+pub fn text_row<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = 14.0;
+        ui.horizontal_wrapped(add).inner
+    })
+    .inner
+}
+
+/// Like `Ui::columns`, but with left-aligned instead of stretched (justified) text.
+pub fn text_columns<R>(ui: &mut egui::Ui, count: usize, add: impl FnOnce(&mut [egui::Ui]) -> R) -> R {
+    ui.columns(count, |cols| {
+        let layout = egui::Layout::top_down(egui::Align::Min);
+        let mut inner: Vec<egui::Ui> = cols
+            .iter_mut()
+            .map(|col| col.new_child(egui::UiBuilder::new().layout(layout)))
+            .collect();
+        let result = add(&mut inner);
+        for (col, ui) in cols.iter_mut().zip(&inner) {
+            col.allocate_rect(ui.min_rect(), egui::Sense::hover());
+        }
+        result
+    })
+}
+
+pub fn small_button(text: impl Into<egui::WidgetText>) -> egui::Button<'static> {
+    egui::Button::new(text).small().min_size(SMALL_BUTTON)
+}
+
 fn palette_data_id() -> egui::Id {
     egui::Id::new("crackortrap_active_palette")
 }
 
 pub fn store_palette(ctx: &egui::Context, pal: StylePalette) {
+    ACTIVE.with(|p| p.set(pal));
     ctx.data_mut(|d| d.insert_temp(palette_data_id(), pal));
 }
 
 pub fn current(ui: &egui::Ui) -> StylePalette {
     ui.ctx()
         .data(|d| d.get_temp::<StylePalette>(palette_data_id()))
-        .unwrap_or_else(|| UiStyle::CyberHud.palette("cyber_cyan"))
+        .unwrap_or_else(|| UiStyle::CyberHud.palette())
 }
 
 pub fn palette_for(raw_id: &str) -> StylePalette {
-    UiStyle::from_id(raw_id).palette(raw_id)
+    let mut pal = UiStyle::from_id(raw_id).palette();
+    let accent = split_theme_id(raw_id)
+        .1
+        .and_then(|id| Accent::ALL.iter().find(|a| a.id == id));
+    if let Some(accent) = accent {
+        pal.accent = accent.color(pal.is_light);
+        pal.accent_ink = if pal.is_light {
+            Color32::WHITE
+        } else {
+            mix(Color32::BLACK, pal.accent, 0.10)
+        };
+        match pal.style {
+            // A phosphor screen has one color, so the whole console follows the accent.
+            UiStyle::Terminal => {
+                pal.border = mix(pal.canvas, pal.accent, 0.28);
+                pal.muted = mix(mix(pal.canvas, pal.accent, 0.62), Color32::WHITE, 0.24);
+                pal.text = mix(Color32::WHITE, pal.accent, 0.18);
+                pal.grid = mix(pal.canvas, pal.accent, 0.045);
+            }
+            UiStyle::Obsidian => pal.grid = tone::tint(pal.accent, 26),
+            _ => {}
+        }
+    }
+    pal
 }
 
 pub fn apply_style_visuals(ctx: &egui::Context, pal: StylePalette, ui_cfg: &crate::config::UiSettings) {
@@ -405,6 +573,8 @@ pub fn apply_style_visuals(ctx: &egui::Context, pal: StylePalette, ui_cfg: &crat
         (_, UiStyle::Obsidian) => Vec2::new(13.0, 7.0),
         _ => Vec2::new(11.0, 6.0),
     };
+    // Rows start at this height, so labels line up with the buttons next to them.
+    style.spacing.interact_size.y = if ui_cfg.compact_mode { 20.0 } else { 24.0 };
     ctx.set_style(style);
 }
 
@@ -566,7 +736,7 @@ pub fn render_card_sized(
 ) -> f32 {
     let pal = current(ui);
     let target_w = (ui.available_width() - 32.0).max(120.0);
-    let eff_accent = adapt_semantic_color(accent, pal);
+    let eff_accent = accent;
 
     let (stroke, shadow, margin) = match pal.card_chrome {
         CardChrome::FlatSoft => (
@@ -622,7 +792,8 @@ pub fn render_card_sized(
             if let Some(h) = min_height {
                 ui.set_min_height(h);
             }
-            let scoped = ui.scope(|ui| {
+            // Cards inside `ui.columns` would inherit its justified layout, which stretches text.
+            let scoped = ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.set_width(target_w);
                 ui.set_max_width(target_w);
                 add_contents(ui);
@@ -664,31 +835,13 @@ pub fn render_card_sized(
     natural_h
 }
 
-/// Maps dark-mode neon accent colors to light-mode high-contrast equivalents when `Daylight` is active.
-pub fn adapt_semantic_color(color: Color32, pal: StylePalette) -> Color32 {
-    if !pal.is_light {
-        return color;
-    }
-    // Map legacy neon constants into crisp Daylight equivalents
-    match (color.r(), color.g(), color.b()) {
-        (0, 240, 255) | (108, 228, 209) => pal.info,
-        (5, 255, 161) | (109, 224, 173) => pal.good,
-        (252, 211, 45) | (248, 200, 125) => pal.warn,
-        (255, 42, 109) | (255, 165, 170) => pal.danger,
-        (184, 77, 255) => pal.purple,
-        (255, 255, 255) | (232, 244, 255) => pal.text_strong,
-        (124, 150, 184) => pal.muted,
-        _ => color,
-    }
-}
-
 /// Renders a visual miniature preview card for each of the 5 UI styles inside UI & Settings.
 pub fn style_picker_card(
     ui: &mut egui::Ui,
     style: UiStyle,
     selected: bool,
 ) -> egui::Response {
-    let preview = style.palette(style.id());
+    let preview = style.palette();
     let active_pal = current(ui);
     let card_w = 210.0_f32;
     let card_h = 104.0_f32;
@@ -811,4 +964,74 @@ pub fn style_picker_card(
     p.galley(Pos2::new(rect.min.x + 10.0, title_y + 18.0), desc_galley, preview.muted);
 
     resp
+}
+
+/// Round color swatch used by the accent picker.
+pub fn accent_swatch(ui: &mut egui::Ui, color: Color32, selected: bool) -> egui::Response {
+    let pal = current(ui);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::click());
+    let painter = ui.painter();
+    painter.circle_filled(rect.center(), 9.0, color);
+    if selected {
+        painter.circle_stroke(rect.center(), 12.0, Stroke::new(2.0_f32, pal.text_strong));
+    } else if resp.hovered() {
+        painter.circle_stroke(rect.center(), 12.0, Stroke::new(1.0_f32, pal.muted));
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luminance(c: Color32) -> f32 {
+        let channel = |v: u8| {
+            let v = v as f32 / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+    }
+
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn every_style_and_accent_stays_readable() {
+        for style in UiStyle::ALL {
+            let mut ids = vec![style.id().to_string()];
+            ids.extend(Accent::ALL.iter().map(|a| format!("{}+{}", style.id(), a.id)));
+            for id in ids {
+                let pal = palette_for(&id);
+                assert_eq!(pal.style, style, "{id}");
+                for (name, color, minimum) in [
+                    ("text", pal.text, 7.0),
+                    ("muted", pal.muted, 4.5),
+                    ("accent", pal.accent, 4.0),
+                    ("good", pal.good, 4.0),
+                    ("info", pal.info, 4.0),
+                    ("warn", pal.warn, 4.0),
+                    ("danger", pal.danger, 4.0),
+                    ("purple", pal.purple, 4.0),
+                ] {
+                    let ratio = contrast(color, pal.card);
+                    assert!(ratio >= minimum, "{id}: {name} contrast {ratio:.2}");
+                }
+                assert!(contrast(pal.accent, pal.accent_ink) >= 4.5, "{id}: accent ink");
+            }
+        }
+    }
+
+    #[test]
+    fn theme_ids_from_older_versions_still_work() {
+        assert_eq!(palette_for("crimson_redline").style, UiStyle::CyberHud);
+        assert_eq!(palette_for("amber_terminal").style, UiStyle::Terminal);
+        assert_ne!(palette_for("amber_terminal").accent, palette_for("terminal").accent);
+        assert_eq!(palette_for("daylight+unknown").accent, palette_for("daylight").accent);
+    }
 }

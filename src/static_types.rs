@@ -76,7 +76,7 @@ pub struct StringRedFlag {
     pub evidence: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IocStrings {
     pub scanned_partially: bool,
     pub external_urls: Vec<String>,
@@ -93,7 +93,7 @@ pub struct YaraMatch {
     pub matched_patterns: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct YaraScanReport {
     pub engine: String,
     pub available: bool,
@@ -169,6 +169,9 @@ pub fn detect_format(magic: &[u8], ext: &str) -> String {
     if magic.starts_with(b"MZ") {
         return "Windows PE Executable / DLL (MZ)".into();
     }
+    if magic.starts_with(b"PK\x05\x06") {
+        return format!("Empty ZIP Archive ({ext})");
+    }
     if magic.starts_with(b"PK\x03\x04") {
         let e = if ext.is_empty() { ".zip" } else { ext };
         return format!("ZIP / Office / JAR Archive ({e})");
@@ -191,15 +194,36 @@ pub fn detect_format(magic: &[u8], ext: &str) -> String {
     if magic.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return "JPEG Image".into();
     }
+    if magic.starts_with(b"MSCF") {
+        return "Microsoft Cabinet Archive (.cab)".into();
+    }
+    if magic.starts_with(&[0x1F, 0x8B]) {
+        return "GZIP Archive".into();
+    }
+    if magic.starts_with(b"BZh") {
+        return "BZIP2 Archive".into();
+    }
+    if magic.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0x00]) {
+        return "XZ Archive".into();
+    }
+    if magic.starts_with(b"GIF8") {
+        return "GIF Image".into();
+    }
     if magic.starts_with(b"\x7fELF") {
         return "Linux ELF Binary".into();
     }
     if magic.starts_with(&[0x4C, 0x00, 0x00, 0x00, 0x01, 0x14, 0x02, 0x00]) {
         return "Windows Shortcut (.lnk)".into();
     }
+    if matches!(ext, ".iso" | ".img" | ".vhd" | ".vhdx") {
+        return format!("Disk Image ({ext})");
+    }
+    if magic.is_empty() {
+        return "Empty file (0 bytes)".into();
+    }
     if matches!(
         ext,
-        ".ps1" | ".bat" | ".cmd" | ".vbs" | ".js" | ".py" | ".hta" | ".reg"
+        ".vbe" | ".jse" | ".wsf" | ".wsh" | ".psm1" | ".sh" | ".ps1" | ".bat" | ".cmd" | ".vbs" | ".js" | ".py" | ".hta" | ".reg"
     ) {
         return format!("Script / Text File ({ext})");
     }

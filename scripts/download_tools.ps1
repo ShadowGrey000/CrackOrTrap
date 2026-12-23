@@ -9,6 +9,8 @@
 #>
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue" # the progress bar makes Windows PowerShell downloads very slow
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ProjectDir = Split-Path -Parent $ScriptDir
@@ -46,7 +48,8 @@ Invoke-WebRequest -Uri $capaAsset.browser_download_url -OutFile $capaZip
 $capaTmp = Join-Path $ToolsDir "capa_tmp"
 Expand-Archive -Path $capaZip -DestinationPath $capaTmp -Force
 $capaExe = Get-ChildItem -Path $capaTmp -Filter "capa.exe" -Recurse | Select-Object -First 1
-if ($capaExe) { Move-Item -Force $capaExe.FullName (Join-Path $ToolsDir "capa.exe") }
+if (-not $capaExe) { throw "capa.exe is missing from the downloaded archive" }
+Move-Item -Force $capaExe.FullName (Join-Path $ToolsDir "capa.exe")
 Remove-Item -Recurse -Force $capaTmp, $capaZip
 Write-Host "      Installed -> $ToolsDir\capa.exe" -ForegroundColor Green
 
@@ -58,7 +61,8 @@ Invoke-WebRequest -Uri $flossAsset.browser_download_url -OutFile $flossZip
 $flossTmp = Join-Path $ToolsDir "floss_tmp"
 Expand-Archive -Path $flossZip -DestinationPath $flossTmp -Force
 $flossExe = Get-ChildItem -Path $flossTmp -Filter "floss.exe" -Recurse | Select-Object -First 1
-if ($flossExe) { Move-Item -Force $flossExe.FullName (Join-Path $ToolsDir "floss.exe") }
+if (-not $flossExe) { throw "floss.exe is missing from the downloaded archive" }
+Move-Item -Force $flossExe.FullName (Join-Path $ToolsDir "floss.exe")
 Remove-Item -Recurse -Force $flossTmp, $flossZip
 Write-Host "      Installed -> $ToolsDir\floss.exe" -ForegroundColor Green
 
@@ -70,7 +74,8 @@ Invoke-WebRequest -Uri $yfAsset.browser_download_url -OutFile $yfZip
 $yfTmp = Join-Path $RulesDir "yara_forge_tmp"
 Expand-Archive -Path $yfZip -DestinationPath $yfTmp -Force
 $yarFile = Get-ChildItem -Path $yfTmp -Filter "*.yar" -Recurse | Select-Object -First 1
-if ($yarFile) { Move-Item -Force $yarFile.FullName (Join-Path $RulesDir "yara-forge-core.yar") }
+if (-not $yarFile) { throw "No .yar file in the downloaded YARA-Forge archive" }
+Move-Item -Force $yarFile.FullName (Join-Path $RulesDir "yara-forge-core.yar")
 Remove-Item -Recurse -Force $yfTmp, $yfZip
 Write-Host "      Installed -> $RulesDir\yara-forge-core.yar" -ForegroundColor Green
 

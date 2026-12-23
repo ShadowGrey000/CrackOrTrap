@@ -1,5 +1,5 @@
 /*
- * Advanced VirusTotal SendTo Scanner - Built-in YARA-X Ruleset
+ * CrackOrTrap - Built-in YARA-X Ruleset
  * Designed to separate NON-CRACK malicious behaviors (infostealers, exfiltration,
  * persistence, Defender tampering, miners, RATs) from expected crack/loader/packer context.
  */

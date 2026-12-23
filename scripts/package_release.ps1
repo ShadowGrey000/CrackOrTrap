@@ -1,9 +1,8 @@
 <#
 .SYNOPSIS
     Packages a clean distributable CrackOrTrap-<version>-windows-x64.zip archive.
-    Preserves release-only bundle files (START HERE.txt, vcruntime140.dll, licenses/)
-    from any existing archive while refreshing CrackOrTrap.exe, tools/crackortrap-static.exe,
-    rules, licenses, and bundled offline tools. Never includes config.enc, reports/, or personal/.
+    Contains both executables, packaging/ (START HERE.txt and license texts), the built-in rules
+    and the offline tools found in tools/. Never includes config.enc, reports/, or personal/.
 #>
 
 $ErrorActionPreference = "Stop"
@@ -35,53 +34,19 @@ New-Item -ItemType Directory -Force -Path $StageApp | Out-Null
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-# Preserve release-only extras (START HERE.txt, vcruntime140.dll, licenses/) from existing archive
-$ExistingZip = if (Test-Path $ZipPath) {
-    Get-Item $ZipPath
-} else {
-    Get-ChildItem -Path $ProjectDir -Filter "CrackOrTrap-*-windows-x64.zip" -ErrorAction SilentlyContinue |
-        Sort-Object LastWriteTime -Descending |
-        Select-Object -First 1
-}
-if ($ExistingZip) {
-    $existing = [System.IO.Compression.ZipFile]::OpenRead($ExistingZip.FullName)
-    try {
-        foreach ($entry in $existing.Entries) {
-            if ([string]::IsNullOrEmpty($entry.Name)) { continue }
-            $norm = $entry.FullName -replace '/', '\'
-            $keep = ($norm -eq "CrackOrTrap\START HERE.txt") -or
-                    ($norm -eq "CrackOrTrap\vcruntime140.dll") -or
-                    ($norm -like "CrackOrTrap\licenses\*")
-            if ($keep) {
-                $dest = Join-Path $StageRoot $norm
-                $destDir = Split-Path -Parent $dest
-                if (-not (Test-Path $destDir)) {
-                    New-Item -ItemType Directory -Force -Path $destDir | Out-Null
-                }
-                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dest, $true)
-            }
-        }
-    } finally {
-        $existing.Dispose()
-    }
-}
+# START HERE.txt (stamped with the current version) and third-party license texts
+$PackagingDir = Join-Path $ProjectDir "packaging"
+$startHere = [System.IO.File]::ReadAllText((Join-Path $PackagingDir "START HERE.txt"))
+$startHere = [regex]::Replace($startHere, '^CrackOrTrap [0-9]+\.[0-9]+\.[0-9]+', "CrackOrTrap $Version")
+[System.IO.File]::WriteAllText((Join-Path $StageApp "START HERE.txt"), $startHere)
+Copy-Item -Recurse -Force (Join-Path $PackagingDir "licenses") (Join-Path $StageApp "licenses")
 
-# Stamp current Cargo.toml version onto preserved START HERE.txt if present
-$startHere = Join-Path $StageApp "START HERE.txt"
-if (Test-Path $startHere) {
-    $shText = Get-Content -Path $startHere -Raw
-    $shText = [regex]::Replace($shText, '^CrackOrTrap [0-9]+\.[0-9]+\.[0-9]+', "CrackOrTrap $Version")
-    [System.IO.File]::WriteAllText($startHere, $shText)
+# Visual C++ runtime, so the app also starts on PCs without the redistributable
+$sysVc = Join-Path $env:SystemRoot "System32\vcruntime140.dll"
+if (-not (Test-Path $sysVc)) {
+    throw "vcruntime140.dll not found in System32. Install the Visual C++ Redistributable (x64) first."
 }
-
-# Fallback vcruntime140.dll from Windows System32 if not already preserved
-$vcDest = Join-Path $StageApp "vcruntime140.dll"
-if (-not (Test-Path $vcDest)) {
-    $sysVc = Join-Path $env:SystemRoot "System32\vcruntime140.dll"
-    if (Test-Path $sysVc) {
-        Copy-Item -Force $sysVc $vcDest
-    }
-}
+Copy-Item -Force $sysVc (Join-Path $StageApp "vcruntime140.dll")
 
 # Fresh binaries & root documentation
 Copy-Item -Force (Join-Path $ProjectDir "CrackOrTrap.exe") (Join-Path $StageApp "CrackOrTrap.exe")

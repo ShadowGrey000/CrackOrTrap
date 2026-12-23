@@ -20,7 +20,7 @@ const VT_DIRECT_UPLOAD_LIMIT: u64 = 32 * 1024 * 1024;
 const TIER1_VENDORS: &[&str] = &[
     "Microsoft", "Kaspersky", "BitDefender", "ESET-NOD32", "Malwarebytes",
     "CrowdStrike", "SentinelOne", "Sophos", "TrendMicro", "Symantec",
-    "McAfee", "Avast", "AVG", "DrWeb", "GData", "F-Secure", "Fortinet",
+    "McAfee", "McAfeeD", "Trellix", "Trellix (ENS)", "Trellix (HX)", "Avast", "AVG", "DrWeb", "GData", "F-Secure", "Fortinet",
     "Paloalto", "CheckPoint", "ClamAV", "Google", "Avira", "WithSecure",
     "Windows Defender", "ESET", "Bitdefender",
 ];
@@ -42,7 +42,7 @@ pub struct CategorizedDetections {
     pub tier1_clean: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScanStats {
     pub malicious: u64,
     pub suspicious: u64,
@@ -56,7 +56,7 @@ impl ScanStats {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScanIntelligence {
     pub provider: String,
     pub sha256: String,
@@ -91,6 +91,10 @@ pub fn classify_av_label(result_label: &str) -> &'static str {
     let ind = crate::rules_data::load_indicators(None);
     let av = &ind.av_classification;
     let low = result_label.to_lowercase();
+    // Kaspersky's "not-a-virus:" prefix marks adware and riskware, whatever the rest of the name says.
+    if low.starts_with("not-a-virus") {
+        return "crack_hacktool_pua";
+    }
     if av.high_severity_keywords.iter().any(|kw| low.contains(kw.as_str())) {
         return "high_severity_malware";
     }
@@ -134,8 +138,9 @@ pub fn categorize_vt_results(results: &Map<String, Value>) -> CategorizedDetecti
             .iter()
             .any(|v| v.eq_ignore_ascii_case(engine));
 
-        if (cat == "malicious" || cat == "suspicious") && res_str.is_some() {
-            let label = res_str.unwrap().to_string();
+        if cat == "malicious" || cat == "suspicious" {
+            // Some engines flag a file without naming the threat.
+            let label = res_str.unwrap_or(cat).to_string();
             let bucket = classify_av_label(&label).to_string();
             let entry = DetectionEntry {
                 engine: engine.clone(),
@@ -163,6 +168,77 @@ pub fn categorize_vt_results(results: &Map<String, Value>) -> CategorizedDetecti
         buckets,
         tier1_detections,
         tier1_clean,
+    }
+}
+
+/// Findings from capability tools (capa) describe what code can do. They are not AV labels, so words
+/// such as "keylog" or "inject" in a rule name must not count as a malware family match.
+fn categorize_capabilities(results: &Map<String, Value>) -> CategorizedDetections {
+    let mut cat = categorize_vt_results(results);
+    let mut all: Vec<DetectionEntry> = Vec::new();
+    for entries in cat.buckets.values_mut() {
+        all.append(entries);
+    }
+    for entry in &mut all {
+        entry.bucket = "other_detection".into();
+    }
+    for count in cat.counts_by_bucket.values_mut() {
+        *count = 0;
+    }
+    cat.counts_by_bucket.insert("other_detection".into(), all.len());
+    cat.buckets.insert("other_detection".into(), all);
+    cat
+}
+
+/// Turn a failed API response into a readable error. A failed lookup must never look like a clean result.
+async fn api_failure(service: &str, resp: reqwest::Response) -> anyhow::Error {
+    let code = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    api_failure_message(service, code, &body)
+}
+
+fn api_failure_message(service: &str, code: u16, body: &str) -> anyhow::Error {
+    let detail = if body.trim_start().starts_with('<') {
+        String::new() // HTML error page: nothing readable in it
+    } else {
+        format!(": {}", crate::ai_analyst::extract_api_error_message(body))
+    };
+    let hint = match code {
+        401 | 403 => " (check this API key in API & Scanners)",
+        429 => " (rate limit or quota reached, try again later)",
+        500..=599 => " (the service is having problems, try again later)",
+        _ => "",
+    };
+    anyhow!("{service} returned HTTP {code}{hint}{detail}")
+}
+
+/// Upload time budget: 2 minutes plus time for a slow (about 0.5 MB/s) connection.
+fn upload_timeout(size_bytes: u64) -> Duration {
+    Duration::from_secs(120 + size_bytes / (512 * 1024))
+}
+
+fn too_large_reason(service: &str, limit_mb: u64, size_bytes: u64) -> String {
+    format!(
+        "File exceeds the {service} {limit_mb} MB upload limit ({:.1} MB)",
+        size_bytes as f64 / (1024.0 * 1024.0)
+    )
+}
+
+/// Why a file unknown to the service was not uploaded, or `None` when uploading is fine.
+fn upload_blocked_reason(
+    service: &str,
+    limit_mb: u64,
+    size_bytes: u64,
+    allow_upload: bool,
+) -> Option<String> {
+    if !allow_upload {
+        Some("Upload disabled (Hash-Only mode)".into())
+    } else if size_bytes == 0 {
+        Some("Empty 0-byte file cannot be scanned".into())
+    } else if size_bytes > limit_mb * 1024 * 1024 {
+        Some(too_large_reason(service, limit_mb, size_bytes))
+    } else {
+        None
     }
 }
 
@@ -246,7 +322,11 @@ fn summarize_vt_behaviour(raw: &Value) -> Value {
             let hits: Vec<Value> = arr
                 .iter()
                 .filter(|item| {
-                    let s = item.to_string().to_lowercase();
+                    // The JSON form doubles every backslash, which would hide `...\\run` style terms.
+                    let s = match item.as_str() {
+                        Some(s) => s.to_lowercase(),
+                        None => item.to_string().replace("\\\\", "\\").to_lowercase(),
+                    };
                     sensitive_terms.iter().any(|t| s.contains(t.as_str()))
                 })
                 .take(35)
@@ -765,6 +845,19 @@ impl MultiScanBundle {
     }
 }
 
+/// MalwareBazaar and ThreatFox share one abuse.ch account, so either key works for both.
+pub fn shared_abusech_key(cfg: &AppConfig) -> String {
+    [
+        &cfg.scanners.malwarebazaar.api_key,
+        &cfg.scanners.threatfox.api_key,
+    ]
+    .into_iter()
+    .map(|k| k.trim())
+    .find(|k| !k.is_empty())
+    .unwrap_or_default()
+    .to_string()
+}
+
 /// Optional per-run time limit override (used by `SCAN ONLY WITH <SCANNER>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SingleScanTimeout {
@@ -855,11 +948,12 @@ pub async fn collect_selected_scan_intelligence(
         .context("Failed to initialize HTTP client")?;
 
     let mut join_set = tokio::task::JoinSet::new();
+    let requested = providers.clone();
 
     for (order_idx, provider) in providers.into_iter().enumerate() {
         let client_c = client.clone();
         let profile = cfg.scanners.get(provider).clone();
-        let fallback_abusech_key = cfg.scanners.malwarebazaar.api_key.clone();
+        let fallback_abusech_key = shared_abusech_key(cfg);
         let fp: PathBuf = filepath.to_path_buf();
         let sha = sha256.to_string();
         let cb = status_cb.clone();
@@ -935,6 +1029,27 @@ pub async fn collect_selected_scan_intelligence(
             ordered.push(pair);
         }
     }
+    // A scanner that crashed must still show up as failed instead of silently disappearing.
+    for (idx, provider) in requested.into_iter().enumerate() {
+        if ordered.iter().any(|(i, _)| *i == idx) {
+            continue;
+        }
+        let run = ScannerRunResult {
+            provider,
+            provider_name: provider.display_name().to_string(),
+            short_label: provider.short_label().to_string(),
+            intel: None,
+            error: Some("Internal error: this scanner stopped unexpectedly. Retry it from its tab.".into()),
+            elapsed_ms: 0,
+        };
+        if let Some(control) = control {
+            control.record_outcome(ScanTarget::Provider(provider), ScanOutcome::Failed);
+        }
+        if let Some(ref cb) = on_result {
+            cb(run.clone());
+        }
+        ordered.push((idx, run));
+    }
     ordered.sort_by_key(|(idx, _)| *idx);
     let results: Vec<ScannerRunResult> = ordered.into_iter().map(|(_, r)| r).collect();
 
@@ -964,7 +1079,7 @@ pub async fn run_one_scanner(
         .context("Failed to initialize HTTP client")?;
 
     let profile = cfg.scanners.get(provider).clone();
-    let fallback_abusech_key = cfg.scanners.malwarebazaar.api_key.clone();
+    let fallback_abusech_key = shared_abusech_key(cfg);
     let started = Instant::now();
     let short = provider.short_label().to_string();
     let cb = status_cb.clone();
@@ -1026,24 +1141,7 @@ pub async fn test_scanner_api(
     // Local offline tools: verify executable availability on disk
     if provider.is_local_only() {
         let found = match provider {
-            ScannerProvider::WindowsDefender => {
-                let plat_dir = PathBuf::from(r"C:\ProgramData\Microsoft\Windows Defender\Platform");
-                let from_plat = std::fs::read_dir(&plat_dir).ok().and_then(|rd| {
-                    let mut dirs: Vec<PathBuf> = rd
-                        .flatten()
-                        .map(|e| e.path())
-                        .filter(|p| p.is_dir())
-                        .collect();
-                    dirs.sort();
-                    dirs.pop()
-                        .map(|latest| latest.join("MpCmdRun.exe"))
-                        .filter(|p| p.is_file())
-                });
-                from_plat.or_else(|| {
-                    let p = PathBuf::from(r"C:\Program Files\Windows Defender\MpCmdRun.exe");
-                    p.is_file().then_some(p)
-                })
-            }
+            ScannerProvider::WindowsDefender => find_defender_cli(),
             ScannerProvider::Die => {
                 find_bundled_tool("die/diec.exe").or_else(|| find_bundled_tool("diec.exe"))
             }
@@ -1123,8 +1221,9 @@ pub async fn test_scanner_api(
             let mut req = client
                 .post(&base)
                 .form(&[("query", "get_info"), ("hash", PROBE_SHA256)]);
-            if !api_key.is_empty() {
-                req = req.header("Auth-Key", api_key);
+            let eff_key = if api_key.is_empty() { fallback_abusech_key.trim() } else { api_key };
+            if !eff_key.is_empty() {
+                req = req.header("Auth-Key", eff_key);
             }
             req.send().await
         }
@@ -1174,19 +1273,10 @@ pub async fn test_scanner_api(
             let code = status.as_u16();
             let body = resp.text().await.unwrap_or_default();
             if status.is_success() {
-                // Abuse.ch sometimes returns HTTP 200 with query_status = "auth_key_required" or "unauthorized"
+                // abuse.ch reports a bad Auth-Key inside an HTTP 200 reply.
                 if matches!(provider, ScannerProvider::Malwarebazaar | ScannerProvider::Threatfox) {
-                    if let Ok(v) = serde_json::from_str::<Value>(&body) {
-                        if let Some(qs) = v.get("query_status").and_then(|x| x.as_str()) {
-                            let ql = qs.to_lowercase();
-                            if ql.contains("unauth") || ql.contains("invalid") || ql.contains("required") {
-                                return ScannerApiTestResult {
-                                    ok: false,
-                                    elapsed_ms,
-                                    message: format!("Auth error: {qs}"),
-                                };
-                            }
-                        }
+                    if let Err(e) = parse_abusech_reply(provider.short_label(), code, &body) {
+                        return ScannerApiTestResult { ok: false, elapsed_ms, message: format!("{e}") };
                     }
                 }
                 ScannerApiTestResult {
@@ -1302,7 +1392,7 @@ where
             .await
         }
         ScannerProvider::Malwarebazaar => {
-            scan_malwarebazaar(client, profile, sha256, status_cb).await
+            scan_malwarebazaar(client, profile, fallback_abusech_key, sha256, status_cb).await
         }
         ScannerProvider::Triage => {
             scan_triage(
@@ -1426,14 +1516,7 @@ where
             status_cb("Hash not in VirusTotal database.");
             None
         }
-        code => {
-            let txt = resp.text().await.unwrap_or_default();
-            return Err(anyhow!(
-                "VirusTotal API error HTTP {}: {}",
-                code.as_u16(),
-                txt.chars().take(300).collect::<String>()
-            ));
-        }
+        _ => return Err(api_failure("VirusTotal", resp).await),
     };
 
     let vt_poll_limit = resolve_timeout_secs(timeout_override, Some(600));
@@ -1446,11 +1529,14 @@ where
             .header("x-apikey", api_key)
             .send()
             .await?;
-        if rescan_resp.status().is_success() {
+        if !rescan_resp.status().is_success() {
+            let e = api_failure("VirusTotal re-analysis", rescan_resp).await;
+            intel.enrichment_notes.push(format!("{e}. Showing the existing report."));
+        } else {
             let rj: Value = rescan_resp.json().await?;
             if let Some(aid) = rj.pointer("/data/id").and_then(|v| v.as_str()) {
                 intel.rescanned = true;
-                let _ = poll_vt_analysis(
+                let finished = poll_vt_analysis(
                     client,
                     &base,
                     api_key,
@@ -1460,6 +1546,11 @@ where
                     status_cb,
                 )
                 .await;
+                if finished.is_none() {
+                    intel.enrichment_notes.push(
+                        "The fresh re-analysis did not finish in time. The results below are from the previous VirusTotal analysis.".into(),
+                    );
+                }
                 if let Ok(r2) = client.get(&file_url).header("x-apikey", api_key).send().await {
                     if r2.status().is_success() {
                         if let Ok(b2) = r2.json::<Value>().await {
@@ -1500,10 +1591,7 @@ where
                 .send()
                 .await?;
             if !u_resp.status().is_success() {
-                return Err(anyhow!(
-                    "Failed to get VirusTotal upload_url: HTTP {}",
-                    u_resp.status()
-                ));
+                return Err(api_failure("VirusTotal large-file upload", u_resp).await);
             }
             let uj: Value = u_resp.json().await?;
             uj.get("data")
@@ -1530,19 +1618,13 @@ where
             .post(&upload_target)
             .header("x-apikey", api_key)
             .multipart(form)
-            .timeout(Duration::from_secs(300))
+            .timeout(upload_timeout(size_bytes))
             .send()
             .await
             .context("File upload to VirusTotal failed")?;
 
         if !up_resp.status().is_success() {
-            let status = up_resp.status();
-            let txt = up_resp.text().await.unwrap_or_default();
-            return Err(anyhow!(
-                "VirusTotal upload failed HTTP {}: {}",
-                status,
-                txt.chars().take(250).collect::<String>()
-            ));
+            return Err(api_failure("VirusTotal upload", up_resp).await);
         }
 
         let up_json: Value = up_resp.json().await?;
@@ -1590,6 +1672,12 @@ where
     if let Some(attrs) = file_attrs {
         populate_vt_file_attrs(&mut intel, &attrs);
     }
+    if intel.uploaded_fresh && intel.stats.total() == 0 {
+        // Without this the tab would show 0/0, which reads like a clean result.
+        intel.enrichment_notes.push(
+            "The file was uploaded, but VirusTotal had not finished analyzing it when the time limit was reached. Scan again in a few minutes for the result.".into(),
+        );
+    }
 
     // Enrich with Behaviour Summary, Comments, and MITRE ATT&CK Trees
     let mut rate_limited = false;
@@ -1606,7 +1694,9 @@ where
             }
         }
         Err((code, msg)) => {
-            intel.enrichment_notes.push(format!("behaviour_summary: {msg}"));
+            if code != 404 {
+                    intel.enrichment_notes.push(format!("behaviour_summary: {msg}"));
+                }
             if code == 429 {
                 rate_limited = true;
             }
@@ -1637,7 +1727,9 @@ where
                 }
             }
             Err((code, msg)) => {
-                intel.enrichment_notes.push(format!("comments: {msg}"));
+                if code != 404 {
+                    intel.enrichment_notes.push(format!("comments: {msg}"));
+                }
                 if code == 429 {
                     rate_limited = true;
                 }
@@ -1664,7 +1756,9 @@ where
                 }
             }
             Err((code, msg)) => {
-                intel.enrichment_notes.push(format!("mitre_trees: {msg}"));
+                if code != 404 {
+                    intel.enrichment_notes.push(format!("mitre_trees: {msg}"));
+                }
                 if code == 429 {
                     rate_limited = true;
                 }
@@ -1984,6 +2078,46 @@ fn populate_vt_file_attrs(intel: &mut ScanIntelligence, attrs: &Value) {
     });
 }
 
+/// HTTP headers only carry ASCII, so file names in other scripts have to be percent-encoded.
+fn percent_encode_header(name: &str) -> String {
+    name.bytes()
+        .map(|b| match b {
+            b'%' | 0..=0x1f | 0x7f..=0xff => format!("%{b:02X}"),
+            _ => (b as char).to_string(),
+        })
+        .collect()
+}
+
+/// Sandbox verdicts of a MetaDefender report, and the first one that is not clean.
+fn metadefender_sandbox(report: &Value) -> (Value, Option<String>) {
+    let mut verdicts = Map::new();
+    let mut threat = None;
+    let details = report
+        .pointer("/scan_results/sandbox_scan_details")
+        .and_then(|v| v.as_object());
+    for (name, info) in details.into_iter().flatten() {
+        let Some(verdict) = info.get("verdict").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let low = verdict.to_lowercase();
+        let category = if low.contains("malicious") {
+            "malicious"
+        } else if low.contains("suspicious") {
+            "suspicious"
+        } else {
+            "undetected"
+        };
+        if category != "undetected" && threat.is_none() {
+            threat = Some(verdict.to_string());
+        }
+        verdicts.insert(
+            name.clone(),
+            json!({ "category": category, "malware_classification": [verdict] }),
+        );
+    }
+    (Value::Object(verdicts), threat)
+}
+
 /// OPSWAT MetaDefender Cloud v4 scanner implementation.
 async fn scan_metadefender<F>(
     client: &Client,
@@ -2011,9 +2145,12 @@ where
         .send()
         .await?;
 
+    let mut uploaded_fresh = false;
+    let mut notes: Vec<String> = Vec::new();
+    let blocked = upload_blocked_reason("MetaDefender", 140, size_bytes, allow_upload);
     let mut report_json: Option<Value> = if resp.status().is_success() {
         Some(resp.json().await?)
-    } else if resp.status() == StatusCode::NOT_FOUND && allow_upload && size_bytes > 0 && size_bytes <= 140 * 1024 * 1024 {
+    } else if resp.status() == StatusCode::NOT_FOUND && blocked.is_none() {
         status_cb("Hash not found on MetaDefender. Uploading file...");
         let data = tokio::fs::read(filepath).await?;
         let fname = filepath
@@ -2023,14 +2160,16 @@ where
         let up = client
             .post(format!("{base}/file"))
             .header("apikey", api_key)
-            .header("filename", fname)
+            .header("filename", percent_encode_header(&fname))
             .header("content-type", "application/octet-stream")
+            .timeout(upload_timeout(size_bytes))
             .body(data)
             .send()
             .await?;
         if !up.status().is_success() {
-            return Err(anyhow!("MetaDefender upload failed HTTP {}", up.status()));
+            return Err(api_failure("MetaDefender upload", up).await);
         }
+        uploaded_fresh = true;
         let uj: Value = up.json().await?;
         let data_id = uj
             .get("data_id")
@@ -2041,19 +2180,25 @@ where
         let start = Instant::now();
         let poll_limit = resolve_timeout_secs(timeout_override, Some(300));
         let mut done = None;
-        while poll_limit.map_or(true, |limit| start.elapsed().as_secs() < limit) {
+        while poll_limit.is_none_or(|limit| start.elapsed().as_secs() < limit) {
             tokio::time::sleep(Duration::from_secs(6)).await;
             status_cb(&format!(
                 "Polling MetaDefender scan ({}s elapsed)...",
                 start.elapsed().as_secs()
             ));
-            let pr = client
+            // One dropped poll must not throw away the running scan.
+            let Ok(pr) = client
                 .get(format!("{base}/file/{data_id}"))
                 .header("apikey", api_key)
                 .send()
-                .await?;
+                .await
+            else {
+                continue;
+            };
             if pr.status().is_success() {
-                let pj: Value = pr.json().await?;
+                let Ok(pj) = pr.json::<Value>().await else {
+                    continue;
+                };
                 let pct = pj
                     .pointer("/scan_results/progress_percentage")
                     .and_then(|v| v.as_u64())
@@ -2064,11 +2209,16 @@ where
                 }
             }
         }
+        if done.is_none() {
+            notes.push(
+                "The file was uploaded, but MetaDefender had not finished when the time limit was reached. Scan again in a few minutes for the result.".into(),
+            );
+        }
         done
     } else if resp.status() == StatusCode::NOT_FOUND {
         None
     } else {
-        return Err(anyhow!("MetaDefender API error HTTP {}", resp.status()));
+        return Err(api_failure("MetaDefender", resp).await);
     };
 
     let mut vt_like_results = Map::new();
@@ -2112,19 +2262,21 @@ where
     } else {
         0
     };
+    let (sandbox_verdicts, sandbox_threat) = metadefender_sandbox(&raw);
+    // "Infected" with zero AV hits comes from the sandbox alone, so say that instead.
+    let overall_lbl = match sandbox_threat {
+        Some(threat) if overall_susp == 1 => Some(format!("Sandbox only: {threat} (no AV engine agrees)")),
+        _ => overall_lbl,
+    };
 
     Ok(ScanIntelligence {
         provider: "OPSWAT MetaDefender Cloud v4".into(),
         sha256: sha256.to_string(),
         web_url: format!("https://metadefender.opswat.com/results/file/{sha256}/hash/overview"),
         found_in_db: found,
-        uploaded_fresh: false,
+        uploaded_fresh,
         rescanned: false,
-        skipped_upload_reason: if !found && !allow_upload {
-            Some("Upload disabled (--no-upload)".into())
-        } else {
-            None
-        },
+        skipped_upload_reason: if found { None } else { blocked },
         stats: ScanStats {
             malicious: mal,
             suspicious: overall_susp,
@@ -2143,7 +2295,7 @@ where
         tags: vec![],
         names_seen: vec![],
         categorized_detections: categorize_vt_results(&vt_like_results),
-        sandbox_verdicts: json!({}),
+        sandbox_verdicts,
         crowdsourced_yara: vec![],
         crowdsourced_ids: vec![],
         sigma_results: vec![],
@@ -2152,7 +2304,7 @@ where
         community_comments: vec![],
         relationships: json!({}),
         provider_raw_summary: raw,
-        enrichment_notes: vec![],
+        enrichment_notes: notes,
     })
 }
 
@@ -2194,13 +2346,7 @@ where
     } else if resp.status() == StatusCode::NOT_FOUND {
         (false, json!({}))
     } else {
-        let code = resp.status();
-        let txt = resp.text().await.unwrap_or_default();
-        return Err(anyhow!(
-            "Hybrid Analysis error HTTP {}: {}",
-            code.as_u16(),
-            txt.chars().take(180).collect::<String>()
-        ));
+        return Err(api_failure("Hybrid Analysis", resp).await);
     };
 
     // If hash not in Hybrid Analysis yet, try full Falcon Sandbox VM submission (up to 100 MB),
@@ -2281,7 +2427,7 @@ where
                 let start = Instant::now();
                 let poll_limit = resolve_timeout_secs(timeout_override, Some(240));
                 let mut vm_state = String::new();
-                while poll_limit.map_or(true, |limit| start.elapsed().as_secs() < limit) {
+                while poll_limit.is_none_or(|limit| start.elapsed().as_secs() < limit) {
                     tokio::time::sleep(Duration::from_secs(10)).await;
                     status_cb(&format!(
                         "Polling Falcon Sandbox VM ({}s elapsed, state: {})...",
@@ -2325,6 +2471,10 @@ where
                             }
                         }
                     }
+                } else if vm_state.eq_ignore_ascii_case("ERROR") {
+                    notes.push(format!(
+                        "Falcon Sandbox could not run this file in its VM (job {job_id} ended with an error)."
+                    ));
                 } else {
                     notes.push(format!(
                         "Falcon Sandbox VM job {job_id} is still running (state: {}) — click OPEN ON WEB or re-scan in 1–2 minutes.",
@@ -2381,7 +2531,7 @@ where
 
                     let start = Instant::now();
                     let poll_limit = resolve_timeout_secs(timeout_override, Some(180));
-                    while !finished && !scan_id.is_empty() && poll_limit.map_or(true, |limit| start.elapsed().as_secs() < limit) {
+                    while !finished && !scan_id.is_empty() && poll_limit.is_none_or(|limit| start.elapsed().as_secs() < limit) {
                         tokio::time::sleep(Duration::from_secs(8)).await;
                         status_cb(&format!(
                             "Polling Hybrid Analysis Quick Scan ({}s elapsed)...",
@@ -2693,7 +2843,6 @@ where
         first_seen: raw.get("submitted_at").and_then(|v| v.as_str()).map(String::from),
         last_analysis: raw
             .get("analysis_start_time")
-            .or_else(|| raw.get("last_file_name"))
             .and_then(|v| v.as_str())
             .map(String::from),
         times_submitted: None,
@@ -2713,10 +2862,43 @@ where
     })
 }
 
+/// Read an abuse.ch reply. Returns `(found, body)`, or an error for anything that is not a real answer.
+async fn read_abusech_reply(service: &str, resp: reqwest::Response) -> Result<(bool, Value)> {
+    let code = resp.status().as_u16();
+    let body = resp.text().await?;
+    parse_abusech_reply(service, code, &body)
+}
+
+fn parse_abusech_reply(service: &str, code: u16, body: &str) -> Result<(bool, Value)> {
+    let json = serde_json::from_str::<Value>(body).ok();
+    let status = json
+        .as_ref()
+        .and_then(|v| v.get("query_status"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if !(200..300).contains(&code) {
+        if status.is_empty() {
+            return Err(api_failure_message(service, code, body));
+        }
+        return Err(api_failure_message(service, code, &status.replace('_', " ")));
+    }
+    match status.as_str() {
+        "ok" => Ok((true, json.unwrap_or_default())),
+        "hash_not_found" | "no_result" | "no_results" => Ok((false, json.unwrap_or_default())),
+        "" => Err(anyhow!("{service} returned an unreadable reply")),
+        other => Err(anyhow!(
+            "{service} rejected the lookup: {}. Check the abuse.ch Auth-Key in API & Scanners (free at auth.abuse.ch).",
+            other.replace('_', " ")
+        )),
+    }
+}
+
 /// Abuse.ch MalwareBazaar hash lookup.
 async fn scan_malwarebazaar<F>(
     client: &Client,
     profile: &ScannerProfile,
+    fallback_abusech_key: &str,
     sha256: &str,
     status_cb: &mut F,
 ) -> Result<ScanIntelligence>
@@ -2728,12 +2910,15 @@ where
     let mut req = client
         .post(&base)
         .form(&[("query", "get_info"), ("hash", sha256)]);
-    if !profile.api_key.trim().is_empty() {
-        req = req.header("Auth-Key", profile.api_key.trim());
+    let key = if profile.api_key.trim().is_empty() {
+        fallback_abusech_key.trim()
+    } else {
+        profile.api_key.trim()
+    };
+    if !key.is_empty() {
+        req = req.header("Auth-Key", key);
     }
-    let resp = req.send().await?;
-    let raw: Value = resp.json().await?;
-    let found = raw.get("query_status").and_then(|v| v.as_str()) == Some("ok");
+    let (found, raw) = read_abusech_reply("MalwareBazaar", req.send().await?).await?;
     let first = raw.pointer("/data/0").cloned().unwrap_or_else(|| json!({}));
 
     let sig = first.get("signature").and_then(|v| v.as_str()).map(String::from);
@@ -2742,6 +2927,12 @@ where
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
         .unwrap_or_default();
+
+    let mut vt_like = Map::new();
+    if found {
+        let label = sig.as_deref().unwrap_or("Known malware sample");
+        vt_like.insert("MalwareBazaar".into(), json!({"category": "malicious", "result": label}));
+    }
 
     Ok(ScanIntelligence {
         provider: "Abuse.ch MalwareBazaar".into(),
@@ -2765,7 +2956,7 @@ where
         times_submitted: None,
         tags,
         names_seen: vec![],
-        categorized_detections: CategorizedDetections::default(),
+        categorized_detections: categorize_vt_results(&vt_like),
         sandbox_verdicts: first.get("vendor_intel").cloned().unwrap_or_else(|| json!({})),
         crowdsourced_yara: first
             .get("yara_rules")
@@ -2787,54 +2978,136 @@ where
     })
 }
 
+/// True when `host` is `domain` or one of its subdomains (`evil-microsoft.com` does not match `microsoft.com`).
+fn host_in_domain(host: &str, domain: &str) -> bool {
+    host.strip_suffix(domain)
+        .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+}
+
+/// Hosts and URLs that say nothing about malware: private addresses, public DNS, OS and certificate services.
 fn is_benign_pivot_host(s: &str) -> bool {
-    let low = s.trim().to_lowercase();
-    if low.is_empty() || low.len() < 4 {
-        return true;
-    }
     const SKIP: &[&str] = &[
         "microsoft.com",
         "windows.com",
+        "windows.net",
         "windowsupdate.com",
         "msftncsi.com",
+        "msftconnecttest.com",
+        "msocsp.com",
+        "live.com",
         "w3.org",
+        "xmlsoap.org",
+        "openxmlformats.org",
         "digicert.com",
         "sectigo.com",
+        "usertrust.com",
         "verisign.com",
+        "thawte.com",
+        "symcb.com",
         "globalsign.com",
+        "globalsign.net",
         "entrust.net",
         "comodoca.com",
+        "letsencrypt.org",
+        "lencr.org",
         "localhost",
-        "127.",
-        "10.",
-        "192.168.",
-        "169.254.",
-        "0.0.0.0",
-        "1.0.0.0",
-        "6.0.0.0",
-        "8.8.8.8",
-        "1.1.1.1",
+        "in-addr.arpa",
+        "ip6.arpa",
+        "local",
     ];
-    SKIP.iter().any(|b| low.contains(b))
+    let raw = s.trim().to_lowercase();
+    let host = if raw.contains("://") || raw.contains('/') {
+        match extract_host_from_url(&raw) {
+            Some(h) => h,
+            None => return true,
+        }
+    } else {
+        raw.trim_end_matches('.').to_string()
+    };
+    if host.len() < 4 {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        let o = ip.octets();
+        let public_dns = matches!(o, [8, 8, 8, 8] | [8, 8, 4, 4] | [1, 1, 1, 1] | [1, 0, 0, 1] | [9, 9, 9, 9]);
+        // `6.0.0.0` and friends are version numbers that look like addresses.
+        let version_like = o[1..] == [0, 0, 0];
+        return public_dns
+            || version_like
+            || o[0] == 0
+            || ip.is_private()
+            || ip.is_loopback()
+            || ip.is_link_local()
+            || ip.is_multicast()
+            || ip.is_broadcast()
+            || ip.is_documentation();
+    }
+    SKIP.iter().any(|d| host_in_domain(&host, d))
+}
+
+/// Large shared platforms. A malicious file hosted there says nothing about the host itself,
+/// so only the full URL is looked up, never the bare domain.
+fn is_shared_hosting(host: &str) -> bool {
+    const SHARED: &[&str] = &[
+        "github.com",
+        "githubusercontent.com",
+        "github.io",
+        "gitlab.com",
+        "bitbucket.org",
+        "sourceforge.net",
+        "google.com",
+        "googleapis.com",
+        "gstatic.com",
+        "youtube.com",
+        "discord.com",
+        "discord.gg",
+        "discordapp.com",
+        "telegram.org",
+        "t.me",
+        "steampowered.com",
+        "steamcommunity.com",
+        "steamstatic.com",
+        "epicgames.com",
+        "unity3d.com",
+        "facebook.com",
+        "twitter.com",
+        "x.com",
+        "reddit.com",
+        "pastebin.com",
+        "dropbox.com",
+        "mediafire.com",
+        "mega.nz",
+        "amazonaws.com",
+        "cloudfront.net",
+        "cloudflare.com",
+        "akamaihd.net",
+        "akamaized.net",
+        "mozilla.org",
+        "apple.com",
+        "adobe.com",
+        "gnu.org",
+        "wikipedia.org",
+    ];
+    SHARED.iter().any(|d| host_in_domain(host, d))
 }
 
 fn is_ipv4_literal(s: &str) -> bool {
-    let parts: Vec<&str> = s.trim().split('.').collect();
-    parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok())
+    s.trim().parse::<std::net::Ipv4Addr>().is_ok()
 }
 
 fn extract_host_from_url(url: &str) -> Option<String> {
-    let after = url
-        .split_once("://")
-        .map(|(_, r)| r)
-        .unwrap_or(url);
-    let host_port = after.split('/').next().unwrap_or("");
-    let host = host_port.split(':').next().unwrap_or("").trim();
-    if host.contains('.') && host.len() >= 4 {
-        Some(host.to_string())
-    } else {
-        None
-    }
+    let after = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = after.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    // Drop `user:password@`, which phishing links use to show a trusted name first.
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('.')
+        .to_lowercase();
+    (host.contains('.') && host.len() >= 4).then_some(host)
 }
 
 /// Collect unique external IPs, domains, and URLs discovered across local triage and sandbox scanners.
@@ -2842,97 +3115,258 @@ pub fn collect_discovered_iocs(
     local: &crate::static_types::LocalStaticReport,
     bundle: &MultiScanBundle,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let mut ips = BTreeSet::new();
-    let mut domains = BTreeSet::new();
-    let mut urls = BTreeSet::new();
-
-    for ip in &local.ioc_strings.external_ips {
-        if is_ipv4_literal(ip) && !is_benign_pivot_host(ip) {
-            ips.insert(ip.clone());
-        }
+    #[derive(Default)]
+    struct Found {
+        ips: Vec<String>,
+        domains: Vec<String>,
+        urls: Vec<String>,
     }
-    for u in &local.ioc_strings.external_urls {
-        if !is_benign_pivot_host(u) {
-            urls.insert(u.clone());
-            if let Some(h) = extract_host_from_url(u) {
-                if !is_benign_pivot_host(&h) {
-                    if is_ipv4_literal(&h) {
-                        ips.insert(h);
-                    } else {
-                        domains.insert(h);
-                    }
-                }
+    impl Found {
+        fn push(list: &mut Vec<String>, value: String) {
+            if !list.contains(&value) {
+                list.push(value);
             }
         }
-    }
-
-    for sr in &bundle.results {
-        let Some(ref intel) = sr.intel else { continue };
-        // From relationships
-        if let Some(arr) = intel.relationships.get("contacted_ips").or_else(|| intel.relationships.get("extracted_ips")).and_then(|v| v.as_array()) {
-            for item in arr {
-                let ip = item.as_str().or_else(|| item.get("id").and_then(|v| v.as_str())).unwrap_or("");
-                if is_ipv4_literal(ip) && !is_benign_pivot_host(ip) {
-                    ips.insert(ip.to_string());
-                }
+        fn host(&mut self, raw: &str) {
+            let host = raw.trim().trim_end_matches('.').to_lowercase();
+            if !host.contains('.') || is_benign_pivot_host(&host) || is_shared_hosting(&host) {
+                return;
+            }
+            if is_ipv4_literal(&host) {
+                Self::push(&mut self.ips, host);
+            } else {
+                Self::push(&mut self.domains, host);
             }
         }
-        if let Some(arr) = intel.relationships.get("contacted_domains").or_else(|| intel.relationships.get("extracted_domains")).and_then(|v| v.as_array()) {
-            for item in arr {
-                let d = item.as_str().or_else(|| item.get("id").and_then(|v| v.as_str())).unwrap_or("");
-                if !d.is_empty() && d.contains('.') && !is_benign_pivot_host(d) {
-                    domains.insert(d.to_string());
-                }
+        fn url(&mut self, raw: &str) {
+            let url = raw.trim();
+            if url.is_empty() || is_benign_pivot_host(url) {
+                return;
             }
-        }
-        if let Some(arr) = intel.relationships.get("extracted_urls").and_then(|v| v.as_array()) {
-            for item in arr {
-                if let Some(u) = item.as_str() {
-                    if !is_benign_pivot_host(u) {
-                        urls.insert(u.to_string());
-                    }
-                }
-            }
-        }
-        // From behaviour_summary
-        if let Some(arr) = intel.behaviour_summary.get("ip_traffic").and_then(|v| v.as_array()) {
-            for item in arr {
-                let ip = item
-                    .as_str()
-                    .or_else(|| item.get("destination_ip").and_then(|v| v.as_str()))
-                    .unwrap_or("");
-                if is_ipv4_literal(ip) && !is_benign_pivot_host(ip) {
-                    ips.insert(ip.to_string());
-                }
-            }
-        }
-        if let Some(arr) = intel.behaviour_summary.get("dns_lookups").and_then(|v| v.as_array()) {
-            for item in arr {
-                let d = item
-                    .as_str()
-                    .or_else(|| item.get("hostname").and_then(|v| v.as_str()))
-                    .unwrap_or("");
-                if !d.is_empty() && d.contains('.') && !is_benign_pivot_host(d) {
-                    domains.insert(d.to_string());
-                }
-            }
-        }
-        if let Some(arr) = intel.behaviour_summary.get("memory_pattern_urls").and_then(|v| v.as_array()) {
-            for item in arr {
-                if let Some(u) = item.as_str() {
-                    if !is_benign_pivot_host(u) {
-                        urls.insert(u.to_string());
-                    }
-                }
+            Self::push(&mut self.urls, url.to_string());
+            if let Some(host) = extract_host_from_url(url) {
+                self.host(&host);
             }
         }
     }
 
-    (
-        ips.into_iter().take(4).collect(),
-        domains.into_iter().take(4).collect(),
-        urls.into_iter().take(3).collect(),
-    )
+    /// Items are plain strings or objects that hold the value under `field`.
+    fn values<'a>(v: Option<&'a Value>, field: &'a str) -> impl Iterator<Item = &'a str> {
+        v.and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(move |i| i.as_str().or_else(|| i.get(field).and_then(|x| x.as_str())))
+    }
+
+    let mut found = Found::default();
+    // Addresses a sandbox saw being contacted are the strongest leads, so they come first.
+    for intel in bundle.results.iter().filter_map(|r| r.intel.as_ref()) {
+        let (rel, beh) = (&intel.relationships, &intel.behaviour_summary);
+        for key in ["contacted_ips", "extracted_ips", "contacted_domains", "extracted_domains"] {
+            values(rel.get(key), "id").for_each(|h| found.host(h));
+        }
+        values(beh.get("ip_traffic"), "destination_ip").for_each(|h| found.host(h));
+        values(beh.get("dns_lookups"), "hostname").for_each(|h| found.host(h));
+        values(rel.get("extracted_urls"), "url").for_each(|u| found.url(u));
+        values(beh.get("memory_pattern_urls"), "url").for_each(|u| found.url(u));
+    }
+    local.ioc_strings.external_ips.iter().for_each(|ip| found.host(ip));
+    local.ioc_strings.external_urls.iter().for_each(|u| found.url(u));
+
+    found.ips.truncate(5);
+    found.domains.truncate(5);
+    found.urls.truncate(4);
+    (found.ips, found.domains, found.urls)
+}
+
+/// One read-only reputation lookup made while pivoting.
+#[derive(Clone)]
+enum PivotLookup {
+    ThreatfoxIoc(String),
+    UrlhausHost(String),
+    UrlhausUrl(String),
+    OtxIndicator(String),
+}
+
+#[derive(Clone)]
+struct PivotEndpoints {
+    threatfox: String,
+    abuse_key: String,
+    otx: String,
+    otx_key: String,
+}
+
+async fn run_pivot_lookup(client: Client, ep: PivotEndpoints, lookup: PivotLookup) -> Vec<Value> {
+    let abuse = |req: reqwest::RequestBuilder| {
+        if ep.abuse_key.is_empty() {
+            req
+        } else {
+            req.header("Auth-Key", &ep.abuse_key)
+        }
+    };
+    let req = match &lookup {
+        PivotLookup::ThreatfoxIoc(term) => abuse(
+            client
+                .post(&ep.threatfox)
+                .json(&json!({"query": "search_ioc", "search_term": term})),
+        ),
+        PivotLookup::UrlhausHost(host) => abuse(
+            client
+                .post("https://urlhaus-api.abuse.ch/v1/host/")
+                .form(&[("host", host.as_str())]),
+        ),
+        PivotLookup::UrlhausUrl(url) => abuse(
+            client
+                .post("https://urlhaus-api.abuse.ch/v1/url/")
+                .form(&[("url", url.as_str())]),
+        ),
+        PivotLookup::OtxIndicator(term) => {
+            let kind = if is_ipv4_literal(term) { "IPv4" } else { "domain" };
+            client
+                .get(format!("{}/indicators/{kind}/{term}/general", ep.otx))
+                .header("X-OTX-API-KEY", &ep.otx_key)
+        }
+    };
+    let Ok(resp) = req.send().await else { return vec![] };
+    if !resp.status().is_success() {
+        return vec![];
+    }
+    let Ok(j) = resp.json::<Value>().await else { return vec![] };
+    parse_pivot_reply(&lookup, &j)
+}
+
+fn parse_pivot_reply(lookup: &PivotLookup, j: &Value) -> Vec<Value> {
+    let ok = j.get("query_status").and_then(|v| v.as_str()) == Some("ok");
+    match lookup {
+        PivotLookup::ThreatfoxIoc(term) if ok => j
+            .get("data")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .take(4)
+            .map(|item| {
+                let family = item
+                    .get("malware_printable")
+                    .or_else(|| item.get("malware"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("ThreatFox IOC");
+                json!({
+                    "source": "ThreatFox",
+                    "ioc": term,
+                    "malware": family,
+                    "threat_type": item.get("threat_type_desc").and_then(|v| v.as_str()).unwrap_or(""),
+                    "confidence": item.get("confidence_level"),
+                })
+            })
+            .collect(),
+        PivotLookup::UrlhausHost(host) if ok => {
+            // `url_count` arrives as a number or as text.
+            let count = j
+                .get("url_count")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .unwrap_or(1);
+            vec![json!({
+                "source": "Abuse.ch URLhaus",
+                "ioc": host,
+                "malware": format!("URLhaus Malicious Host ({count} URLs)"),
+                "threat_type": "malware_distribution",
+            })]
+        }
+        PivotLookup::UrlhausUrl(url) if ok => {
+            let threat = j.get("threat").and_then(|v| v.as_str()).unwrap_or("malware_download");
+            vec![json!({
+                "source": "Abuse.ch URLhaus",
+                "ioc": url,
+                "malware": format!("URLhaus Malicious URL ({threat})"),
+                "threat_type": threat,
+            })]
+        }
+        PivotLookup::OtxIndicator(term) => {
+            let pulses = j.pointer("/pulse_info/count").and_then(|v| v.as_u64()).unwrap_or(0);
+            if pulses == 0 {
+                return vec![];
+            }
+            vec![json!({
+                "indicator": term,
+                "type": if is_ipv4_literal(term) { "IPv4" } else { "domain" },
+                "pulse_count": pulses,
+                "top_pulse": j
+                    .pointer("/pulse_info/pulses/0/name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("OTX Threat Pulse"),
+                "created": j
+                    .pointer("/pulse_info/pulses/0/created")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+            })]
+        }
+        _ => vec![],
+    }
+}
+
+/// Add pivot hits to a scanner result. Hits already recorded by an earlier run (resume, retry)
+/// are skipped so they are not counted twice. Returns the hits that were new.
+fn merge_pivot_hits(
+    intel: &mut ScanIntelligence,
+    hits: Vec<Value>,
+    category: &str,
+    label: impl Fn(&Value) -> (String, String),
+) -> Vec<Value> {
+    let mut known: Vec<Value> = intel
+        .relationships
+        .get("pivoted_ioc_hits")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut new_hits: Vec<Value> = Vec::new();
+    for hit in hits {
+        if !known.contains(&hit) && !new_hits.contains(&hit) {
+            new_hits.push(hit);
+        }
+    }
+    if new_hits.is_empty() {
+        return new_hits;
+    }
+
+    let mut results = Map::new();
+    for (i, hit) in new_hits.iter().enumerate() {
+        let (source, text) = label(hit);
+        results.insert(
+            format!("{source} Pivot #{}", known.len() + i + 1),
+            json!({"category": category, "result": text}),
+        );
+    }
+    let cats = &mut intel.categorized_detections;
+    for (bucket, entries) in categorize_vt_results(&results).buckets {
+        let list = cats.buckets.entry(bucket.clone()).or_default();
+        list.extend(entries);
+        cats.counts_by_bucket.insert(bucket, list.len());
+    }
+
+    intel.found_in_db = true;
+    intel.stats.undetected = 0;
+    let count = new_hits.len() as u64;
+    if category == "malicious" {
+        intel.stats.malicious += count;
+    } else {
+        intel.stats.suspicious += count;
+    }
+    known.extend(new_hits.iter().cloned());
+    if !intel.relationships.is_object() {
+        intel.relationships = json!({});
+    }
+    intel.relationships["pivoted_ioc_hits"] = Value::Array(known);
+    new_hits
+}
+
+fn hit_str<'a>(hit: &'a Value, key: &str) -> &'a str {
+    hit.get(key).and_then(|v| v.as_str()).unwrap_or("")
+}
+
+/// Replace the previous pivot note, so a resumed scan does not collect several of them.
+fn set_pivot_note(intel: &mut ScanIntelligence, note: String) {
+    intel.enrichment_notes.retain(|n| !n.starts_with("IOC Pivot checked"));
+    intel.enrichment_notes.push(note);
 }
 
 /// Pivot discovered contacted IPs, domains, and URLs against ThreatFox, Abuse.ch URLhaus, and AlienVault OTX
@@ -2948,21 +3382,17 @@ where
     F: FnMut(&str),
 {
     let (ips, domains, urls) = collect_discovered_iocs(local, bundle);
-    let total_iocs = ips.len() + domains.len() + urls.len();
-    if total_iocs == 0 {
+    let hosts: Vec<String> = ips.into_iter().chain(domains).collect();
+    if hosts.is_empty() && urls.is_empty() {
         return vec![];
     }
 
-    let has_tf = bundle
-        .results
-        .iter()
-        .any(|r| r.provider == ScannerProvider::Threatfox && !r.was_skipped() && r.intel.is_some());
-    let has_otx = bundle
-        .results
-        .iter()
-        .any(|r| r.provider == ScannerProvider::Otx && !r.was_skipped() && r.intel.is_some())
-        && !cfg.scanners.otx.api_key.trim().is_empty();
-
+    let answered = |p: ScannerProvider| {
+        bundle.results.iter().any(|r| r.provider == p && r.intel.is_some())
+    };
+    let has_tf = answered(ScannerProvider::Threatfox);
+    let has_otx =
+        answered(ScannerProvider::Otx) && !cfg.scanners.otx.api_key.trim().is_empty() && !hosts.is_empty();
     if !has_tf && !has_otx {
         return vec![];
     }
@@ -2974,234 +3404,114 @@ where
     else {
         return vec![];
     };
-
-    let mut updated = Vec::new();
-    let targets: Vec<String> = ips.iter().chain(domains.iter()).cloned().take(6).collect();
     status_cb(&format!(
         "Pivoting {} discovered IP/domain/URL IOCs across ThreatFox, URLhaus & OTX...",
-        targets.len() + urls.len()
+        hosts.len() + urls.len()
     ));
 
-    // 1. ThreatFox (search_ioc) + Abuse.ch URLhaus pivot
-    if has_tf {
-        let tf_base = cfg.scanners.threatfox.effective_url(ScannerProvider::Threatfox);
-        let abuse_key = if !cfg.scanners.threatfox.api_key.trim().is_empty() {
-            cfg.scanners.threatfox.api_key.trim().to_string()
+    let own_tf_key = cfg.scanners.threatfox.api_key.trim();
+    let endpoints = PivotEndpoints {
+        threatfox: cfg.scanners.threatfox.effective_url(ScannerProvider::Threatfox),
+        abuse_key: if own_tf_key.is_empty() {
+            shared_abusech_key(cfg)
         } else {
-            cfg.scanners.malwarebazaar.api_key.trim().to_string()
-        };
+            own_tf_key.to_string()
+        },
+        otx: cfg.scanners.otx.effective_url(ScannerProvider::Otx),
+        otx_key: cfg.scanners.otx.api_key.trim().to_string(),
+    };
 
-        let mut pivot_hits: Vec<Value> = Vec::new();
-        for term in &targets {
-            let mut req = client
-                .post(&tf_base)
-                .json(&json!({"query": "search_ioc", "search_term": term}));
-            if !abuse_key.is_empty() {
-                req = req.header("Auth-Key", &abuse_key);
-            }
-            if let Ok(resp) = req.send().await {
-                if resp.status().is_success() {
-                    if let Ok(j) = resp.json::<Value>().await {
-                        if j.get("query_status").and_then(|v| v.as_str()) == Some("ok") {
-                            if let Some(arr) = j.get("data").and_then(|v| v.as_array()) {
-                                for item in arr.iter().take(4) {
-                                    let fam = item
-                                        .get("malware_printable")
-                                        .or_else(|| item.get("malware"))
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("ThreatFox IOC");
-                                    let ttype = item.get("threat_type_desc").and_then(|v| v.as_str()).unwrap_or("");
-                                    pivot_hits.push(json!({
-                                        "source": "ThreatFox",
-                                        "ioc": term,
-                                        "malware": fam,
-                                        "threat_type": ttype,
-                                        "confidence": item.get("confidence_level"),
-                                    }));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Abuse.ch URLhaus host lookup (same Auth-Key!)
-            let mut ureq = client
-                .post("https://urlhaus-api.abuse.ch/v1/host/")
-                .form(&[("host", term.as_str())]);
-            if !abuse_key.is_empty() {
-                ureq = ureq.header("Auth-Key", &abuse_key);
-            }
-            if let Ok(resp) = ureq.send().await {
-                if resp.status().is_success() {
-                    if let Ok(j) = resp.json::<Value>().await {
-                        if j.get("query_status").and_then(|v| v.as_str()) == Some("ok") {
-                            let url_cnt = j.get("url_count").and_then(|v| v.as_u64()).unwrap_or(1);
-                            pivot_hits.push(json!({
-                                "source": "Abuse.ch URLhaus",
-                                "ioc": term,
-                                "malware": format!("URLhaus Malicious Host ({url_cnt} URLs)"),
-                                "threat_type": "malware_distribution",
-                            }));
-                        }
-                    }
-                }
-            }
+    let mut lookups: Vec<PivotLookup> = Vec::new();
+    if has_tf {
+        for h in &hosts {
+            lookups.push(PivotLookup::ThreatfoxIoc(h.clone()));
+            lookups.push(PivotLookup::UrlhausHost(h.clone()));
         }
-        for u in &urls {
-            let mut ureq = client
-                .post("https://urlhaus-api.abuse.ch/v1/url/")
-                .form(&[("url", u.as_str())]);
-            if !abuse_key.is_empty() {
-                ureq = ureq.header("Auth-Key", &abuse_key);
-            }
-            if let Ok(resp) = ureq.send().await {
-                if resp.status().is_success() {
-                    if let Ok(j) = resp.json::<Value>().await {
-                        if j.get("query_status").and_then(|v| v.as_str()) == Some("ok") {
-                            let threat = j.get("threat").and_then(|v| v.as_str()).unwrap_or("malware_download");
-                            pivot_hits.push(json!({
-                                "source": "Abuse.ch URLhaus",
-                                "ioc": u,
-                                "malware": format!("URLhaus Malicious URL ({threat})"),
-                                "threat_type": threat,
-                            }));
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some(tf_run) = bundle.results.iter_mut().find(|r| r.provider == ScannerProvider::Threatfox) {
-            if let Some(ref mut intel) = tf_run.intel {
-                intel.enrichment_notes.push(format!(
-                    "IOC Pivot checked {} contacted IP/domain/URL(s) across ThreatFox & URLhaus ({} hit(s)).",
-                    targets.len() + urls.len(),
-                    pivot_hits.len()
-                ));
-                if !pivot_hits.is_empty() {
-                    intel.found_in_db = true;
-                    let mut extra_vt = Map::new();
-                    for (i, hit) in pivot_hits.iter().enumerate() {
-                        let src = hit.get("source").and_then(|v| v.as_str()).unwrap_or("ThreatFox");
-                        let ioc = hit.get("ioc").and_then(|v| v.as_str()).unwrap_or("");
-                        let mal = hit.get("malware").and_then(|v| v.as_str()).unwrap_or("Malicious IOC");
-                        extra_vt.insert(
-                            format!("{src} Pivot #{}", i + 1),
-                            json!({"category": "malicious", "result": format!("{mal} [{ioc}]")}),
-                        );
-                    }
-                    let extra_cat = categorize_vt_results(&extra_vt);
-                    for (k, v) in extra_cat.buckets {
-                        intel.categorized_detections.buckets.entry(k.clone()).or_default().extend(v);
-                        let new_len = intel.categorized_detections.buckets.get(&k).map(|x| x.len()).unwrap_or(0);
-                        intel.categorized_detections.counts_by_bucket.insert(k, new_len);
-                    }
-                    intel.stats.malicious += pivot_hits.len() as u64;
-                    intel.stats.undetected = 0;
-                    if intel.popular_threat_label.is_none() {
-                        intel.popular_threat_label = pivot_hits[0]
-                            .get("malware")
-                            .and_then(|v| v.as_str())
-                            .map(|m| format!("C2 Pivot: {m}"));
-                    }
-                    if !intel.relationships.is_object() {
-                        intel.relationships = json!({});
-                    }
-                    if let Some(rel) = intel.relationships.as_object_mut() {
-                        rel.insert("pivoted_ioc_hits".into(), Value::Array(pivot_hits));
-                    }
-                    updated.push(ScannerProvider::Threatfox);
-                }
-            }
-        }
+        lookups.extend(urls.iter().cloned().map(PivotLookup::UrlhausUrl));
     }
-
-    // 2. AlienVault OTX IPv4 & Domain pivot
     if has_otx {
-        let otx_base = cfg.scanners.otx.effective_url(ScannerProvider::Otx);
-        let otx_key = cfg.scanners.otx.api_key.trim();
-        let mut otx_hits: Vec<Value> = Vec::new();
-        let mut otx_comments: Vec<Value> = Vec::new();
+        lookups.extend(hosts.iter().cloned().map(PivotLookup::OtxIndicator));
+    }
 
-        for term in &targets {
-            let kind = if is_ipv4_literal(term) { "IPv4" } else { "domain" };
-            let url = format!("{otx_base}/indicators/{kind}/{term}/general");
-            if let Ok(resp) = client
-                .get(&url)
-                .header("X-OTX-API-KEY", otx_key)
-                .send()
-                .await
-            {
-                if resp.status().is_success() {
-                    if let Ok(j) = resp.json::<Value>().await {
-                        let pcnt = j.pointer("/pulse_info/count").and_then(|v| v.as_u64()).unwrap_or(0);
-                        if pcnt > 0 {
-                            let top_pulse = j
-                                .pointer("/pulse_info/pulses/0/name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("OTX Threat Pulse");
-                            otx_hits.push(json!({
-                                "indicator": term,
-                                "type": kind,
-                                "pulse_count": pcnt,
-                                "top_pulse": top_pulse,
-                            }));
-                            otx_comments.push(json!({
-                                "date": j.pointer("/pulse_info/pulses/0/created").and_then(|v| v.as_str()).unwrap_or(""),
-                                "text": format!("OTX {kind} Pivot ({term}): {pcnt} pulse(s) — {top_pulse}"),
-                            }));
-                        }
-                    }
-                }
+    // Run the lookups side by side, a few at a time to stay polite to the free APIs.
+    let limit = Arc::new(tokio::sync::Semaphore::new(6));
+    let mut tasks = tokio::task::JoinSet::new();
+    for (idx, lookup) in lookups.into_iter().enumerate() {
+        let (client, endpoints, limit) = (client.clone(), endpoints.clone(), limit.clone());
+        let is_otx = matches!(lookup, PivotLookup::OtxIndicator(_));
+        tasks.spawn(async move {
+            let _slot = limit.acquire_owned().await;
+            (idx, is_otx, run_pivot_lookup(client, endpoints, lookup).await)
+        });
+    }
+    let mut replies: Vec<(usize, bool, Vec<Value>)> = Vec::new();
+    while let Some(done) = tasks.join_next().await {
+        replies.extend(done.ok());
+    }
+    replies.sort_by_key(|(idx, _, _)| *idx);
+    let (otx, abuse): (Vec<_>, Vec<_>) = replies.into_iter().partition(|(_, is_otx, _)| *is_otx);
+    let flatten = |list: Vec<(usize, bool, Vec<Value>)>| list.into_iter().flat_map(|(_, _, h)| h).collect();
+    let (otx_hits, abuse_hits): (Vec<Value>, Vec<Value>) = (flatten(otx), flatten(abuse));
+
+    let mut updated = Vec::new();
+    for run in &mut bundle.results {
+        let provider = run.provider;
+        let Some(intel) = run.intel.as_mut() else { continue };
+        if has_tf && provider == ScannerProvider::Threatfox {
+            set_pivot_note(
+                intel,
+                format!(
+                    "IOC Pivot checked {} contacted IP/domain/URL(s) across ThreatFox & URLhaus ({} hit(s)).",
+                    hosts.len() + urls.len(),
+                    abuse_hits.len()
+                ),
+            );
+            let new_hits = merge_pivot_hits(intel, abuse_hits.clone(), "malicious", |h| {
+                (
+                    hit_str(h, "source").to_string(),
+                    format!("{} [{}]", hit_str(h, "malware"), hit_str(h, "ioc")),
+                )
+            });
+            if let Some(first) = new_hits.first() {
+                intel
+                    .popular_threat_label
+                    .get_or_insert_with(|| format!("C2 Pivot: {}", hit_str(first, "malware")));
+                updated.push(provider);
             }
-        }
-
-        if let Some(otx_run) = bundle.results.iter_mut().find(|r| r.provider == ScannerProvider::Otx) {
-            if let Some(ref mut intel) = otx_run.intel {
-                intel.enrichment_notes.push(format!(
+        } else if has_otx && provider == ScannerProvider::Otx {
+            set_pivot_note(
+                intel,
+                format!(
                     "IOC Pivot checked {} contacted IP/domain(s) on AlienVault OTX ({} with pulses).",
-                    targets.len(),
+                    hosts.len(),
                     otx_hits.len()
-                ));
-                if !otx_hits.is_empty() {
-                    intel.found_in_db = true;
-                    let mut extra_vt = Map::new();
-                    for (i, hit) in otx_hits.iter().enumerate() {
-                        let ind = hit.get("indicator").and_then(|v| v.as_str()).unwrap_or("");
-                        let pcnt = hit.get("pulse_count").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let tp = hit.get("top_pulse").and_then(|v| v.as_str()).unwrap_or("");
-                        extra_vt.insert(
-                            format!("OTX Pivot #{}", i + 1),
-                            json!({"category": "suspicious", "result": format!("{ind}: {pcnt} pulse(s) — {tp}")}),
-                        );
-                    }
-                    let extra_cat = categorize_vt_results(&extra_vt);
-                    for (k, v) in extra_cat.buckets {
-                        intel.categorized_detections.buckets.entry(k.clone()).or_default().extend(v);
-                        let new_len = intel.categorized_detections.buckets.get(&k).map(|x| x.len()).unwrap_or(0);
-                        intel.categorized_detections.counts_by_bucket.insert(k, new_len);
-                    }
-                    intel.stats.suspicious += otx_hits.len() as u64;
-                    intel.community_comments.extend(otx_comments);
-                    if intel.popular_threat_label.is_none() {
-                        intel.popular_threat_label = Some(format!(
-                            "IP/Domain Pivot: {} indicator(s) in OTX pulses",
-                            otx_hits.len()
-                        ));
-                    }
-                    if !intel.relationships.is_object() {
-                        intel.relationships = json!({});
-                    }
-                    if let Some(rel) = intel.relationships.as_object_mut() {
-                        rel.insert("pivoted_ioc_hits".into(), Value::Array(otx_hits));
-                    }
-                    updated.push(ScannerProvider::Otx);
+                ),
+            );
+            let describe = |h: &Value| {
+                let pulses = h.get("pulse_count").and_then(|v| v.as_u64()).unwrap_or(0);
+                format!("{pulses} pulse(s) — {}", hit_str(h, "top_pulse"))
+            };
+            let new_hits = merge_pivot_hits(intel, otx_hits.clone(), "suspicious", |h| {
+                ("OTX".into(), format!("{}: {}", hit_str(h, "indicator"), describe(h)))
+            });
+            if !new_hits.is_empty() {
+                for h in &new_hits {
+                    intel.community_comments.push(json!({
+                        "date": hit_str(h, "created"),
+                        "text": format!(
+                            "OTX {} Pivot ({}): {}",
+                            hit_str(h, "type"), hit_str(h, "indicator"), describe(h)
+                        ),
+                    }));
                 }
+                let count = new_hits.len();
+                intel.popular_threat_label.get_or_insert_with(|| {
+                    format!("IP/Domain Pivot: {count} indicator(s) in OTX pulses")
+                });
+                updated.push(provider);
             }
         }
     }
-
     updated
 }
 
@@ -3242,11 +3552,12 @@ where
             .pointer("/data/0/id")
             .and_then(|v| v.as_str())
             .map(String::from);
-    } else if search_resp.status() == StatusCode::UNAUTHORIZED {
-        return Err(anyhow!("Tria.ge HTTP 401 Unauthorized — verify your API key."));
+    } else if search_resp.status() != StatusCode::NOT_FOUND {
+        return Err(api_failure("Tria.ge", search_resp).await);
     }
 
-    if sample_id.is_none() && allow_upload && size_bytes > 0 && size_bytes <= 100 * 1024 * 1024 {
+    let blocked = upload_blocked_reason("Tria.ge", 100, size_bytes, allow_upload);
+    if sample_id.is_none() && blocked.is_none() {
         status_cb(&format!(
             "Not in Tria.ge. Uploading ({:.2} MB) for sandbox detonation...",
             size_bytes as f64 / (1024.0 * 1024.0)
@@ -3275,7 +3586,8 @@ where
                 sample_id = Some(sid.to_string());
                 let start = Instant::now();
                 let poll_limit = resolve_timeout_secs(timeout_override, Some(180));
-                while poll_limit.map_or(true, |limit| start.elapsed().as_secs() < limit) {
+                let mut final_state: Option<String> = None;
+                while poll_limit.is_none_or(|limit| start.elapsed().as_secs() < limit) {
                     tokio::time::sleep(Duration::from_secs(10)).await;
                     status_cb(&format!(
                         "Tria.ge sandbox analyzing ({}s elapsed)...",
@@ -3291,11 +3603,19 @@ where
                             if let Ok(sj) = sr.json::<Value>().await {
                                 let st = sj.get("status").and_then(|v| v.as_str()).unwrap_or("");
                                 if st == "reported" || st == "failed" {
+                                    final_state = Some(st.to_string());
                                     break;
                                 }
                             }
                         }
                     }
+                }
+                match final_state.as_deref() {
+                    Some("failed") => notes.push("Tria.ge could not run this file in its sandbox.".into()),
+                    None => notes.push(
+                        "Tria.ge is still analyzing the uploaded file. Scan again in 1-2 minutes for the result.".into(),
+                    ),
+                    _ => {}
                 }
             }
         } else {
@@ -3371,11 +3691,7 @@ where
         found_in_db: found,
         uploaded_fresh,
         rescanned: false,
-        skipped_upload_reason: if !found && !allow_upload {
-            Some("Upload disabled (Hash-Only mode)".into())
-        } else {
-            None
-        },
+        skipped_upload_reason: if found || uploaded_fresh { None } else { blocked },
         stats: ScanStats {
             malicious: if mal > 0 { mal } else if score >= 7 { 1 } else { 0 },
             suspicious: if susp > 0 { susp } else if (4..7).contains(&score) { 1 } else { 0 },
@@ -3484,6 +3800,26 @@ async fn fetch_filescan_report(
         }
     }
     None
+}
+
+/// A FileScan.io flow holds one report per extracted file, keyed by random UUID.
+/// Use the report of the scanned file itself, not whichever UUID happens to sort first.
+fn pick_filescan_report<'a>(raw: &'a Value, sha256: &str) -> Option<&'a Value> {
+    let reports: Vec<&Value> = match raw.get("reports")? {
+        Value::Object(map) => map.values().collect(),
+        Value::Array(items) => items.iter().collect(),
+        _ => return None,
+    };
+    reports
+        .iter()
+        .copied()
+        .find(|r| {
+            ["/file/hash", "/file/sha256", "/resources/file/hash"]
+                .iter()
+                .filter_map(|p| r.pointer(p).and_then(|v| v.as_str()))
+                .any(|h| h.eq_ignore_ascii_case(sha256))
+        })
+        .or_else(|| reports.first().copied())
 }
 
 fn pick_latest_filescan_flow_id(reputation_json: &Value) -> Option<String> {
@@ -3826,11 +4162,12 @@ where
                 }
             }
         }
-    } else if rep_resp.status() == StatusCode::UNAUTHORIZED {
-        return Err(anyhow!("FileScan.io HTTP 401 Unauthorized — check your API key."));
+    } else if rep_resp.status() != StatusCode::NOT_FOUND {
+        return Err(api_failure("FileScan.io", rep_resp).await);
     }
 
-    if !found && allow_upload && size_bytes > 0 && size_bytes <= 100 * 1024 * 1024 {
+    let blocked = upload_blocked_reason("FileScan.io", 100, size_bytes, allow_upload);
+    if !found && blocked.is_none() {
         status_cb(&format!(
             "Not in FileScan.io. Uploading ({:.2} MB) for adaptive scan...",
             size_bytes as f64 / (1024.0 * 1024.0)
@@ -3859,7 +4196,7 @@ where
                 let start = Instant::now();
                 let poll_limit = resolve_timeout_secs(timeout_override, Some(240));
                 // Large PE files (50–100 MB) can take 2–3.5 minutes on FileScan.io's free tier
-                while poll_limit.map_or(true, |limit| start.elapsed().as_secs() < limit) {
+                while poll_limit.is_none_or(|limit| start.elapsed().as_secs() < limit) {
                     tokio::time::sleep(Duration::from_secs(7)).await;
                     status_cb(&format!(
                         "Polling FileScan.io adaptive scan ({}s elapsed)...",
@@ -3891,13 +4228,7 @@ where
     }
 
     // FileScan.io `/scan/{fid}/report` returns `reports` as a JSON object keyed by report UUID!
-    let first_report = raw
-        .get("reports")
-        .and_then(|v| {
-            v.as_object()
-                .and_then(|m| m.values().next())
-                .or_else(|| v.as_array().and_then(|a| a.first()))
-        });
+    let first_report = pick_filescan_report(&raw, sha256);
 
     let verdict_raw = first_report
         .and_then(|r| r.pointer("/finalVerdict/verdict"))
@@ -4092,11 +4423,7 @@ where
         found_in_db: found,
         uploaded_fresh,
         rescanned: false,
-        skipped_upload_reason: if !found && !allow_upload {
-            Some("Upload disabled (Hash-Only mode)".into())
-        } else {
-            None
-        },
+        skipped_upload_reason: if found || uploaded_fresh { None } else { blocked },
         stats: ScanStats {
             malicious: if is_mal { 1 } else { 0 },
             suspicious: if is_susp { 1 } else { 0 },
@@ -4441,9 +4768,7 @@ where
         req = req.header("Auth-Key", key);
     }
 
-    let resp = req.send().await?;
-    let raw: Value = resp.json().await?;
-    let found = raw.get("query_status").and_then(|v| v.as_str()) == Some("ok");
+    let (found, raw) = read_abusech_reply("ThreatFox", req.send().await?).await?;
     let first = raw.pointer("/data/0").cloned().unwrap_or_else(|| json!({}));
 
     let malware = first
@@ -4506,6 +4831,71 @@ where
     })
 }
 
+/// Newest installed Defender command-line scanner. Platform folders are versions such as
+/// `4.18.24090.11-0`, which have to be compared as numbers rather than as text.
+fn find_defender_cli() -> Option<PathBuf> {
+    fn version_key(path: &Path) -> Vec<u64> {
+        path.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default()
+            .split(['.', '-'])
+            .map(|p| p.parse().unwrap_or(0))
+            .collect()
+    }
+    let env_dir = |name: &str, default: &str| {
+        PathBuf::from(std::env::var_os(name).unwrap_or_else(|| default.into()))
+    };
+    let platform = env_dir("ProgramData", r"C:\ProgramData").join(r"Microsoft\Windows Defender\Platform");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(platform)
+        .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.join("MpCmdRun.exe").is_file()).collect())
+        .unwrap_or_default();
+    found.sort_by_key(|p| version_key(p));
+    found
+        .pop()
+        .map(|dir| dir.join("MpCmdRun.exe"))
+        .or_else(|| {
+            let p = env_dir("ProgramFiles", r"C:\Program Files").join(r"Windows Defender\MpCmdRun.exe");
+            p.is_file().then_some(p)
+        })
+}
+
+/// Read an MpCmdRun result: `Ok(Some(name))` = threat, `Ok(None)` = clean, `Err` = the scan did not run.
+/// MpCmdRun also exits with 2 when it fails (service disabled, access denied, another AV active),
+/// so the exit code alone cannot tell a detection from an error.
+fn parse_defender_output(exit_code: Option<i32>, stdout: &str, stderr: &str) -> Result<Option<String>> {
+    let named_threat = stdout.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        let value = value.trim();
+        (key.trim().eq_ignore_ascii_case("Threat") && !value.is_empty()).then(|| value.to_string())
+    });
+    if named_threat.is_some() {
+        return Ok(named_threat);
+    }
+    let all = format!("{stdout}\n{stderr}");
+    let low = all.to_lowercase();
+    if low.contains("found no threats") {
+        return Ok(None);
+    }
+    let failure = all
+        .lines()
+        .map(str::trim)
+        .find(|l| {
+            let l = l.to_lowercase();
+            l.contains("hr =") || l.contains("hr=") || l.contains("failed") || l.contains("error")
+        })
+        .map(|l| l.chars().take(200).collect::<String>());
+    match (exit_code, failure) {
+        (Some(0), None) => Ok(None),
+        // Localized Windows: no English text to match, but 2 without an error line means a detection.
+        (Some(2), None) if !stdout.trim().is_empty() => Ok(Some("Threat detected by Microsoft Defender".into())),
+        (code, detail) => Err(anyhow!(
+            "Windows Defender could not scan this file (exit {}): {}. Defender may be turned off or replaced by another antivirus.",
+            code.map_or("unknown".to_string(), |c| c.to_string()),
+            detail.unwrap_or_else(|| "no details reported".into())
+        )),
+    }
+}
+
 /// Local Windows Defender offline scan via MpCmdRun.exe (zero API key, read-only with -DisableRemediation).
 async fn scan_windows_defender<F>(
     filepath: &Path,
@@ -4526,32 +4916,8 @@ where
         format_timeout_label(timeout_secs),
     ));
 
-    let mp_exe = {
-        // Locate latest Defender platform MpCmdRun.exe, fallback to Program Files
-        let mut candidate: Option<PathBuf> = None;
-        if let Ok(pd) = std::env::var("ProgramData") {
-            let plat_dir = PathBuf::from(pd)
-                .join("Microsoft")
-                .join("Windows Defender")
-                .join("Platform");
-            if let Ok(rd) = std::fs::read_dir(&plat_dir) {
-                let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-                dirs.sort();
-                if let Some(latest) = dirs.last() {
-                    let exe = latest.join("MpCmdRun.exe");
-                    if exe.is_file() {
-                        candidate = Some(exe);
-                    }
-                }
-            }
-        }
-        candidate.unwrap_or_else(|| {
-            PathBuf::from(r"C:\Program Files\Windows Defender\MpCmdRun.exe")
-        })
-    };
-    if !mp_exe.is_file() {
-        return Err(anyhow!("MpCmdRun.exe not found on this Windows system."));
-    }
+    let mp_exe = find_defender_cli()
+        .ok_or_else(|| anyhow!("MpCmdRun.exe not found on this Windows system."))?;
     let mp_exe_str = mp_exe.display().to_string();
     let args = [
         "-Scan", "-ScanType", "3", "-File", &filepath.to_string_lossy(), "-DisableRemediation",
@@ -4563,24 +4929,9 @@ where
             timeout_secs.unwrap_or(0)
         ));
     }
+    let threat_name = parse_defender_output(exit_code, &stdout, &stderr)?;
     let exit_code = exit_code.unwrap_or(-1);
-
-    // MpCmdRun exit code: 0 = no threat found, 2 = threat found!
-    let mut threat_name: Option<String> = None;
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("Threat") {
-            if let Some((_, val)) = rest.split_once(':') {
-                let v = val.trim();
-                if !v.is_empty() {
-                    threat_name = Some(v.to_string());
-                    break;
-                }
-            }
-        }
-    }
-
-    let detected = exit_code == 2 || threat_name.is_some();
+    let detected = threat_name.is_some();
     let mut vt_like = Map::new();
     if detected {
         let lbl = threat_name
@@ -4599,7 +4950,7 @@ where
     Ok(ScanIntelligence {
         provider: "Local Windows Defender (Offline)".into(),
         sha256: sha256.to_string(),
-        web_url: format!("https://www.microsoft.com/en-us/wdsi/threats"),
+        web_url: "https://www.microsoft.com/en-us/wdsi/threats".into(),
         found_in_db: true,
         uploaded_fresh: false,
         rescanned: false,
@@ -4855,7 +5206,10 @@ async fn run_silent_tool(
     timeout_secs: Option<u64>,
 ) -> Result<(Option<i32>, String, String, bool)> {
     let mut cmd = Command::new(&exe);
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -5061,8 +5415,9 @@ where
     };
 
     let notes = vec![format!(
-        "Detect It Easy (offline): {} signatures identified ({} packer/protector/crypter hits) — File types: {}",
+        "Detect It Easy (offline): {} {} identified ({} packer/protector/crypter hits) — File types: {}",
         detections.len(),
+        if detections.len() == 1 { "signature" } else { "signatures" },
         packer_hits,
         if filetypes.is_empty() { "Unknown".into() } else { filetypes.join(", ") }
     )];
@@ -5318,7 +5673,7 @@ where
                 high_risk_count += 1;
                 vt_like.insert(
                     format!("capa: {}", rule_name),
-                    json!({"category": "malicious", "result": format!("[{ns}] {rule_name}")}),
+                    json!({"category": "suspicious", "result": format!("[{ns}] {rule_name}")}),
                 );
                 "high"
             } else if low_ns.contains("persistence")
@@ -5328,10 +5683,6 @@ where
                 || low_ns.contains("communication/http")
             {
                 susp_count += 1;
-                vt_like.insert(
-                    format!("capa: {}", rule_name),
-                    json!({"category": "suspicious", "result": format!("[{ns}] {rule_name}")}),
-                );
                 "medium"
             } else {
                 "info"
@@ -5387,7 +5738,8 @@ where
     let capa_ver = parsed
         .pointer("/meta/version")
         .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
+        .unwrap_or("unknown")
+        .trim_start_matches('v');
     let notes = vec![format!(
         "Mandiant capa v{capa_ver} (offline): {total_caps} capabilities matched ({high_risk_count} high-risk, {susp_count} medium-risk)"
     )];
@@ -5409,13 +5761,10 @@ where
         rescanned: false,
         skipped_upload_reason: None,
         stats: ScanStats {
-            malicious: high_risk_count,
-            suspicious: susp_count,
-            undetected: if high_risk_count == 0 && susp_count == 0 {
-                1
-            } else {
-                total_caps.saturating_sub((high_risk_count + susp_count) as usize) as u64
-            },
+            // Capabilities are leads for an analyst, not detections by an antivirus engine.
+            malicious: 0,
+            suspicious: high_risk_count,
+            undetected: u64::from(high_risk_count == 0),
             harmless: 0,
         },
         popular_threat_label: Some(label),
@@ -5426,7 +5775,7 @@ where
         times_submitted: None,
         tags: tags_set.into_iter().take(24).collect(),
         names_seen: vec![],
-        categorized_detections: categorize_vt_results(&vt_like),
+        categorized_detections: categorize_capabilities(&vt_like),
         sandbox_verdicts: json!({}),
         crowdsourced_yara: vec![],
         crowdsourced_ids: vec![],
@@ -5505,24 +5854,31 @@ where
         format_timeout_label(timeout_secs),
     ));
 
+    let target = filepath.to_string_lossy();
+    // FLOSS can only emulate Windows PE code. On ELF it extracts static strings.
+    let is_pe = magic.starts_with(b"MZ");
     let mut args = vec!["-q", "-j"];
     if large_file {
         args.push("--large-file");
     }
-    let target = filepath.to_string_lossy();
     args.extend(["--only", "static", "stack", "tight", "decoded", "--", &target]);
-    let output = run_silent_tool(floss_exe.clone(), args.into_iter().map(str::to_owned), timeout_secs).await?;
-    let analysis_limit = if output.3 {
-        Some("Full deobfuscation timed out. FLOSS extracted static strings only.")
-    } else if large_file && output.0 != Some(0) {
-        Some("Full deobfuscation failed. FLOSS extracted static strings only.")
+    let mut analysis_limit = (!is_pe)
+        .then_some("FLOSS deobfuscation only supports Windows PE files. Static strings were extracted.");
+    let output = if is_pe {
+        run_silent_tool(floss_exe.clone(), args.into_iter().map(str::to_owned), timeout_secs).await?
     } else {
-        None
+        (Some(0), String::new(), String::new(), false)
     };
+    if output.3 {
+        analysis_limit = Some("Full deobfuscation timed out. FLOSS extracted static strings only.");
+    } else if is_pe && (output.0 != Some(0) || !output.1.contains('{')) {
+        // Packed, .NET and damaged files make the emulation step fail while static strings still work.
+        analysis_limit = Some("Full deobfuscation failed. FLOSS extracted static strings only.");
+    }
     let static_only = analysis_limit.is_some();
     let fallback_timeout = resolve_offline_timeout_secs(profile, Some(120), timeout_override);
     let (exit_code, stdout, stderr, timed_out) = if static_only {
-        status_cb("Running FLOSS static string extraction after full deobfuscation could not finish…");
+        status_cb("Running FLOSS static string extraction…");
         let args = ["-q", "-j", "--only", "static", "--", &target].map(str::to_owned);
         run_silent_tool(floss_exe, args, fallback_timeout).await?
     } else {
@@ -5583,6 +5939,7 @@ where
     let mut ioc_hits: Vec<Value> = Vec::new();
     let mut vt_like = Map::new();
     let mut high_hits = 0u64;
+    let mut high_kinds: BTreeSet<String> = BTreeSet::new();
     let mut susp_hits = 0u64;
 
     for (kind, list) in [
@@ -5598,6 +5955,7 @@ where
                     let desc = entry.description.as_str();
                     matched_high = true;
                     high_hits += 1;
+                    high_kinds.insert(desc.to_string());
                     ioc_hits.push(json!({
                         "severity": "HIGH",
                         "source": kind,
@@ -5639,7 +5997,8 @@ where
     let floss_ver = parsed
         .pointer("/metadata/version")
         .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
+        .unwrap_or("unknown")
+        .trim_start_matches('v');
 
     let label = if static_only {
         format!("{} static strings extracted", static_strings.len())
@@ -5648,7 +6007,7 @@ where
     } else if susp_hits > 0 {
         format!("{susp_hits} hidden URLs ({total_deob} deobfuscated strings)")
     } else {
-        format!("{total_deob} hidden strings (0 malicious IOCs)")
+        format!("{total_deob} hidden string{} (0 malicious IOCs)", if total_deob == 1 { "" } else { "s" })
     };
 
     let mut notes = vec![format!(
@@ -5671,7 +6030,8 @@ where
         rescanned: false,
         skipped_upload_reason: None,
         stats: ScanStats {
-            malicious: high_hits,
+            // One hit per kind of indicator, so 50 copies of one string do not look like 50 detections.
+            malicious: high_kinds.len() as u64,
             suspicious: susp_hits,
             undetected: if !static_only && high_hits == 0 && susp_hits == 0 { 1 } else { 0 },
             harmless: 0,
@@ -5716,6 +6076,102 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadefender_sandbox_verdict_is_named() {
+        let report = json!({"scan_results": {"sandbox_scan_details": {
+            "MetaDefender Sandbox": {"verdict": "LIKELY_MALICIOUS"}
+        }}});
+        let (verdicts, threat) = metadefender_sandbox(&report);
+        assert_eq!(threat.as_deref(), Some("LIKELY_MALICIOUS"));
+        assert_eq!(verdicts["MetaDefender Sandbox"]["category"], "malicious");
+        assert_eq!(metadefender_sandbox(&json!({})).1, None);
+    }
+
+    #[test]
+    fn defender_errors_are_never_reported_as_clean_or_infected() {
+        let threat = "Scan starting...\nThreat                  : Trojan:Win32/Wacatac.B!ml\nResources : 1 total";
+        assert_eq!(
+            parse_defender_output(Some(2), threat, "").unwrap().as_deref(),
+            Some("Trojan:Win32/Wacatac.B!ml")
+        );
+        let clean = "Scan starting...\nScan finished.\nScanning C:\\a.exe found no threats.";
+        assert_eq!(parse_defender_output(Some(0), clean, "").unwrap(), None);
+        let failed = "Scan starting...\nCmdTool: Failed with hr = 0x800106ba. Check C:\\x\\MpCmdRun.log";
+        let err = parse_defender_output(Some(2), failed, "").unwrap_err().to_string();
+        assert!(err.contains("0x800106ba"), "{err}");
+        assert!(parse_defender_output(Some(1), "", "").is_err());
+        assert!(parse_defender_output(None, "", "").is_err());
+    }
+
+    #[test]
+    fn abusech_auth_problems_are_errors_not_clean_results() {
+        assert!(parse_abusech_reply("MB", 200, r#"{"query_status":"ok","data":[{}]}"#).unwrap().0);
+        assert!(!parse_abusech_reply("MB", 200, r#"{"query_status":"hash_not_found"}"#).unwrap().0);
+        assert!(!parse_abusech_reply("TF", 200, r#"{"query_status":"no_result"}"#).unwrap().0);
+        for body in [r#"{"query_status":"unknown_auth_key"}"#, r#"{"query_status":"illegal_hash"}"#, "{}", "<html>"] {
+            assert!(parse_abusech_reply("MB", 200, body).is_err(), "{body}");
+        }
+        let e = parse_abusech_reply("MB", 401, r#"{"query_status":"missing_auth_key"}"#).unwrap_err();
+        assert!(e.to_string().contains("401") && e.to_string().contains("missing auth key"), "{e}");
+    }
+
+    #[test]
+    fn pivot_host_filter_uses_real_host_boundaries() {
+        for benign in ["10.0.0.5", "192.168.1.1", "8.8.8.8", "6.0.0.0", "crl.microsoft.com",
+                       "http://www.w3.org/2001/XMLSchema", "localhost", "http://127.0.0.1:8080/x"] {
+            assert!(is_benign_pivot_host(benign), "{benign}");
+        }
+        for suspect in ["110.45.10.7", "microsoft.com.evil.ru", "evil-microsoft.com",
+                        "http://microsoft.com@evil.ru/payload", "45.10.127.9", "http://evil.ru/?u=microsoft.com"] {
+            assert!(!is_benign_pivot_host(suspect), "{suspect}");
+        }
+        assert_eq!(extract_host_from_url("http://a:b@Evil.ru:81/x").as_deref(), Some("evil.ru"));
+        assert!(is_shared_hosting("raw.githubusercontent.com"));
+        assert!(!is_shared_hosting("phix.com"), "must not match x.com");
+    }
+
+    #[test]
+    fn repeated_pivots_do_not_count_hits_twice() {
+        let mut intel = ScanIntelligence { stats: ScanStats { undetected: 1, ..Default::default() }, ..Default::default() };
+        let lookup = PivotLookup::UrlhausHost("evil.ru".into());
+        let hits = parse_pivot_reply(&lookup, &json!({"query_status": "ok", "url_count": "12"}));
+        assert!(hit_str(&hits[0], "malware").contains("12 URLs"));
+        let label = |h: &Value| ("URLhaus".to_string(), hit_str(h, "malware").to_string());
+        assert_eq!(merge_pivot_hits(&mut intel, hits.clone(), "malicious", label).len(), 1);
+        assert!(merge_pivot_hits(&mut intel, hits, "malicious", label).is_empty());
+        assert_eq!((intel.stats.malicious, intel.stats.undetected), (1, 0));
+        assert_eq!(intel.relationships["pivoted_ioc_hits"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn capability_names_are_not_mistaken_for_malware_labels() {
+        assert_eq!(classify_av_label("not-a-virus:HEUR:Downloader.Win32.Generic"), "crack_hacktool_pua");
+        let mut m = Map::new();
+        m.insert("capa: log keystrokes".into(), json!({"category": "suspicious", "result": "[collection/keylog] log keystrokes via polling"}));
+        let c = categorize_capabilities(&m);
+        assert_eq!(c.counts_by_bucket["high_severity_malware"], 0);
+        assert_eq!(c.counts_by_bucket["other_detection"], 1);
+    }
+
+    #[test]
+    fn filescan_uses_the_report_of_the_scanned_file() {
+        let raw = json!({"reports": {
+            "aaa": {"file": {"hash": "11"}, "finalVerdict": {"verdict": "MALICIOUS"}},
+            "bbb": {"file": {"hash": "FF"}, "finalVerdict": {"verdict": "NO_THREAT"}}}});
+        assert_eq!(pick_filescan_report(&raw, "ff").unwrap()["finalVerdict"]["verdict"], "NO_THREAT");
+        assert_eq!(pick_filescan_report(&raw, "zz").unwrap()["finalVerdict"]["verdict"], "MALICIOUS");
+        assert!(pick_filescan_report(&json!({}), "ff").is_none());
+    }
+
+    #[test]
+    fn uploads_are_explained_when_blocked() {
+        assert!(upload_blocked_reason("X", 100, 5, true).is_none());
+        assert!(upload_blocked_reason("X", 100, 5, false).is_some());
+        assert!(upload_blocked_reason("X", 100, 0, true).is_some());
+        assert!(upload_blocked_reason("X", 100, 101 << 20, true).unwrap().contains("100 MB"));
+        assert_eq!(percent_encode_header("a b é.exe"), "a b %C3%A9.exe");
+    }
 
     #[test]
     fn offline_timeout_scales_with_file_size_and_allows_overrides() {
