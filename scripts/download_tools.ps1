@@ -29,11 +29,20 @@ function Get-LatestGitHubAsset($Repo, $Pattern) {
     return $asset
 }
 
+# Downloads an asset and compares it with the SHA-256 GitHub recorded when it was uploaded.
+function Save-GitHubAsset($Asset, $OutFile) {
+    if ($Asset.digest -notmatch '^sha256:[0-9a-f]{64}$') { throw "GitHub lists no SHA-256 for $($Asset.name)" }
+    Invoke-WebRequest -UseBasicParsing -Uri $Asset.browser_download_url -OutFile $OutFile
+    if ("sha256:$((Get-FileHash -LiteralPath $OutFile -Algorithm SHA256).Hash)" -ne $Asset.digest) {
+        throw "$OutFile does not match its SHA-256, so it was not used. Run this again."
+    }
+}
+
 # 1. Detect It Easy (Windows x64)
 Write-Host "[1/4] Fetching Detect It Easy (horsicq/DIE-engine)..." -ForegroundColor Cyan
 $dieAsset = Get-LatestGitHubAsset "horsicq/DIE-engine" "die_win64_.*\.zip$"
 $dieZip = Join-Path $ToolsDir $dieAsset.name
-Invoke-WebRequest -Uri $dieAsset.browser_download_url -OutFile $dieZip
+Save-GitHubAsset $dieAsset $dieZip
 $dieDir = Join-Path $ToolsDir "die"
 if (Test-Path $dieDir) { Remove-Item -Recurse -Force $dieDir }
 Expand-Archive -Path $dieZip -DestinationPath $dieDir -Force
@@ -44,7 +53,7 @@ Write-Host "      Installed -> $dieDir\diec.exe" -ForegroundColor Green
 Write-Host "[2/4] Fetching Mandiant FLARE capa (mandiant/capa)..." -ForegroundColor Cyan
 $capaAsset = Get-LatestGitHubAsset "mandiant/capa" "windows\.zip$"
 $capaZip = Join-Path $ToolsDir $capaAsset.name
-Invoke-WebRequest -Uri $capaAsset.browser_download_url -OutFile $capaZip
+Save-GitHubAsset $capaAsset $capaZip
 $capaTmp = Join-Path $ToolsDir "capa_tmp"
 Expand-Archive -Path $capaZip -DestinationPath $capaTmp -Force
 $capaExe = Get-ChildItem -Path $capaTmp -Filter "capa.exe" -Recurse | Select-Object -First 1
@@ -57,7 +66,7 @@ Write-Host "      Installed -> $ToolsDir\capa.exe" -ForegroundColor Green
 Write-Host "[3/4] Fetching Mandiant FLARE FLOSS (mandiant/flare-floss)..." -ForegroundColor Cyan
 $flossAsset = Get-LatestGitHubAsset "mandiant/flare-floss" "windows\.zip$"
 $flossZip = Join-Path $ToolsDir $flossAsset.name
-Invoke-WebRequest -Uri $flossAsset.browser_download_url -OutFile $flossZip
+Save-GitHubAsset $flossAsset $flossZip
 $flossTmp = Join-Path $ToolsDir "floss_tmp"
 Expand-Archive -Path $flossZip -DestinationPath $flossTmp -Force
 $flossExe = Get-ChildItem -Path $flossTmp -Filter "floss.exe" -Recurse | Select-Object -First 1
@@ -70,7 +79,7 @@ Write-Host "      Installed -> $ToolsDir\floss.exe" -ForegroundColor Green
 Write-Host "[4/4] Fetching YARA-Forge Core Ruleset (YARAHQ/yara-forge)..." -ForegroundColor Cyan
 $yfAsset = Get-LatestGitHubAsset "YARAHQ/yara-forge" "yara-forge-rules-core\.zip$"
 $yfZip = Join-Path $RulesDir $yfAsset.name
-Invoke-WebRequest -Uri $yfAsset.browser_download_url -OutFile $yfZip
+Save-GitHubAsset $yfAsset $yfZip
 $yfTmp = Join-Path $RulesDir "yara_forge_tmp"
 Expand-Archive -Path $yfZip -DestinationPath $yfTmp -Force
 $yarFile = Get-ChildItem -Path $yfTmp -Filter "*.yar" -Recurse | Select-Object -First 1
