@@ -1,4 +1,4 @@
-CrackOrTrap 5.2.0 for Windows 10 and 11 (64-bit)
+CrackOrTrap 5.2.1 for Windows 10 and 11 (64-bit)
 
 1. Extract the entire ZIP to a folder you can write to.
 2. Open CrackOrTrap.exe inside the extracted CrackOrTrap folder.
