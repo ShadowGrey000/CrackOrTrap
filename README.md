@@ -217,4 +217,7 @@ Static PE-import scorers evaluate Windows API imports without executing the app 
 ---
 
 ## License
-See [personal use terms](LICENSE) and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+
+Copyright © 2026 ShadowGrey000. All Rights Reserved. Free for personal, non-commercial use. See [LICENSE](LICENSE) for details.
+
+See [third-party licenses](THIRD_PARTY_LICENSES.md) for bundled components.
