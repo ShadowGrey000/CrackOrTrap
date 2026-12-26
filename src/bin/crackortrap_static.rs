@@ -364,7 +364,11 @@ fn analyze_archive(filepath: &Path, magic: &[u8], ext: &str) -> Option<ArchiveAn
 
             for i in 0..total {
                 if let Ok(entry) = archive.by_index_raw(i) {
-                    let name = entry.name().to_string();
+                    // A name that cannot be decoded is still listed, so it cannot hide a file from the report.
+                    let name = match entry.name() {
+                        Ok(name) => name.into_owned(),
+                        Err(_) => String::from_utf8_lossy(entry.name_raw()).into_owned(),
+                    };
                     if entry.encrypted() {
                         encrypted += 1;
                     }
@@ -1537,6 +1541,39 @@ mod tests {
         assert!(parsed.suspicious_indicators.iter().any(|i| i.contains("PowerShell")));
         assert!(parsed.suspicious_indicators.iter().any(|i| i.contains("Base64")));
         assert!(parsed.suspicious_indicators.iter().any(|i| i.contains("HTTPS")));
+    }
+
+    #[test]
+    fn zip_entry_with_an_undecodable_name_is_reported() {
+        // One empty stored file, flagged as UTF-8 but named with a byte that is not.
+        let name = b"evil\xff.exe";
+        let fields = |out: &mut Vec<u8>| {
+            out.extend([20, 0, 0, 0x08]); // version needed, flags: UTF-8 name
+            out.extend([0; 18]); // method, time, date, CRC and both sizes
+            out.extend([name.len() as u8, 0, 0, 0]); // name and extra field lengths
+        };
+        let mut zip = b"PK\x03\x04".to_vec();
+        fields(&mut zip);
+        zip.extend(name);
+        let directory = zip.len();
+        zip.extend(b"PK\x01\x02\x14\x00");
+        fields(&mut zip);
+        zip.extend([0; 14]); // comment length, disk, attributes and header offset
+        zip.extend(name);
+        let size = zip.len() - directory;
+        zip.extend(b"PK\x05\x06\0\0\0\0\x01\0\x01\0");
+        zip.extend((size as u32).to_le_bytes());
+        zip.extend((directory as u32).to_le_bytes());
+        zip.extend([0, 0]);
+
+        let path = std::env::temp_dir().join(format!("cot_zip_name_{}.zip", std::process::id()));
+        std::fs::write(&path, &zip).unwrap();
+        let report = analyze_archive(&path, b"PK\x03\x04", ".zip");
+        std::fs::remove_file(&path).unwrap();
+        let report = report.expect("the archive should open");
+        assert_eq!(report.total_entries, 1);
+        assert_eq!(report.risky_nested_files.len(), 1);
+        assert!(report.risky_nested_files[0].ends_with(".exe"));
     }
 
     #[test]
