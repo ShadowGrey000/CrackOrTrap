@@ -10,17 +10,25 @@ Designed to separate **real non-crack malware** (infostealers, RATs, C2, persist
 
 ---
 
-## One-command installation (Windows x64)
+## Install (Windows x64)
 
-This downloads v5.2.2-r1, checks its SHA-256 hash and extracts it into `CrackOrTrap-v5.2.2-r1` in your home folder. It stops if that folder already exists.
-
-**Windows PowerShell**
+Paste this into PowerShell:
 
 ```powershell
-& { $ErrorActionPreference="Stop"; $d="$HOME/CrackOrTrap-v5.2.2-r1"; $z=[IO.Path]::GetTempFileName(); try { curl.exe -fLsS "https://github.com/ShadowGrey000/CrackOrTrap/releases/download/v5.2.2-r1/CrackOrTrap-5.2.2-windows-x64.zip" -o $z; if ($LASTEXITCODE -or (Get-FileHash -LiteralPath $z).Hash -ne "8729afdecaf5040fbe761a9497d1a23faf736d3ce3d1e89ea6c8102c54b82b9e") { throw "Download or checksum failed" }; New-Item -ItemType Directory -Path $d | Out-Null; tar.exe -xf $z -C $d; if ($LASTEXITCODE) { throw "Extraction failed" }; Invoke-Item -LiteralPath "$d/CrackOrTrap" } finally { Remove-Item -LiteralPath $z } }
+irm https://raw.githubusercontent.com/ShadowGrey000/CrackOrTrap/main/install.ps1 | iex
 ```
 
-Open `CrackOrTrap.exe` in the folder that opens. Keep the other files alongside it.
+It downloads the latest release, checks its SHA-256 hash, installs it in `%LOCALAPPDATA%\Programs\CrackOrTrap` and adds a Start menu entry. No administrator access is needed. It asks if you want CrackOrTrap in the **Send to** menu of files.
+
+Run it again to update. Your settings, API keys and reports are kept, also when you uninstall.
+
+**Uninstall** on Windows:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ShadowGrey000/CrackOrTrap/main/install.ps1))) -Uninstall
+```
+
+Without a command: download the ZIP from the [latest release](https://github.com/ShadowGrey000/CrackOrTrap/releases/latest), extract all of it and keep the files together.
 
 ## Screenshots
 
