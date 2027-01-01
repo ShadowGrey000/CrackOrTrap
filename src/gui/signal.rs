@@ -1709,7 +1709,7 @@ mod tests {
     fn history_loads_folder_audits_cancelled_and_failed_scans_and_renders_actions() {
         use crate::ai_analyst::build_incomplete_analysis;
         use crate::config::{AiApiProfile, AiProvider};
-        use crate::gui::{load_scan_history, minimal_local_report, HistoryKind};
+        use crate::gui::{history::load_scan_history, scan_flow::minimal_local_report, HistoryKind};
         use crate::reporter::{
             allocate_batch_dir, save_batch_audit, save_reports_with_status,
             BatchItemPersistedStatus, SavedBatchAudit, SavedBatchItem, ScanResumeState,

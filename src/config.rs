@@ -130,6 +130,14 @@ impl ScannerProvider {
         )
     }
 
+    /// True when the service can receive the file itself, not only its hash.
+    pub fn can_upload(&self) -> bool {
+        matches!(
+            self,
+            Self::Virustotal | Self::Metadefender | Self::HybridAnalysis | Self::Triage | Self::Filescan
+        )
+    }
+
     pub fn default_offline_timeout_label(&self) -> &'static str {
         match self {
             Self::WindowsDefender => "Default (Unlimited)",
@@ -920,6 +928,21 @@ pub struct Preferences {
     pub single_scan_limit: SingleScanLimitChoice,
     #[serde(default = "default_single_scan_custom_secs")]
     pub single_scan_custom_secs: u64,
+    /// The user agreed that files may be uploaded. Until then the app asks before the first upload.
+    #[serde(default)]
+    pub upload_consent: bool,
+    /// Flash the taskbar button and play a sound when a scan ends in the background.
+    #[serde(default = "default_true")]
+    pub notify_when_done: bool,
+    /// Look for a new app version and new YARA-Forge rules once a day.
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
+    /// Unix time of the last successful update check.
+    #[serde(default)]
+    pub last_update_check: i64,
+    /// Check new files in the Downloads folder (hash lookups and local analysis, never an upload).
+    #[serde(default)]
+    pub watch_downloads: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -997,6 +1020,11 @@ impl Default for Preferences {
             enable_local_pe_yarax: true,
             single_scan_limit: SingleScanLimitChoice::Unlimited,
             single_scan_custom_secs: 600,
+            upload_consent: false,
+            notify_when_done: true,
+            check_updates: true,
+            last_update_check: 0,
+            watch_downloads: false,
         }
     }
 }
@@ -1419,7 +1447,6 @@ pub fn is_encrypted_backup_file(path: &Path) -> bool {
 }
 
 pub struct AppPaths {
-    #[allow(dead_code)]
     pub root_dir: PathBuf,
     pub config_path: PathBuf,
     pub rules_dir: PathBuf,
@@ -1427,6 +1454,11 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
+    /// Outside `reports`, so clearing old reports never touches quarantined files.
+    pub fn quarantine_dir(&self) -> PathBuf {
+        self.root_dir.join("quarantine")
+    }
+
     pub fn resolve() -> Self {
         let exe_dir = env::current_exe()
             .ok()

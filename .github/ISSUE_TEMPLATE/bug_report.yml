@@ -1,0 +1,29 @@
+name: Something does not work
+description: A wrong verdict, a scanner that fails, or a problem with the app
+labels: [bug]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What is wrong?
+      description: What did you do, what happened, and what did you expect? A screenshot helps. Hide API keys and private paths first.
+    validations:
+      required: true
+  - type: input
+    id: hash
+    attributes:
+      label: SHA-256 of the file
+      description: Only for a wrong verdict. Please do not attach the file itself.
+  - type: textarea
+    id: log
+    attributes:
+      label: Scan log
+      description: The lines around the error from the Scan log or the scanner's tab.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: App and Windows version
+      placeholder: CrackOrTrap 5.3.0, Windows 11
+    validations:
+      required: true

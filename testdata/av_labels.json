@@ -1,0 +1,9 @@
+{
+  "HackTool:Win32/Crack!MTB": "crack_hacktool_pua",
+  "not-a-virus:RiskTool.Win32.Patcher.gen": "crack_hacktool_pua",
+  "TrojanSpy:Win32/LummaStealer!MTB": "high_severity_malware",
+  "Trojan.PWS.RedLine.Gen": "high_severity_malware",
+  "RiskWare.CoinMiner.XMRig": "high_severity_malware",
+  "win/malicious_confidence_90% (W)": "generic_heuristic_ai",
+  "Win32:Themida-packed [Cryp]": "packer_obfuscator"
+}

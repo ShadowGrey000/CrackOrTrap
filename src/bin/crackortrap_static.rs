@@ -3,6 +3,8 @@
 //! Authenticode checks, IOC extraction, and VirusTotal YARA-X scanning,
 //! loading all indicator rules dynamically from `rules/indicators.toml` and `rules/*.yar`.
 
+#[path = "../file_compare.rs"]
+mod file_compare;
 #[path = "../rules_data.rs"]
 mod rules_data;
 #[path = "../static_types.rs"]
@@ -1375,6 +1377,8 @@ fn analyze_file(filepath: &Path, rules_dir: &Path, deep_pe_yarax: bool) -> Resul
         lnk_analysis,
         ioc_strings,
         yarax,
+        origin: None,
+        comparison: None,
     })
 }
 
@@ -1382,6 +1386,7 @@ fn run_cli() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mut rules_dir: Option<PathBuf> = None;
     let mut hash_only = false;
+    let mut original: Option<PathBuf> = None;
     let mut target: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
@@ -1394,20 +1399,27 @@ fn run_cli() -> Result<()> {
                 rules_dir = Some(PathBuf::from(next));
             }
             "--hash-only" => hash_only = true,
+            "--compare" => {
+                let next = args.next().ok_or_else(|| anyhow!("--compare requires the original file"))?;
+                original = Some(PathBuf::from(next));
+            }
             _ if target.is_none() => target = Some(PathBuf::from(arg)),
             _ => return Err(anyhow!("Unexpected argument: {s}")),
         }
     }
 
     let filepath = target.ok_or_else(|| {
-        anyhow!("Usage: crackortrap-static [--rules-dir <dir>] [--hash-only] <filepath>")
+        anyhow!("Usage: crackortrap-static [--rules-dir <dir>] [--hash-only] [--compare <original>] <filepath>")
     })?;
     let rules_dir = rules_dir.unwrap_or_else(|| PathBuf::from("rules"));
-    let report = analyze_file(&filepath, &rules_dir, !hash_only)?;
+    let reply = match original {
+        Some(original) => serde_json::to_vec(&file_compare::compare_files(&filepath, &original, &rules_dir)?)?,
+        None => serde_json::to_vec(&analyze_file(&filepath, &rules_dir, !hash_only)?)?,
+    };
 
     let stdout = io::stdout();
     let mut lock = stdout.lock();
-    serde_json::to_writer(&mut lock, &report)?;
+    lock.write_all(&reply)?;
     lock.flush()?;
     Ok(())
 }

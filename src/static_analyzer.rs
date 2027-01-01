@@ -7,22 +7,21 @@ pub use crate::static_types::*;
 
 use crate::scanner::{find_bundled_tool, ScannerChild};
 use anyhow::{anyhow, Context, Result};
+use std::ffi::OsStr;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
-fn run_static_worker(
+/// Run the worker and decode its JSON reply. `None` when the user skipped it.
+fn run_static_worker<T: serde::de::DeserializeOwned>(
     worker_exe: &Path,
-    filepath: &Path,
-    rules_dir: &Path,
+    args: &[&OsStr],
     checkpoint: &impl Fn() -> Result<bool>,
-) -> Result<Option<LocalStaticReport>> {
+) -> Result<Option<T>> {
     let mut cmd = Command::new(worker_exe);
-    cmd.arg("--rules-dir")
-        .arg(rules_dir)
-        .arg(filepath)
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -86,9 +85,17 @@ fn run_static_worker(
         ));
     }
 
-    let report: LocalStaticReport = serde_json::from_slice(&stdout)
-        .context("Failed decoding JSON output from crackortrap-static worker")?;
-    Ok(Some(report))
+    serde_json::from_slice(&stdout)
+        .map(Some)
+        .context("Failed decoding JSON output from crackortrap-static worker")
+}
+
+/// Compare a file with the clean original it is said to be based on. Both are only read.
+pub fn compare_with_original(filepath: &Path, original: &Path, rules_dir: &Path) -> Result<FileComparison> {
+    let worker = find_bundled_tool("crackortrap-static.exe")
+        .context("tools/crackortrap-static.exe is missing, so files cannot be compared")?;
+    let args = ["--rules-dir".as_ref(), rules_dir.as_os_str(), "--compare".as_ref(), original.as_os_str(), filepath.as_os_str()];
+    run_static_worker(&worker, &args, &|| Ok(true))?.context("The comparison was stopped")
 }
 
 pub fn run_local_static_analysis_controlled(
@@ -97,9 +104,20 @@ pub fn run_local_static_analysis_controlled(
     deep_pe_yarax: bool,
     checkpoint: impl Fn() -> Result<bool>,
 ) -> Result<(LocalStaticReport, bool)> {
+    let (mut report, completed) = analyze(filepath, rules_dir, deep_pe_yarax, checkpoint)?;
+    report.origin = crate::origin::read(filepath);
+    Ok((report, completed))
+}
+
+fn analyze(
+    filepath: &Path,
+    rules_dir: &Path,
+    deep_pe_yarax: bool,
+    checkpoint: impl Fn() -> Result<bool>,
+) -> Result<(LocalStaticReport, bool)> {
     if deep_pe_yarax && checkpoint()? {
         if let Some(worker_exe) = find_bundled_tool("crackortrap-static.exe") {
-            match run_static_worker(&worker_exe, filepath, rules_dir, &checkpoint) {
+            match run_static_worker(&worker_exe, &["--rules-dir".as_ref(), rules_dir.as_os_str(), filepath.as_os_str()], &checkpoint) {
                 Ok(Some(report)) => return Ok((report, true)),
                 Err(err) => {
                     // Propagate cancellation, but never let a crashed worker sink the whole scan:

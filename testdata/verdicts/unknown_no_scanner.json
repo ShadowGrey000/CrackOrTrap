@@ -1,0 +1,67 @@
+{
+ "about": "No online scanner ran",
+ "accept": [
+  "INCONCLUSIVE"
+ ],
+ "local": {
+  "file_name": "file.exe",
+  "file_path": "file.exe",
+  "extension": ".exe",
+  "sha256": "",
+  "sha1": "",
+  "md5": "",
+  "size_bytes": 1048576,
+  "size_human": "1.00 MB",
+  "magic_hex": "",
+  "detected_format": "Windows PE executable (MZ)",
+  "overall_entropy": 6.4,
+  "authenticode": {
+   "Status": "NotSigned",
+   "IsOSBinary": false
+  },
+  "pe_analysis": {
+   "architecture": "x64",
+   "subsystem": "GUI",
+   "is_dll": false,
+   "is_dotnet": false,
+   "compile_time_utc": "",
+   "timestamp_anomaly": null,
+   "has_embedded_signature_table": false,
+   "tls_callbacks_present": false,
+   "total_imports": 120,
+   "imported_dll_count": 8,
+   "imported_dlls_sample": [
+    "KERNEL32.dll"
+   ],
+   "suspicious_api_imports": {},
+   "sections": [],
+   "rwx_sections": [],
+   "high_entropy_sections": [],
+   "packer_hints": [],
+   "likely_packed": false,
+   "overlay_size_bytes": 0,
+   "overlay_size_human": "0 B",
+   "overlay_ratio_percent": 0.0
+  },
+  "archive_analysis": null,
+  "lnk_analysis": null,
+  "ioc_strings": {
+   "scanned_partially": false,
+   "external_urls": [],
+   "external_ips": [],
+   "suspicious_string_hits": []
+  },
+  "yarax": {
+   "engine": "yara-x",
+   "available": true,
+   "rule_files": [],
+   "loaded_rule_count": 5000,
+   "matches": [],
+   "errors": []
+  }
+ },
+ "bundle": {
+  "sha256": "",
+  "results": []
+ }
+}

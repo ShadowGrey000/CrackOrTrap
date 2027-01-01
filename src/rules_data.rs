@@ -26,6 +26,15 @@ pub struct IndicatorsConfig {
     pub lnk: LnkRules,
     #[serde(default)]
     pub ioc: IocRules,
+    #[serde(default)]
+    pub prompt_injection: PromptInjectionRules,
+}
+
+/// Lowercase phrases that try to steer an AI instead of describing something.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PromptInjectionRules {
+    #[serde(default)]
+    pub phrases: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -207,6 +216,7 @@ mod tests {
         assert!(!ind.lnk.lolbins.is_empty());
         assert!(!ind.lnk.flags.is_empty());
         assert!(!ind.ioc.suspicious_patterns.is_empty());
+        assert!(!ind.prompt_injection.phrases.is_empty());
 
         let prompt = load_ai_system_prompt(Some(&dir));
         assert!(prompt.contains("RULES OF EVIDENCE"));

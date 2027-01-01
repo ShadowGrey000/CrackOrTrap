@@ -5,16 +5,24 @@
 
 mod ai_analyst;
 mod config;
+mod downloads;
 mod gui;
+mod origin;
+mod payload;
+mod prompt_data;
+mod quarantine;
 mod reporter;
+mod rule_verdict;
 mod rules_data;
 mod scan_control;
 mod scanner;
 mod static_analyzer;
 mod static_types;
 mod targets;
+mod updates;
+mod win;
 
-use ai_analyst::{build_incomplete_analysis, AiAnalyst};
+use ai_analyst::{build_compact_telemetry, build_incomplete_analysis, AiAnalyst};
 use anyhow::Result;
 use clap::Parser;
 use colored::Colorize;
@@ -26,6 +34,7 @@ use reporter::{
     generate_markdown_report, render_terminal_report, save_reports_with_status, ScanRecordStatus,
     ScanResumeState,
 };
+use rule_verdict::{RULES_MODEL_LABEL, RULES_PROVIDER_LABEL};
 use scanner::collect_multi_scan_intelligence;
 use static_analyzer::run_local_static_analysis_controlled;
 use std::io::{self, IsTerminal, Write};
@@ -45,7 +54,7 @@ fn attach_parent_console_if_cli() {
     let wants_console = args.iter().any(|a| {
         matches!(
             a.as_str(),
-            "--cli" | "--no-pause" | "-h" | "--help" | "-V" | "--version"
+            "--cli" | "--no-pause" | "--json" | "-h" | "--help" | "-V" | "--version"
         )
     });
     if wants_console {
@@ -105,6 +114,10 @@ struct Cli {
     #[arg(long)]
     no_upload: bool,
 
+    /// Terminal mode: agree that unknown files are uploaded to the enabled online scanners
+    #[arg(long, conflicts_with = "no_upload")]
+    allow_upload: bool,
+
     /// Automatically open the generated HTML dashboard in your browser
     #[arg(long)]
     open_html: bool,
@@ -112,6 +125,55 @@ struct Cli {
     /// Run headless in CLI mode and exit immediately when done
     #[arg(long)]
     no_pause: bool,
+
+    /// Run headless and print one JSON object with all results (progress goes to stderr)
+    #[arg(long, conflicts_with = "config")]
+    json: bool,
+}
+
+/// Exit codes of the terminal mode. 2 is used by clap for wrong arguments.
+const EXIT_ERROR: i32 = 1;
+const EXIT_SUSPICIOUS: i32 = 10;
+const EXIT_MALICIOUS: i32 = 20;
+const EXIT_INCONCLUSIVE: i32 = 30;
+
+fn verdict_exit_code(verdict: &str) -> i32 {
+    match verdict {
+        "CLEAN" | "BENIGN_CRACK_OR_TOOL" => 0,
+        "MALICIOUS_NON_CRACK" => EXIT_MALICIOUS,
+        "INCONCLUSIVE" => EXIT_INCONCLUSIVE,
+        _ => EXIT_SUSPICIOUS,
+    }
+}
+
+/// The most serious code of several files. A failed scan must not hide malware in another file.
+fn worst_exit_code(codes: impl IntoIterator<Item = i32>) -> i32 {
+    let rank = |code: &i32| match *code {
+        EXIT_MALICIOUS => 4,
+        EXIT_SUSPICIOUS => 3,
+        EXIT_ERROR => 2,
+        EXIT_INCONCLUSIVE => 1,
+        _ => 0,
+    };
+    codes.into_iter().max_by_key(rank).unwrap_or(0)
+}
+
+/// Result of one file in the `--json` output.
+#[derive(serde::Serialize)]
+struct CliResult {
+    path: PathBuf,
+    sha256: String,
+    verdict: String,
+    risk_score: u8,
+    confidence: String,
+    summary: String,
+    judged_by: String,
+    model: String,
+    malicious_detections: u64,
+    total_engines: u64,
+    report_dir: PathBuf,
+    /// Why the AI part is missing, when it failed.
+    warning: Option<String>,
 }
 
 /// Spinner on a terminal, plain timestamped lines when the output goes to a file or pipe.
@@ -171,7 +233,7 @@ fn expand_targets(raw: &[PathBuf]) -> Vec<PathBuf> {
         } else if p.is_dir() {
             let folder = collect_folder_targets(&p, MAX_FOLDER_FILES);
             if folder.total_found > folder.files.len() {
-                println!(
+                eprintln!(
                     "{} {}: scanning the first {} of {} auditable files",
                     "[!]".yellow().bold(),
                     p.display(),
@@ -181,7 +243,7 @@ fn expand_targets(raw: &[PathBuf]) -> Vec<PathBuf> {
             }
             out.extend(folder.files.into_iter().map(|(path, _)| path));
         } else {
-            println!("{} Path not found: {}", "[!]".red().bold(), p.display());
+            eprintln!("{} Path not found: {}", "[!]".red().bold(), p.display());
         }
     }
     out
@@ -230,6 +292,7 @@ struct CliScanOptions {
     deep_relationships: bool,
     open_html: bool,
     interactive: bool,
+    json: bool,
 }
 
 async fn scan_single_file_cli(
@@ -237,21 +300,23 @@ async fn scan_single_file_cli(
     cfg: &mut AppConfig,
     paths: &AppPaths,
     opts: CliScanOptions,
-) -> Result<()> {
+) -> Result<CliResult> {
     let CliScanOptions {
         force_rescan,
         allow_upload,
         deep_relationships,
         open_html,
         interactive,
+        json,
     } = opts;
     let fname = filepath
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| filepath.display().to_string());
 
-    println!();
-    println!(
+    if !json {
+        println!();
+        println!(
         "{}  |  Scanners: {}  |  AI: {}",
         format!("CrackOrTrap v{}", env!("CARGO_PKG_VERSION"))
             .bright_cyan()
@@ -259,7 +324,8 @@ async fn scan_single_file_cli(
         cfg.enabled_scanner_summary().yellow(),
         cfg.ai.primary_profile().display_label(0).magenta()
     );
-    println!("Target: {}", fname.bright_white().bold());
+        println!("Target: {}", fname.bright_white().bold());
+    }
 
     let sp1 = Progress::new(&format!(
         "Phase 1/2: Running local analysis + {} in parallel...",
@@ -314,7 +380,8 @@ async fn scan_single_file_cli(
     .await;
     sp1.finish_and_clear();
     let comb = bundle.combined_stats();
-    println!(
+    if !json {
+        println!(
         "{} Local triage complete | Size: {} | SHA-256: {}... | YARA-X hits: {}",
         "[+]".green().bold(),
         local.size_human.bold(),
@@ -329,6 +396,7 @@ async fn scan_single_file_cli(
         comb.malicious,
         comb.total()
     );
+    }
 
     let sp3 = Progress::new("Phase 2/2: Writing overall & per-scanner AI summaries...");
     let mut analyst = AiAnalyst::new(cfg.ai.timeout_secs)?;
@@ -356,34 +424,22 @@ async fn scan_single_file_cli(
         ai_completed: true,
         batch_id: None,
     };
-    let (analysis, model_used, compact_telemetry) = match ai_result {
-        Ok(done) => done,
+    let (analysis, model_used, compact_telemetry, warning) = match ai_result {
+        Ok((analysis, model, telemetry)) => (analysis, model, telemetry, None),
         Err(err) => {
             // Keep the finished scanner results: the GUI can retry only the AI step later.
             let reason = format!("AI analysis error: {err:#}");
             let analysis = build_incomplete_analysis(&local, &bundle, "ai_failed", &reason);
             resume.ai_completed = false;
             resume.failure_reason = Some(reason.clone());
-            let saved = save_reports_with_status(
-                None,
-                &paths.reports_dir,
-                &local,
-                &bundle,
-                &analysis,
-                &ai_label,
-                "failed",
-                false,
-                ScanRecordStatus::AiFailed,
-                Some(&resume),
-            )?;
-            render_terminal_report(&local, &bundle, &analysis, &ai_label, "failed");
-            anyhow::bail!(
-                "{reason}\nScanner results were saved to {} (open History in the app to retry the AI step)",
-                saved.dir.display()
-            );
+            let telemetry = build_compact_telemetry(&local, &bundle);
+            (analysis, RULES_MODEL_LABEL.to_string(), telemetry, Some(reason))
         }
     };
-    render_terminal_report(&local, &bundle, &analysis, &ai_label, &model_used);
+    let ai_label = if warning.is_some() { RULES_PROVIDER_LABEL.to_string() } else { ai_label };
+    if !json {
+        render_terminal_report(&local, &bundle, &analysis, &ai_label, &model_used);
+    }
 
     let saved = save_reports_with_status(
         None,
@@ -394,17 +450,25 @@ async fn scan_single_file_cli(
         &ai_label,
         &model_used,
         cfg.preferences.save_to_desktop,
-        ScanRecordStatus::Completed,
+        if warning.is_some() { ScanRecordStatus::AiFailed } else { ScanRecordStatus::Completed },
         Some(&resume),
     )?;
 
-    println!(
-        "\n{} Reports saved to: {}",
-        "[+]".green().bold(),
-        saved.dir.display().to_string().cyan()
-    );
+    if let Some(reason) = &warning {
+        eprintln!(
+            "{} {reason}\n    The verdict comes from the built-in rules. Open History in the app to retry the AI step.",
+            "[!]".yellow().bold()
+        );
+    }
+    if !json {
+        println!(
+            "\n{} Reports saved to: {}",
+            "[+]".green().bold(),
+            saved.dir.display().to_string().cyan()
+        );
+    }
 
-    if open_html || cfg.preferences.auto_open_html {
+    if open_html || (!json && cfg.preferences.auto_open_html) {
         let _ = open::that(&saved.html);
     }
 
@@ -462,7 +526,20 @@ async fn scan_single_file_cli(
         }
     }
 
-    Ok(())
+    Ok(CliResult {
+        path: filepath.to_path_buf(),
+        sha256: local.sha256,
+        verdict: analysis.verdict,
+        risk_score: analysis.risk_score,
+        confidence: analysis.confidence,
+        summary: analysis.plain_english_summary,
+        judged_by: ai_label,
+        model: model_used,
+        malicious_detections: comb.malicious,
+        total_engines: comb.total(),
+        report_dir: saved.dir,
+        warning,
+    })
 }
 
 fn run_cli_mode(cli: Cli, mut cfg: AppConfig, paths: AppPaths) {
@@ -486,22 +563,26 @@ fn run_cli_mode(cli: Cli, mut cfg: AppConfig, paths: AppPaths) {
         std::process::exit(1);
     }
 
-    let allow_upload = if cli.no_upload {
-        false
-    } else {
-        cfg.preferences.allow_upload_by_default
-    };
+    let wants_upload = !cli.no_upload && cfg.preferences.allow_upload_by_default;
+    let allow_upload = cli.allow_upload || (wants_upload && cfg.preferences.upload_consent);
+    if wants_upload && !allow_upload && cfg.scanners.enabled_providers().iter().any(|p| p.can_upload()) {
+        eprintln!(
+            "{} Hash lookups only: nobody agreed to uploads yet. Use --allow-upload, or answer the question in the app.",
+            "[!]".yellow().bold()
+        );
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("tokio runtime");
 
-    let mut had_err = false;
+    let mut results = Vec::new();
+    let mut codes = Vec::new();
     for (idx, file) in files.iter().enumerate() {
         let is_last = idx + 1 == files.len();
         let deep_vt = cli.deep || cfg.preferences.deep_vt_relationships;
-        if let Err(e) = rt.block_on(scan_single_file_cli(
+        let scan = rt.block_on(scan_single_file_cli(
             file,
             &mut cfg,
             &paths,
@@ -510,16 +591,29 @@ fn run_cli_mode(cli: Cli, mut cfg: AppConfig, paths: AppPaths) {
                 allow_upload,
                 deep_relationships: deep_vt,
                 open_html: cli.open_html,
-                interactive: !cli.no_pause && is_last,
+                interactive: !cli.no_pause && !cli.json && is_last,
+                json: cli.json,
             },
-        )) {
-            had_err = true;
-            eprintln!("\n{} Scan failed: {e:#}", "[!]".red().bold());
+        ));
+        match scan {
+            Ok(result) => {
+                codes.push(verdict_exit_code(&result.verdict));
+                results.push(serde_json::json!(result));
+            }
+            Err(e) => {
+                codes.push(EXIT_ERROR);
+                eprintln!("\n{} Scan failed: {e:#}", "[!]".red().bold());
+                results.push(serde_json::json!({ "path": file, "error": format!("{e:#}") }));
+            }
         }
     }
 
-    if had_err {
-        std::process::exit(1);
+    let code = worst_exit_code(codes);
+    if cli.json {
+        println!("{:#}", serde_json::json!({ "exit_code": code, "files": results }));
+    }
+    if code != 0 {
+        std::process::exit(code);
     }
 }
 
@@ -543,7 +637,7 @@ fn main() {
         }
     };
 
-    if cli.cli || cli.no_pause {
+    if cli.cli || cli.no_pause || cli.json {
         if let Some(notice) = notice {
             eprintln!("{} {notice}", "[!]".yellow().bold());
         }
@@ -567,5 +661,26 @@ fn main() {
     if let Err(e) = gui::launch_gui(cfg, paths, options) {
         eprintln!("GUI failed to launch: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_worst_file_decides_the_exit_code() {
+        assert_eq!(worst_exit_code([]), 0);
+        assert_eq!(worst_exit_code([0, EXIT_INCONCLUSIVE]), EXIT_INCONCLUSIVE);
+        assert_eq!(worst_exit_code([EXIT_ERROR, EXIT_INCONCLUSIVE, 0]), EXIT_ERROR);
+        assert_eq!(worst_exit_code([EXIT_MALICIOUS, EXIT_ERROR, EXIT_SUSPICIOUS]), EXIT_MALICIOUS);
+        assert_eq!(verdict_exit_code("BENIGN_CRACK_OR_TOOL"), 0);
+        assert_eq!(verdict_exit_code("something new"), EXIT_SUSPICIOUS);
+    }
+
+    #[test]
+    fn allowing_and_forbidding_uploads_at_once_is_refused() {
+        assert!(Cli::try_parse_from(["crackortrap", "--no-upload", "--allow-upload", "a.exe"]).is_err());
+        assert!(Cli::try_parse_from(["crackortrap", "--json", "--no-upload", "a.exe"]).unwrap().json);
     }
 }

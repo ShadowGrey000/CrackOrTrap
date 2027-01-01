@@ -3,7 +3,8 @@
 use crate::ai_analyst::{build_compact_telemetry, ThreatAnalysisResult};
 use crate::config::ScannerProvider;
 use crate::scanner::{MultiScanBundle, ScannerRunResult};
-use crate::static_analyzer::LocalStaticReport;
+use crate::static_analyzer::{format_size, LocalStaticReport};
+use crate::static_types::{ComparisonKind, FileComparison, FileOrigin};
 use anyhow::Result;
 use chrono::Local;
 use colored::Colorize;
@@ -244,6 +245,72 @@ fn wrap_text(text: &str, indent: &str, max_width: usize) -> String {
     out
 }
 
+/// Where a file came from, in one line.
+pub fn origin_text(origin: &FileOrigin) -> String {
+    let mut text = origin.zone_label().to_string();
+    if let Some(url) = &origin.download_url {
+        text.push_str(&format!(", {url}"));
+    }
+    if let Some(page) = origin.page_url.as_ref().filter(|p| Some(*p) != origin.download_url.as_ref()) {
+        text.push_str(&format!(" (linked from {page})"));
+    }
+    text
+}
+
+/// Comparison with the original in plain words: how worrying it is, the headline and the details.
+pub fn comparison_text(c: &FileComparison) -> (ResultTone, &'static str, Vec<String>) {
+    let (tone, title) = match c.kind {
+        ComparisonKind::Identical => (ResultTone::Good, "Identical to the original. Nothing was changed."),
+        ComparisonKind::SmallPatch => (
+            ResultTone::Neutral,
+            "Small patch: a few bytes differ and nothing was added. This is typical for a simple crack, but even a few bytes can do harm.",
+        ),
+        ComparisonKind::LargeChange => (
+            ResultTone::Warn,
+            "Large change: much more differs than a simple crack needs. The file may be packed or rebuilt.",
+        ),
+        ComparisonKind::AddedContent => (
+            ResultTone::Warn,
+            "New content was added to the original. Cracks sometimes do this, and so does malware that hides in a real program.",
+        ),
+        ComparisonKind::DifferentProgram => (
+            ResultTone::Warn,
+            "Not a patched copy of this original: it is another version or a different program.",
+        ),
+    };
+    let tone = if c.added_risky_imports.is_empty() && c.added_indicators.is_empty() { tone } else { ResultTone::Bad };
+    let mut lines = vec![format!("Original: {} (signature: {})", c.original_name, c.original_signature)];
+    if c.kind == ComparisonKind::Identical {
+        return (tone, title, lines);
+    }
+    lines.push(format!(
+        "{} bytes differ ({:.2}%), size {:+} bytes",
+        c.changed_bytes, c.changed_percent, c.size_difference
+    ));
+    for s in &c.sections {
+        lines.push(format!("Section {} was {} ({} bytes)", s.name, s.change, s.bytes));
+    }
+    if let Some(section) = &c.new_start_section {
+        lines.push(format!("The program now starts in section {section}"));
+    }
+    if c.appended_bytes > 0 {
+        lines.push(format!("{} of extra data at the end of the file", format_size(c.appended_bytes)));
+    }
+    for (label, items) in [
+        ("New functions malware often uses", &c.added_risky_imports),
+        ("Other new functions", &c.added_imports),
+        ("New addresses", &c.added_addresses),
+        ("New suspicious text", &c.added_indicators),
+    ] {
+        if !items.is_empty() {
+            let more = if items.len() > 12 { format!(" and {} more", items.len() - 12) } else { String::new() };
+            let shown = items.iter().take(12).map(String::as_str).collect::<Vec<_>>().join(", ");
+            lines.push(format!("{label}: {shown}{more}"));
+        }
+    }
+    (tone, title, lines)
+}
+
 pub fn render_terminal_report(
     local: &LocalStaticReport,
     bundle: &MultiScanBundle,
@@ -297,6 +364,9 @@ pub fn render_terminal_report(
 
     println!("  {:<22} {} ({})", "File:".cyan().bold(), local.file_name, local.size_human);
     println!("  {:<22} {}", "SHA-256:".cyan().bold(), local.sha256);
+    if let Some(origin) = &local.origin {
+        println!("  {:<22} {}", "Came from:".cyan().bold(), origin_text(origin));
+    }
     println!("  {:<22} {}", "Scanners Run:".cyan().bold(), bundle.providers_label());
     for sr in &bundle.results {
         if sr.was_skipped() {
@@ -389,6 +459,19 @@ pub fn generate_markdown_report(
         String::new(),
         "## Per-Scanner Results".into(),
     ];
+
+    if let Some(origin) = &local.origin {
+        lines.insert(8, format!("- **Came from:** `{}`", md_inline(&origin_text(origin))));
+    }
+    if let Some(comparison) = &local.comparison {
+        let (_, title, details) = comparison_text(comparison);
+        let at = lines.len() - 1;
+        let section = [String::from("## Compared With the Original"), title.into()]
+            .into_iter()
+            .chain(details.iter().map(|d| format!("- {}", md_inline(d))))
+            .chain([String::new()]);
+        lines.splice(at..at, section);
+    }
 
     for sr in &bundle.results {
         if sr.was_skipped() {
@@ -520,6 +603,20 @@ pub fn generate_html_report(
 ) -> String {
     let notice_html = incomplete_notice.map_or(String::new(), |text| {
         format!("<div class='card card-warn'><h2>Incomplete Scan</h2><p>{}</p></div>", esc(text))
+    });
+    let origin_html = local.origin.as_ref().map_or(String::new(), |origin| {
+        format!("<div class='card'><h2>Came From</h2><p class='mono'>{}</p></div>", esc(&origin_text(origin)))
+    });
+    let comparison_html = local.comparison.as_ref().map_or(String::new(), |comparison| {
+        let (tone, title, details) = comparison_text(comparison);
+        let class = match tone {
+            ResultTone::Good => "card-ok",
+            ResultTone::Bad => "card-danger",
+            ResultTone::Warn => "card-warn",
+            ResultTone::Neutral => "",
+        };
+        let items: String = details.iter().map(|d| format!("<li>{}</li>", esc(d))).collect();
+        format!("<div class='card {class}'><h2>Compared With the Original</h2><p>{title}</p><ul>{items}</ul></div>")
     });
     let (accent, verdict_title) = verdict_meta(&analysis.verdict);
     let comb = bundle.combined_stats();
@@ -870,6 +967,8 @@ pub fn generate_html_report(
   </div>
 
   {notice_html}
+  {origin_html}
+  {comparison_html}
   {simple_card_html}
 
   <div class="card">
@@ -1072,52 +1171,6 @@ pub fn allocate_batch_dir(reports_root: &Path, folder_name: &str) -> Result<Path
     create_unique_dir(reports_root, &format!("FOLDER_{}", safe_stem(folder_name)))
 }
 
-/// The real Desktop folder, which OneDrive and folder redirection move away from the user profile.
-fn desktop_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStringExt;
-        #[repr(C)]
-        struct Guid(u32, u16, u16, [u8; 8]);
-        #[link(name = "shell32")]
-        extern "system" {
-            fn SHGetKnownFolderPath(
-                id: *const Guid,
-                flags: u32,
-                token: *mut std::ffi::c_void,
-                path: *mut *mut u16,
-            ) -> i32;
-        }
-        #[link(name = "ole32")]
-        extern "system" {
-            fn CoTaskMemFree(ptr: *mut std::ffi::c_void);
-        }
-        const FOLDERID_DESKTOP: Guid = Guid(
-            0xB4BFCC3A,
-            0xDB2C,
-            0x424C,
-            [0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41],
-        );
-        // SAFETY: on success Windows returns a NUL-terminated UTF-16 string that we own and must
-        // free with CoTaskMemFree (also required, and harmless on null, when the call fails).
-        let resolved = unsafe {
-            let mut raw: *mut u16 = std::ptr::null_mut();
-            let status = SHGetKnownFolderPath(&FOLDERID_DESKTOP, 0, std::ptr::null_mut(), &mut raw);
-            let path = (status == 0 && !raw.is_null()).then(|| {
-                let len = (0..).take_while(|i| *raw.add(*i) != 0).count();
-                PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(raw, len)))
-            });
-            CoTaskMemFree(raw.cast());
-            path
-        };
-        if resolved.as_ref().is_some_and(|p| p.is_dir()) {
-            return resolved;
-        }
-    }
-    let fallback = PathBuf::from(std::env::var_os("USERPROFILE")?).join("Desktop");
-    fallback.is_dir().then_some(fallback)
-}
-
 pub fn save_batch_audit(batch_dir: &Path, audit: &SavedBatchAudit) -> Result<PathBuf> {
     fs::create_dir_all(batch_dir)?;
     let path = batch_dir.join("batch_audit.json");
@@ -1199,7 +1252,7 @@ pub fn save_reports_with_status(
     fs::write(&html_path, html)?;
 
     if save_to_desktop && scan_status.is_complete() {
-        if let Some(desktop) = desktop_dir() {
+        if let Some(desktop) = crate::win::known_folder(crate::win::KnownFolder::Desktop) {
             let _ = fs::copy(&html_path, desktop.join(format!("CrackOrTrap_{stem}.html")));
             let _ = fs::copy(&md_path, desktop.join(format!("CrackOrTrap_{stem}.md")));
         }

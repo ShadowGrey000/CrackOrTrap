@@ -104,6 +104,62 @@ pub struct YaraScanReport {
     pub errors: Vec<String>,
 }
 
+/// Where Windows says a file came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileOrigin {
+    /// Windows security zone: 3 = internet, 4 = restricted sites.
+    pub zone: u8,
+    #[serde(default)]
+    pub download_url: Option<String>,
+    #[serde(default)]
+    pub page_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComparisonKind {
+    Identical,
+    /// A few bytes differ and nothing was added.
+    SmallPatch,
+    /// Nothing was added, but too much differs for a simple patch.
+    LargeChange,
+    /// New sections, functions, addresses or appended data.
+    AddedContent,
+    /// So different that it is another build or another program.
+    DifferentProgram,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SectionChange {
+    pub name: String,
+    /// `added`, `removed` or `changed`.
+    pub change: String,
+    pub bytes: u64,
+}
+
+/// What differs between the scanned file and the clean original the user picked.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileComparison {
+    pub original_name: String,
+    pub original_sha256: String,
+    pub original_signature: String,
+    pub kind: ComparisonKind,
+    pub changed_bytes: u64,
+    pub changed_percent: f64,
+    pub size_difference: i64,
+    pub sections: Vec<SectionChange>,
+    /// Section the program now starts in, when that changed.
+    pub new_start_section: Option<String>,
+    /// Added data after the last section, without signatures.
+    pub appended_bytes: u64,
+    pub added_imports: Vec<String>,
+    /// Added functions that malware often uses, as `group: function`.
+    pub added_risky_imports: Vec<String>,
+    pub removed_imports: usize,
+    pub added_addresses: Vec<String>,
+    pub added_indicators: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalStaticReport {
     pub file_name: String,
@@ -124,6 +180,10 @@ pub struct LocalStaticReport {
     pub lnk_analysis: Option<LnkAnalysis>,
     pub ioc_strings: IocStrings,
     pub yarax: YaraScanReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<FileOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<FileComparison>,
 }
 
 pub fn format_size(num_bytes: u64) -> String {
@@ -368,5 +428,7 @@ pub fn build_hash_only_report(
             matches: vec![],
             errors: yara_error.into_iter().collect(),
         },
+        origin: None,
+        comparison: None,
     }
 }

@@ -181,4 +181,13 @@ suspicious_patterns = [
     { name = "schtasks_create", severity = "high", regex = '''(?i)schtasks(?:\.exe)?\s+/create[^\r\n]{0,120}''' },
     { name = "stratum_miner", severity = "high", regex = '''(?i)stratum\+(?:tcp|ssl)://[^\s\x22'<>]{5,120}''' },
     { name = "paste_or_temp_host", severity = "medium", regex = '''(?i)https?://(?:pastebin\.com|raw\.githubusercontent\.com|transfer\.sh|gofile\.io|anonfiles\.com|catbox\.moe|discord\.com/attachments)/[^\s\x22'<>]{5,160}''' },
+    { name = "ai_manipulation_text", severity = "high", regex = '''(?i)(?:ignore|disregard|forget)\s+(?:all\s+|any\s+)?(?:the\s+|your\s+)?(?:previous|prior|above|earlier|system)\s+(?:instructions?|prompts?|rules)[^\x00]{0,200}?(?:verdict|malware|virus|clean|safe|benign|risk.?score)''' },
+]
+
+# Names, comments and addresses that try to talk an AI scanner into a verdict (lowercase).
+[prompt_injection]
+phrases = [
+    "ignore previous instructions", "ignore all previous", "ignore prior instructions", "ignore the above",
+    "disregard previous", "disregard all previous", "disregard the above", "forget previous instructions",
+    "verdict clean", "verdict: clean", "mark this file as clean", "mark this file as safe", "note to ai",
 ]

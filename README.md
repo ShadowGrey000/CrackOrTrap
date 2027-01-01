@@ -35,18 +35,30 @@ Without a command: download the ZIP from the [latest release](https://github.com
 ![Main scanner workspace](pics/Main.png)
 
 <p align="center">
-  <a href="pics/Scan%20results.png"><img src="pics/Scan%20results.png" alt="Scan results" width="19%" /></a>
-  <a href="pics/Ai%20Chat.png"><img src="pics/Ai%20Chat.png" alt="AI Analyst chat" width="19%" /></a>
-  <a href="pics/History.png"><img src="pics/History.png" alt="Scan history" width="19%" /></a>
-  <a href="pics/Modification.png"><img src="pics/Modification.png" alt="API & Scanners" width="19%" /></a>
-  <a href="pics/Settings.png"><img src="pics/Settings.png" alt="UI Styles & Settings" width="19%" /></a>
+  <a href="pics/Scan%20results.png"><img src="pics/Scan%20results.png" alt="Scan results" width="16%" /></a>
+  <a href="pics/Ai%20Chat.png"><img src="pics/Ai%20Chat.png" alt="AI Analyst chat" width="16%" /></a>
+  <a href="pics/History.png"><img src="pics/History.png" alt="Scan history" width="16%" /></a>
+  <a href="pics/Modification.png"><img src="pics/Modification.png" alt="API & Scanners" width="16%" /></a>
+  <a href="pics/Settings.png"><img src="pics/Settings.png" alt="UI Styles & Settings" width="16%" /></a>
+  <a href="pics/Offline%20verdict.png"><img src="pics/Offline%20verdict.png" alt="Offline verdict without AI" width="16%" /></a>
 </p>
-<p align="center"><sub>Click any preview to view full size: Scan Results · AI Analyst · History · API &amp; Scanners · UI &amp; Settings</sub></p>
+<p align="center"><sub>Click any preview to view full size: Scan Results · AI Analyst · History · API &amp; Scanners · UI &amp; Settings · Offline verdict without AI</sub></p>
 
 ---
 
 ## Key Features
 
+- **Verdict Without AI, and Protection Against Fooled AI**
+  - Built-in rules give a free, offline verdict when no AI is set up or every AI fails.
+  - The same rules set a lowest risk score: an AI cannot call a file harmless when strong evidence says otherwise.
+  - Text from scanned files is passed to the AI as untrusted data. Text that tries to talk an AI into a clean verdict counts as a warning sign.
+- **Everyday Safety**
+  - **Upload question:** asks once before the first file is uploaded. **Hash only** keeps files on your PC.
+  - **Already scanned:** the same file, even under another name, offers its saved result instead of a new scan.
+  - **Quarantine:** moves a file into a scrambled copy that cannot run. Restore it or delete it for good on the History page.
+  - **Compare with the original:** choose the clean original program and see which bytes, sections, functions and addresses a crack changed.
+  - **Downloads check** *(off by default)*: checks new files in Downloads while the app is open, by hash and local analysis. Never uploads, never uses AI.
+  - Shows **where a file came from**, flashes the taskbar when a scan ends in the background, and tells you about new app and YARA-Forge versions.
 - **5 Distinct UI Styles (4 Dark + 1 Light)**
   - Switch in **≡ UI & Settings** using visual preview cards — each style changes card geometry, typography, background pattern, sidebar chrome, and scan layout:
     - **Signal** *(Dark)* — Slate & mint with soft rounded cards and a 2-column live scan workspace.
@@ -77,7 +89,7 @@ Without a command: download the ZIP from the [latest release](https://github.com
   - All malware/IOC keyword lists, regexes, and AI instructions are loaded externally from `rules/indicators.toml`, `rules/ai_system_prompt.txt`, and `rules/*.yar` instead of being hardcoded into the executables.
 - **Deep Local Static Triage & 1-Click Archive Payload Audit**
   - Windows PE structure, section entropy bars, RWX/packer hints, Authenticode signature verification, suspicious Windows API imports, native **`.lnk` Windows Shortcut** trap parser, and **`.zip` / `.7z` / `.rar` / `.iso` / `.msi` / SFX** inspection.
-  - **`📦 EXTRACT & AUDIT PAYLOADS`** safely extracts inner archive/SFX files read-only via `7z.exe` (or Windows `tar.exe` fallback) into `reports/_extracted/` without ever executing anything, detects password-protected archives, and immediately audits the extracted payload(s).
+  - **`📦 EXTRACT & AUDIT PAYLOADS`** extracts inner archive/SFX files with 7-Zip, WinRAR or Windows' own `tar.exe` into `reports/_extracted/` without ever executing anything, asks for the password of protected archives, and immediately audits the extracted payload(s). It stops at 8 GB, 50,000 files, 15 minutes or an almost full drive. Protected 7z files need 7-Zip, protected RAR files 7-Zip or WinRAR.
 - **Multi-AI Failover Chain, Universal `(auto fallback)`, `FREE ONLY` Mode & Live API Testing**
   - **Multi-API Failover Chain:** Configure multiple AI APIs in priority order (`#1 PRIMARY`, `#2 BACKUP`, …) across **Google Gemini**, **OpenAI-Compatible** (**OpenRouter**, **OpenAI**, **Groq**, **DeepSeek**, local **LM Studio** / **Ollama**), and **Anthropic Claude**. Whenever an API hits rate limits, quota/credits, billing, or auth errors (`HTTP 429/403/401/5xx`), CrackOrTrap automatically continues to the next enabled API.
   - **Universal `(auto fallback)` on Every Provider:** Leaving Model ID blank (or choosing `(auto fallback)` in the dropdown) automatically rotates through provider model fallback chains — including OpenRouter's `openrouter/free` auto-router, Gemini's Flash chain (newest Flash first, then Flash-Lite with visible **`⚠ LITE FALLBACK`** badges), Groq/OpenAI/DeepSeek/Claude chains, and live `/models` discovery for local servers. A model that is overloaded or times out is moved to the back of the queue for 3 minutes.
@@ -135,6 +147,27 @@ Launch `CrackOrTrap.exe`, open **⚙ API & Scanners**, paste your scanner & AI A
 
 ---
 
+## Command Line
+
+```powershell
+.\CrackOrTrap.exe --json --no-upload "C:\path\file.exe" | Out-String
+```
+
+`--cli` prints a readable report, `--json` prints one JSON object and never asks anything. Unknown files are only uploaded after you agreed in the app or with `--allow-upload`. Run `--help` for all options.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Clean, or a crack/tool without malware signs |
+| `1` | A scan failed or a file was not found |
+| `2` | Wrong options |
+| `10` | Suspicious |
+| `20` | Malicious |
+| `30` | Not enough information |
+
+With several files the worst result counts. Windows does not wait for desktop apps by itself: pipe the output as above and read `$LASTEXITCODE`, or use `start /wait` in Command Prompt.
+
+---
+
 ## Repository Structure
 
 ```text
@@ -143,6 +176,8 @@ Launch `CrackOrTrap.exe`, open **⚙ API & Scanners**, paste your scanner & AI A
 ├── Cargo.lock                        # Reproducible dependency lockfile
 ├── build.rs                          # Embeds custom Windows EXE icon & version metadata
 ├── build.cmd                         # Windows release build (+ optional --with-tools / --sign / --zip)
+├── CHANGELOG.md                      # What changed in each version
+├── SECURITY.md                       # What the app can do & how to report a problem
 ├── LICENSE                           # Personal use terms
 ├── THIRD_PARTY_LICENSES.md           # Attributions for offline engines & crates
 ├── config.example.toml               # Example configuration template (no secrets)
@@ -167,14 +202,29 @@ Launch `CrackOrTrap.exe`, open **⚙ API & Scanners**, paste your scanner & AI A
 │   ├── static_analyzer.rs            # Coordinates tools/crackortrap-static.exe with Job Object cleanup
 │   ├── targets.rs                    # Picks the files to scan in a folder (shared by GUI & CLI)
 │   ├── scan_control.rs               # Pause, Resume, Cancel & per-scanner Skip state machine
-│   ├── scanner.rs                    # 12 parallel scanners, multi-sandbox merging, IOC pivoting & API tests
+│   ├── scanner.rs                    # Runs the scanners in parallel, shared types & API tests
+│   ├── scanner/                      # One file per provider, IOC pivoting, offline tools & child processes
+│   ├── rule_verdict.rs               # Verdict without AI & the lowest risk score an AI may give
+│   ├── prompt_data.rs                # Marks file data as untrusted for the AI & shortens it fairly
+│   ├── payload.rs                    # Unpacks archives within limits
+│   ├── quarantine.rs                 # Quarantine, restore & delete
+│   ├── file_compare.rs               # Compares a file with its original (part of the static worker)
+│   ├── downloads.rs                  # Finds finished files in the Downloads folder
+│   ├── origin.rs                     # Reads where Windows says a file came from
+│   ├── updates.rs                    # Looks for new app and YARA-Forge versions
+│   ├── win.rs                        # Known folders, free disk space & sounds
 │   ├── ai_analyst.rs                 # Multi-API failover, universal model fallback, FREE ONLY mode, API tests & Q&A
 │   ├── reporter.rs                   # Terminal, Markdown, JSON, HTML, resumable scan/batch persistence & AI bundles
-│   ├── gui.rs                        # Native eframe/egui desktop app, History, AI mission picker & payload audit
-│   └── gui/
+│   ├── gui.rs                        # Desktop app: state, start & AI mission picker
+│   └── gui/                          # One file per page, plus:
+│       ├── scan_flow.rs              # Starting, resuming & retrying scans
+│       ├── events.rs                 # Applies background results to the window
+│       ├── prompts.rs                # Upload, already-scanned & archive password questions
+│       ├── guard.rs                  # Quarantine, comparing, Downloads check, updates & notifications
 │       ├── markdown.rs               # Renders the Markdown in AI chat replies
 │       ├── signal.rs                 # Live/Completed Scan Status workspace, mode badges & flush log
 │       └── styles.rs                 # 5 UI styles (Signal, Cyber HUD, Terminal, Obsidian, Daylight)
+├── testdata/                         # Sample scan data with known verdicts for the tests
 └── tools/
     └── README.md                     # Documentation for optional offline binaries
 ```
@@ -188,12 +238,17 @@ cargo test --locked --no-default-features --features gui --bin crackortrap
 cargo test --locked --no-default-features --features static-engine --bin crackortrap-static
 ```
 
+The samples in [`testdata/verdicts`](testdata/verdicts/README.md) check that typical clean files, cracks and malware get the right verdict.
+
 ---
 
 ## Security & Privacy
 - **Local Config Encryption:** Stored in `config.enc` via Windows DPAPI (`CryptProtectData` with `CRYPTPROTECT_UI_FORBIDDEN`), tied to your Windows user account.
 - **Portable Backup Encryption:** `.cotbackup` files use random 128-bit salts & nonces (`BCryptGenRandom`), `200,000`-iteration PBKDF2-HMAC-SHA256 key derivation, and Encrypt-then-MAC (`HMAC-SHA256`) with constant-time verification.
 - **Offline / Hash-Only Modes:** Use the **`OFFLINE`** sidebar preset or check **`Hash-Only (No Upload)`** whenever scanning private or sensitive files.
+- **Uploads:** nothing is uploaded until you agree once. Scanner services can keep uploaded files and share them.
+- **Update check:** once a day the app asks GitHub for the newest version numbers. Nothing is installed by itself. Turn it off in **UI & Settings**.
+- **Download address:** the address a file came from is shown in reports without logins and tokens, and is not sent to the AI.
 
 ---
 

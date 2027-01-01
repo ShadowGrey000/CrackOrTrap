@@ -2,7 +2,7 @@
 .SYNOPSIS
     Packages a clean distributable CrackOrTrap-<version>-windows-x64.zip archive.
     Contains both executables, packaging/ (START HERE.txt and license texts), the built-in rules
-    and the offline tools found in tools/. Never includes config.enc, reports/, or personal/.
+    and the offline tools found in tools/. Never includes config.enc, reports/, quarantine/, or personal/.
 #>
 
 $ErrorActionPreference = "Stop"
@@ -82,7 +82,7 @@ if (Test-Path $dieSrc) {
 }
 
 # Safety check: verify zero private files slipped into staging
-foreach ($forbidden in @("config.enc", "config.toml", "reports", "personal")) {
+foreach ($forbidden in @("config.enc", "config.toml", "reports", "quarantine", "personal")) {
     if (Test-Path (Join-Path $StageApp $forbidden)) {
         throw "Refusing to package private file/folder: $forbidden"
     }

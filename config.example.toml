@@ -126,6 +126,12 @@ enable_local_pe_yarax = true
 deep_vt_relationships = false
 single_scan_limit = "unlimited"
 single_scan_custom_secs = 600
+# The app asks once before the first upload. true = already agreed
+upload_consent = false
+notify_when_done = true
+check_updates = true
+# Checks new files in Downloads by hash and local analysis. Never uploads
+watch_downloads = false
 
 [ui]
 ui_scale = 1.0

@@ -25,6 +25,22 @@ pub struct FolderTargets {
     pub total_found: usize,
 }
 
+fn priority(path: &Path) -> Option<u8> {
+    let ext = path.extension()?.to_string_lossy().to_lowercase();
+    if HIGH_PRIORITY.contains(&ext.as_str()) {
+        Some(0)
+    } else if MEDIUM_PRIORITY.contains(&ext.as_str()) {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+/// True for file types that can carry malware: programs, scripts, shortcuts, installers, archives.
+pub fn is_auditable(path: &Path) -> bool {
+    priority(path).is_some()
+}
+
 /// Recursively collect auditable files (executables, shortcuts, scripts, installers, archives).
 pub fn collect_folder_targets(root: &Path, max_files: usize) -> FolderTargets {
     fn walk(base: &Path, dir: &Path, depth: usize, out: &mut Vec<(u8, String, PathBuf)>) {
@@ -41,17 +57,7 @@ pub fn collect_folder_targets(root: &Path, max_files: usize) -> FolderTargets {
                 }
                 continue;
             }
-            let ext = path
-                .extension()
-                .map(|e| e.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            let priority = if HIGH_PRIORITY.contains(&ext.as_str()) {
-                0
-            } else if MEDIUM_PRIORITY.contains(&ext.as_str()) {
-                1
-            } else {
-                continue;
-            };
+            let Some(priority) = priority(&path) else { continue };
             let rel = path
                 .strip_prefix(base)
                 .unwrap_or(&path)

@@ -1,6 +1,8 @@
 //! Multi-provider AI Threat & Crack-vs-Non-Crack Analyst (Google Gemini, OpenAI-Compatible, Anthropic Claude).
 
 use crate::config::{AiApiProfile, AiProvider, AppConfig, ScannerProvider};
+use crate::prompt_data::{comment_manipulation_hits, fence, fit_json, fit_telemetry, guarded_system, quoted_name};
+use crate::rule_verdict;
 use crate::scanner::{MultiScanBundle, ScanIntelligence, ScannerRunResult};
 use crate::static_analyzer::LocalStaticReport;
 use anyhow::{anyhow, Context, Result};
@@ -163,7 +165,7 @@ const ANTHROPIC_FALLBACK_CHAIN: &[&str] = &[
 const MAX_MODELS_PER_API: usize = 8;
 
 fn system_instruction() -> String {
-    crate::rules_data::load_ai_system_prompt(None)
+    guarded_system(&crate::rules_data::load_ai_system_prompt(None))
 }
 
 fn gemini_response_schema() -> Value {
@@ -404,6 +406,8 @@ fn compact_relationships(rel: &Value) -> Value {
 fn compact_local_static(local: &LocalStaticReport) -> Value {
     let mut v = serde_json::to_value(local).unwrap_or_else(|_| json!({}));
     if let Some(obj) = v.as_object_mut() {
+        // Where the user downloads from is private and does not change the verdict.
+        obj.remove("origin");
         if let Some(ioc) = obj.get_mut("ioc_strings").and_then(|x| x.as_object_mut()) {
             for key in ["external_urls", "external_ips", "suspicious_string_hits"] {
                 if let Some(arr) = ioc.get_mut(key).and_then(|x| x.as_array_mut()) {
@@ -1418,6 +1422,12 @@ pub fn build_incomplete_analysis(
     status_tag: &str,
     detail: &str,
 ) -> ThreatAnalysisResult {
+    if status_tag == "ai_failed" {
+        let mut result = rule_verdict::assess(local, bundle).into_analysis(local, bundle, "The AI did not answer.");
+        result.data_coverage_limitations.push(detail.to_string());
+        result.recommended_actions.push("Add or fix an AI API in API & Scanners, then click Retry AI Only.".into());
+        return result;
+    }
     let comb = bundle.combined_stats();
     let high_yara = local
         .yarax
@@ -1444,9 +1454,6 @@ pub fn build_incomplete_analysis(
         "cancelled" => format!(
             "Scan cancelled before completion ({succeeded}/{total} scanners returned telemetry). {detail}"
         ),
-        "ai_failed" => format!(
-            "All scanner telemetry was captured ({succeeded}/{total} scanners), but AI synthesis failed: {detail}"
-        ),
         "failed" => format!("Scan failed before completing: {detail}"),
         _ => format!("Scan did not complete ({succeeded}/{total} scanners finished). {detail}"),
     };
@@ -1463,12 +1470,7 @@ pub fn build_incomplete_analysis(
             local.overall_entropy
         ),
     ];
-    if status_tag == "ai_failed" {
-        bullets.push(
-            "All individual scanner tabs below remain viewable — add/fix an AI API key and click Retry AI Only."
-                .into(),
-        );
-    } else if status_tag == "cancelled" || status_tag == "incomplete" {
+    if status_tag == "cancelled" || status_tag == "incomplete" {
         bullets.push(
             "You can inspect all already-finished scanner tabs below or click Resume Scan to continue where it stopped."
                 .into(),
@@ -1485,11 +1487,8 @@ pub fn build_incomplete_analysis(
         plain_english_summary: headline.clone(),
         plain_english_bullets: bullets,
         executive_summary: headline,
-        non_crack_assessment: if status_tag == "ai_failed" {
-            "AI synthesis did not complete. Review individual scanner tabs or retry AI analysis once a working AI API is configured.".into()
-        } else {
-            "Scan is incomplete — resume or retry the scan for a full AI crack-vs-malware assessment.".into()
-        },
+        non_crack_assessment:
+            "Scan is incomplete — resume or retry the scan for a full AI crack-vs-malware assessment.".into(),
         expected_crack_behaviors: vec![],
         non_crack_red_flags: vec![],
         av_consensus_analysis: format!(
@@ -1510,11 +1509,7 @@ pub fn build_incomplete_analysis(
         malware_families_identified: vec![],
         data_coverage_limitations: vec![detail.to_string()],
         recommended_actions: vec![
-            if status_tag == "ai_failed" {
-                "Configure a working AI API (or backup AI APIs) in API & Scanners, then click Retry AI Only.".into()
-            } else {
-                "Click Resume Scan or Retry Scan to finish analyzing this file.".into()
-            },
+            "Click Resume Scan or Retry Scan to finish analyzing this file.".into(),
             "You can also click Export All for AI to analyze all captured scanner telemetry in an external AI chat.".into(),
         ],
         scanner_summaries: vec![],
@@ -2251,6 +2246,8 @@ struct ChatRequest<'a> {
     /// Upper bound on generated tokens, including any hidden reasoning tokens.
     max_tokens: u32,
     temperature: f32,
+    /// Build the user message again in at most about this many bytes, for models with small limits.
+    shorten: &'a (dyn Fn(usize) -> String + Sync),
 }
 
 #[derive(Debug)]
@@ -2640,6 +2637,7 @@ pub async fn test_ai_api_profile(profile: &AiApiProfile, timeout_secs: u64) -> A
         // Leaves room for the hidden reasoning tokens of thinking models.
         max_tokens: 512,
         temperature: 0.0,
+        shorten: &|_| "Reply with OK".into(),
     };
     let free_tag = if profile.free_only { " [FREE ONLY]" } else { "" };
     let preferred = profile.model.trim().to_string();
@@ -2800,7 +2798,10 @@ impl AiAnalyst {
                             return Err(anyhow!("{err}"));
                         }
                         if is_too_large_error(*code, message) && user.len() > MIN_SHORTENED_PROMPT {
-                            user = truncate_utf8(&user, (user.len() / 3).max(MIN_SHORTENED_PROMPT));
+                            let target = (user.len() / 3).max(MIN_SHORTENED_PROMPT);
+                            let shorter = (req.shorten)(target);
+                            // Instructions alone may not get any smaller; then only cutting is left.
+                            user = if shorter.len() < user.len() { shorter } else { truncate_utf8(&user, target) };
                             status_cb(&format!(
                                 "{label} ({model}) has a smaller limit, sending shortened telemetry..."
                             ));
@@ -2858,7 +2859,12 @@ impl AiAnalyst {
         F: FnMut(&str) + Send,
     {
         let compact = build_compact_telemetry(local, bundle);
-        let payload_str = truncate_utf8(&serde_json::to_string(&compact)?, 180_000);
+        let rules = rule_verdict::assess(local, bundle);
+        if !cfg.ai.active_chain().iter().any(|p| p.has_credentials_or_local()) {
+            self.active_provider_label = rule_verdict::RULES_PROVIDER_LABEL.into();
+            let result = rules.into_analysis(local, bundle, "No AI is set up.");
+            return Ok((result, rule_verdict::RULES_MODEL_LABEL.into(), compact));
+        }
 
         let mut expected_scanner_ids: Vec<String> = bundle
             .results
@@ -2870,8 +2876,8 @@ impl AiAnalyst {
             expected_scanner_ids.push("local_static (Local PE & YARA-X)".into());
         }
 
-        let user_prompt = format!(
-            "Analyze the combined multi-scanner security telemetry for the file '{}'.\n\
+        let instructions = format!(
+            "Analyze the combined multi-scanner security telemetry for the file {}.\n\
              Scanners executed: {}.\n\
              Synthesize findings across ALL scanners and local static/PE/YARA-X triage. \
              Pay special attention to whether the file exhibits ANY non-crack malicious behavior \
@@ -2884,13 +2890,17 @@ impl AiAnalyst {
              Each scanner's summary must focus STRICTLY on what THAT specific scanner found (2-3 plain-English sentences + 2-3 short `key_findings` bullets, \
              an integer `risk_score` 0-100 reflecting ONLY that scanner's evidence — use 0 if INCONCLUSIVE/not in DB/error, 0-15 CLEAN, 16-39 BENIGN_CRACK_OR_TOOL, 40-69 SUSPICIOUS_CAUTION, 70-100 MALICIOUS_NON_CRACK — \
              and its own `verdict` from CLEAN | BENIGN_CRACK_OR_TOOL | SUSPICIOUS_CAUTION | MALICIOUS_NON_CRACK | INCONCLUSIVE).\n\n\
-             {}TELEMETRY JSON:\n{}",
-            local.file_name,
+             {}TELEMETRY JSON:\n",
+            quoted_name(&local.file_name),
             bundle.providers_label(),
             expected_scanner_ids.join("\n  - "),
             verified_signature_facts(&local.authenticode),
-            payload_str
         );
+        let prompt_within = |max: usize| {
+            let room = max.saturating_sub(instructions.len() + 100).max(3_000);
+            format!("{instructions}{}", fence(&fit_telemetry(&compact, room)))
+        };
+        let user_prompt = prompt_within(180_000);
 
         let system = system_instruction();
         let req = ChatRequest {
@@ -2899,6 +2909,7 @@ impl AiAnalyst {
             format: ReplyFormat::AnalysisJson,
             max_tokens: 16_000,
             temperature: 0.0,
+            shorten: &prompt_within,
         };
         let (mut res, model) = self
             .run_failover(cfg, &req, extract_json_object, &mut status_cb)
@@ -2921,6 +2932,13 @@ impl AiAnalyst {
         }
         reconcile_analysis_consistency(&mut res);
         correct_verdict_for_windows_file(&mut res, local);
+        if rules.enforce_floor(&mut res) {
+            status_cb("Raised the AI verdict: the built-in checks found strong evidence.");
+        }
+        if !comment_manipulation_hits(bundle).is_empty() {
+            res.data_coverage_limitations
+                .push("Some online comments about this file try to influence AI scanners. They were treated as untrusted.".into());
+        }
         Ok((res, model, compact))
     }
 
@@ -2947,13 +2965,7 @@ impl AiAnalyst {
         history: &[(String, String)],
         status_cb: &mut (dyn FnMut(&str) + Send),
     ) -> Result<String> {
-        let mut ctx = serde_json::to_string(&json!({
-            "initial_verdict": initial_analysis,
-            "telemetry": compact_telemetry,
-        }))?;
-        if ctx.len() > 85_000 {
-            ctx = truncate_utf8(&ctx, 85_000);
-        }
+        let verdict = fit_json(&serde_json::to_value(initial_analysis)?, 25_000);
 
         let mut hist_str = String::new();
         for (q, a) in history.iter().rev().take(6).rev() {
@@ -2961,19 +2973,28 @@ impl AiAnalyst {
         }
 
         let facts = verified_signature_facts(&compact_telemetry["local_static_triage"]["authenticode"]);
-        let prompt = format!(
+        let intro = format!(
             "Answer the user's follow-up question concisely, clearly, and strictly grounded in the scan telemetry below (plain text/markdown, NOT JSON).\n\n\
-             USER QUESTION: {question}\n\n{facts}EARLIER CONVERSATION:\n{hist_str}\nSCAN CONTEXT:\n{ctx}"
+             USER QUESTION: {question}\n\n{facts}EARLIER CONVERSATION:\n{hist_str}\nSCAN CONTEXT:\n"
+        );
+        let prompt_within = |max: usize| {
+            let room = max.saturating_sub(intro.len() + verdict.len() + 150).max(3_000);
+            let telemetry = fit_telemetry(compact_telemetry, room);
+            format!("{intro}{}", fence(&format!("INITIAL VERDICT: {verdict}\nTELEMETRY: {telemetry}")))
+        };
+        let prompt = prompt_within(85_000);
+
+        let followup_system = guarded_system(
+            "You are a concise, technically accurate malware & Windows security analyst answering follow-up questions about a file scan.",
         );
 
-        let followup_system = "You are a concise, technically accurate malware & Windows security analyst answering follow-up questions about a file scan.";
-
         let req = ChatRequest {
-            system: followup_system,
+            system: &followup_system,
             user: &prompt,
             format: ReplyFormat::Text,
             max_tokens: 8_000,
             temperature: 0.2,
+            shorten: &prompt_within,
         };
         let (reply, _) = self
             .run_failover(cfg, &req, |text| Ok(text.to_string()), status_cb)
@@ -3058,7 +3079,7 @@ impl AiAnalyst {
             "provider_summary": compacted.as_ref().and_then(|v| v.get("provider_summary")),
         });
         let top_str = serde_json::to_string(&top_block)?;
-        let detail_str = truncate_utf8(&serde_json::to_string(&detail_block)?, 60_000);
+        let detail_str = fit_json(&detail_block, 60_000);
         let payload_str = format!(
             "PRIORITY STATS, AV DETECTIONS, SANDBOX VERDICTS & MITRE:\n{top_str}\n\n\
              BEHAVIOR, RELATIONSHIPS & PROVIDER DETAILS:\n{detail_str}"
@@ -3081,7 +3102,7 @@ impl AiAnalyst {
         let payload_str = format!(
             "{}{}",
             verified_signature_facts(&local.authenticode),
-            truncate_utf8(&serde_json::to_string(&compact_local)?, 60_000)
+            fit_json(&compact_local, 60_000)
         );
         let mut sum = self
             .call_single_scanner_ai(
@@ -3104,24 +3125,32 @@ impl AiAnalyst {
         file_name: &str,
         payload_str: &str,
     ) -> Result<ScannerAiSummary> {
-        let sys = "You are a senior Windows malware analyst. Summarize ONLY the single scanner's telemetry provided below. \
+        let sys = guarded_system("You are a senior Windows malware analyst. Summarize ONLY the single scanner's telemetry provided below. \
                    Distinguish real non-crack malware (stealers, RATs, C2, persistence, Defender tampering, browser/cookie theft, process injection) \
                    from expected crack/patcher/packer/unsigned-binary artifacts. \
                    Return ONLY a JSON object with: scanner_id, scanner_name, verdict (CLEAN | BENIGN_CRACK_OR_TOOL | SUSPICIOUS_CAUTION | MALICIOUS_NON_CRACK | INCONCLUSIVE), \
                    risk_score (integer 0-100: 0 if INCONCLUSIVE/error/not-in-db, 0-15 CLEAN, 16-39 BENIGN_CRACK_OR_TOOL, 40-69 SUSPICIOUS_CAUTION, 70-100 MALICIOUS_NON_CRACK), \
-                   summary (2-3 plain-English sentences), and key_findings (2-3 short bullet strings). Never invent findings not in the JSON.";
+                   summary (2-3 plain-English sentences), and key_findings (2-3 short bullet strings). Never invent findings not in the JSON.");
 
-        let user_prompt = format!(
-            "Analyze ONLY the results from scanner `{scanner_name}` (scanner_id: `{scanner_id}`) for file `{file_name}`.\n\n\
-             SINGLE-SCANNER TELEMETRY JSON:\n{payload_str}"
+        let intro = format!(
+            "Analyze ONLY the results from scanner `{scanner_name}` (scanner_id: `{scanner_id}`) for file {}.\n\n\
+             SINGLE-SCANNER TELEMETRY JSON:\n",
+            quoted_name(file_name)
         );
+        let prompt_within = |max: usize| {
+            let room = max.saturating_sub(intro.len() + 100).max(2_000);
+            let data = if payload_str.len() > room { truncate_utf8(payload_str, room) } else { payload_str.to_string() };
+            format!("{intro}{}", fence(&data))
+        };
+        let user_prompt = prompt_within(usize::MAX);
 
         let req = ChatRequest {
-            system: sys,
+            system: &sys,
             user: &user_prompt,
             format: ReplyFormat::ScannerJson,
             max_tokens: 6_000,
             temperature: 0.0,
+            shorten: &prompt_within,
         };
         let (mut parsed, _) = self
             .run_failover(cfg, &req, extract_scanner_summary_json, &mut |_| {})
@@ -3511,7 +3540,7 @@ Stay safe {really}!"#;
 
     #[test]
     fn requests_only_carry_parameters_the_model_accepts() {
-        let req = ChatRequest { system: "sys", user: "hi", format: ReplyFormat::AnalysisJson, max_tokens: 99, temperature: 0.0 };
+        let req = ChatRequest { system: "sys", user: "hi", format: ReplyFormat::AnalysisJson, max_tokens: 99, temperature: 0.0, shorten: &|_| "hi".into() };
         let build = |p: AiProvider, base: &str, model: &str| {
             chat_body(&p, model, &req, ChatQuirks::initial(&p, base, model))
         };

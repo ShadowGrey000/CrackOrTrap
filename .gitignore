@@ -19,6 +19,7 @@ config.local.json
 
 # Generated scan reports & logs
 /reports/
+/quarantine/
 /logs/
 *.log
 
